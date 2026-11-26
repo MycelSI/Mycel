@@ -1,0 +1,19 @@
+[package]
+name = "mycel-cli"
+description = "Outil en ligne de commande de Mycel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "mycel"
+path = "src/main.rs"
+
+[dependencies]
+mycel-core.workspace = true
+clap.workspace = true
+
+[lints]
+workspace = true
