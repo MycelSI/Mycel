@@ -1,5 +1,7 @@
 //! Cœur de Mycel : la logique partagée par la CLI, les services et les apps.
 
+pub mod chutes;
+
 /// Version du cœur, tirée de `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

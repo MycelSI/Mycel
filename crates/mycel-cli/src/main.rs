@@ -1,4 +1,6 @@
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use mycel_core::chutes::{AttestationReport, Client};
 
 /// Outil en ligne de commande de Mycel.
 #[derive(Parser)]
@@ -12,13 +14,149 @@ struct Cli {
 enum Command {
     /// Affiche la version du cœur Mycel.
     Version,
+    /// Liste les modèles Chutes qui tournent dans une enclave (TEE).
+    Models {
+        /// Affiche aussi les modèles hors enclave.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Vérifie l'attestation TEE de toutes les instances d'un modèle.
+    Attest {
+        /// Nom du modèle, par exemple `Qwen/Qwen3.6-27B-TEE`.
+        model: String,
+    },
+    /// Envoie un message chiffré de bout en bout à une instance attestée.
+    Chat {
+        /// Nom du modèle, par exemple `Qwen/Qwen3.6-27B-TEE`.
+        model: String,
+        /// Le message à envoyer.
+        message: String,
+        /// Nombre maximal de jetons de réponse.
+        #[arg(long, default_value_t = 512)]
+        max_tokens: u32,
+        /// Affiche la réponse déchiffrée complète (JSON).
+        #[arg(long)]
+        raw: bool,
+    },
 }
 
-fn main() {
-    let cli = Cli::parse();
+fn client() -> Result<Client> {
+    let _ = dotenvy::dotenv();
+    let key = std::env::var("CHUTES_API_KEY")
+        .context("CHUTES_API_KEY absente : ajoute-la dans le fichier .env à la racine du dépôt")?;
+    Ok(Client::new(key)?)
+}
+
+fn print_report(r: &AttestationReport) {
+    println!(
+        "    TDX (DCAP)            : signature Intel valide, TCB {}",
+        r.tcb_status
+    );
+    println!("    Mode debug            : désactivé");
+    println!("    Nonce + clé E2EE      : liés dans report_data");
+    println!("    Certificat TLS        : lié dans report_data");
+    println!(
+        "    Possession de la clé  : {}",
+        if r.key_possession_verified {
+            "signature RSA vérifiée"
+        } else {
+            "non vérifiable (proxy d'attestation < 0.2.0)"
+        }
+    );
+    for g in &r.gpus {
+        println!(
+            "    {:<22}: attesté par NVIDIA ({}, pilote {}, VBIOS {})",
+            g.name, g.hwmodel, g.driver_version, g.vbios_version
+        );
+    }
+    println!("    MRTD                  : {}", r.mr_td);
+    for (i, rtmr) in r.rtmrs.iter().enumerate() {
+        println!("    RTMR{i}                 : {rtmr}");
+    }
+}
+
+async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Version => println!("mycel-core {}", mycel_core::version()),
+
+        Command::Models { all } => {
+            let client = client()?;
+            let mut models = client.models().await?;
+            if !all {
+                models.retain(|m| m.confidential_compute);
+            }
+            models.sort_by(|a, b| a.id.cmp(&b.id));
+            for m in &models {
+                let tee = if m.confidential_compute { "TEE" } else { "   " };
+                let ctx = m
+                    .context_length
+                    .map(|c| format!("{}k", c / 1000))
+                    .unwrap_or_default();
+                println!("{tee}  {:<45} {:>6}  {}", m.id, ctx, m.chute_id);
+            }
+            println!("\n{} modèle(s)", models.len());
+        }
+
+        Command::Attest { model } => {
+            let client = client()?;
+            let model = client.resolve_confidential(&model).await?;
+            println!("Attestation de {} (chute {})", model.id, model.chute_id);
+            let (_, results) = client.attest(&model).await?;
+            if results.is_empty() {
+                bail!("aucune instance E2EE active pour ce modèle");
+            }
+            let mut ok = 0;
+            for (id, outcome) in &results {
+                match outcome {
+                    Ok(r) => {
+                        ok += 1;
+                        println!("\n  [OK]    instance {id}");
+                        print_report(r);
+                    }
+                    Err(e) => println!("\n  [ÉCHEC] instance {id}\n    {e}"),
+                }
+            }
+            println!("\n{ok}/{} instance(s) attestée(s)", results.len());
+            if ok == 0 {
+                bail!("aucune instance n'a passé l'attestation");
+            }
+        }
+
+        Command::Chat {
+            model,
+            message,
+            max_tokens,
+            raw,
+        } => {
+            let client = client()?;
+            let messages = serde_json::json!([{"role": "user", "content": message}]);
+            let reply = client.secure_chat(&model, messages, max_tokens).await?;
+            println!(
+                "Modèle : {}\nInstances attestées : {}/{}\nInstance utilisée : {}",
+                reply.model.id,
+                reply.instances_verified,
+                reply.instances_total,
+                reply.attestation.instance_id
+            );
+            print_report(&reply.attestation);
+            println!("\nRéponse déchiffrée :\n");
+            if raw {
+                println!("{}", serde_json::to_string_pretty(&reply.response)?);
+            } else {
+                let msg = &reply.response["choices"][0]["message"];
+                match msg["content"].as_str() {
+                    Some(text) => println!("{}", text.trim()),
+                    None => println!("{}", serde_json::to_string_pretty(&reply.response)?),
+                }
+            }
+        }
     }
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    run(Cli::parse()).await
 }
 
 #[cfg(test)]
@@ -29,5 +167,12 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn nonce_is_64_hex_chars() {
+        let n = mycel_core::chutes::attestation_nonce().unwrap();
+        assert_eq!(n.len(), 64);
+        assert!(n.chars().all(|c| c.is_ascii_hexdigit()));
     }
 }

@@ -1,0 +1,327 @@
+//! Client Chutes : liste des modèles, attestation TEE et inférence chiffrée de bout en bout.
+
+pub mod attestation;
+pub mod e2ee;
+pub mod gpu;
+
+use serde::Deserialize;
+
+pub use attestation::AttestationReport;
+
+/// API de gestion et d'E2EE.
+pub const API_BASE: &str = "https://api.chutes.ai";
+/// API d'inférence (liste des modèles).
+pub const LLM_BASE: &str = "https://llm.chutes.ai";
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("requête HTTP : {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("Chutes a répondu {status} sur {endpoint} : {body}")]
+    Api {
+        endpoint: String,
+        status: u16,
+        body: String,
+    },
+    #[error("JSON : {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("chiffrement : {0}")]
+    Crypto(String),
+    #[error("attestation refusée : {0}")]
+    Attestation(String),
+    #[error("{0}")]
+    Other(String),
+}
+
+/// Un modèle du catalogue `/v1/models`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Model {
+    pub id: String,
+    pub chute_id: String,
+    /// Vrai si le modèle tourne dans un TEE (Intel TDX + GPU NVIDIA en mode confidentiel).
+    #[serde(default)]
+    pub confidential_compute: bool,
+    #[serde(default)]
+    pub context_length: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct E2eInstance {
+    pub instance_id: String,
+    /// Clé publique ML-KEM-768, en base64, générée dans le TEE.
+    pub e2e_pubkey: String,
+    /// Nonces d'invocation à usage unique.
+    pub nonces: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct E2eInstances {
+    pub instances: Vec<E2eInstance>,
+    #[serde(default)]
+    pub nonce_expires_in: Option<u64>,
+}
+
+/// Preuve d'attestation d'une instance.
+#[derive(Debug, Clone, Deserialize)]
+pub struct InstanceEvidence {
+    pub instance_id: String,
+    /// Quote Intel TDX, en base64.
+    pub quote: String,
+    #[serde(default)]
+    pub gpu_evidence: Vec<serde_json::Value>,
+    /// Certificat TLS du serveur, DER en base64.
+    pub certificate: String,
+    #[serde(default)]
+    pub signature: Option<String>,
+    #[serde(default)]
+    pub attested_body: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ChuteEvidence {
+    pub evidence: Vec<InstanceEvidence>,
+    #[serde(default)]
+    pub failed_instance_ids: Vec<String>,
+}
+
+/// Résultat d'un échange chiffré avec une instance attestée.
+pub struct SecureReply {
+    pub model: Model,
+    pub attestation: AttestationReport,
+    /// Nombre d'instances attestées avec succès / proposées.
+    pub instances_verified: usize,
+    pub instances_total: usize,
+    /// Réponse déchiffrée (format OpenAI chat completion).
+    pub response: serde_json::Value,
+}
+
+pub struct Client {
+    http: reqwest::Client,
+    api_key: String,
+}
+
+/// Génère un nonce d'attestation : 32 octets aléatoires, en hex.
+pub fn attestation_nonce() -> Result<String, Error> {
+    let mut buf = [0u8; 32];
+    getrandom::fill(&mut buf).map_err(|e| Error::Crypto(format!("aléa indisponible : {e}")))?;
+    Ok(hex::encode(buf))
+}
+
+impl Client {
+    pub fn new(api_key: impl Into<String>) -> Result<Self, Error> {
+        let http = reqwest::Client::builder()
+            .user_agent(concat!("mycel/", env!("CARGO_PKG_VERSION")))
+            .timeout(std::time::Duration::from_secs(180))
+            .build()?;
+        Ok(Self {
+            http,
+            api_key: api_key.into(),
+        })
+    }
+
+    async fn get_json<T: serde::de::DeserializeOwned>(&self, url: String) -> Result<T, Error> {
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.api_key)
+            .send()
+            .await?;
+        let status = resp.status();
+        let body = resp.bytes().await?;
+        if !status.is_success() {
+            return Err(Error::Api {
+                endpoint: url,
+                status: status.as_u16(),
+                body: String::from_utf8_lossy(&body).into_owned(),
+            });
+        }
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    /// Catalogue complet des modèles.
+    pub async fn models(&self) -> Result<Vec<Model>, Error> {
+        #[derive(Deserialize)]
+        struct List {
+            data: Vec<Model>,
+        }
+        let list: List = self.get_json(format!("{LLM_BASE}/v1/models")).await?;
+        Ok(list.data)
+    }
+
+    /// Modèles qui tournent dans un TEE.
+    pub async fn confidential_models(&self) -> Result<Vec<Model>, Error> {
+        Ok(self
+            .models()
+            .await?
+            .into_iter()
+            .filter(|m| m.confidential_compute)
+            .collect())
+    }
+
+    /// Retrouve un modèle TEE par son nom.
+    pub async fn resolve_confidential(&self, model: &str) -> Result<Model, Error> {
+        let found = self
+            .models()
+            .await?
+            .into_iter()
+            .find(|m| m.id == model || m.chute_id == model)
+            .ok_or_else(|| Error::Other(format!("modèle « {model} » introuvable")))?;
+        if !found.confidential_compute {
+            return Err(Error::Other(format!(
+                "« {model} » ne tourne pas dans un TEE (confidential_compute = false)"
+            )));
+        }
+        Ok(found)
+    }
+
+    pub async fn e2e_instances(&self, chute_id: &str) -> Result<E2eInstances, Error> {
+        self.get_json(format!("{API_BASE}/e2e/instances/{chute_id}"))
+            .await
+    }
+
+    pub async fn evidence(&self, chute_id: &str, nonce_hex: &str) -> Result<ChuteEvidence, Error> {
+        self.get_json(format!(
+            "{API_BASE}/chutes/{chute_id}/evidence?nonce={nonce_hex}"
+        ))
+        .await
+    }
+
+    /// Atteste toutes les instances E2EE d'un modèle. Renvoie, pour chaque instance, l'attestation
+    /// ou la raison du refus, plus les instances E2EE découvertes.
+    pub async fn attest(
+        &self,
+        model: &Model,
+    ) -> Result<
+        (
+            E2eInstances,
+            Vec<(String, Result<AttestationReport, Error>)>,
+        ),
+        Error,
+    > {
+        let instances = self.e2e_instances(&model.chute_id).await?;
+        let nonce = attestation_nonce()?;
+        let evidence = self.evidence(&model.chute_id, &nonce).await?;
+
+        let mut results = Vec::new();
+        for inst in &instances.instances {
+            let outcome = match evidence
+                .evidence
+                .iter()
+                .find(|e| e.instance_id == inst.instance_id)
+            {
+                Some(ev) => {
+                    attestation::verify_instance(&self.http, ev, &nonce, &inst.e2e_pubkey).await
+                }
+                None if evidence.failed_instance_ids.contains(&inst.instance_id) => {
+                    Err(Error::Attestation(
+                        "Chutes n'a pas pu récupérer la preuve de cette instance".into(),
+                    ))
+                }
+                None => Err(Error::Attestation(
+                    "aucune preuve fournie pour cette instance".into(),
+                )),
+            };
+            results.push((inst.instance_id.clone(), outcome));
+        }
+        Ok((instances, results))
+    }
+
+    /// Envoie une requête chiffrée à une instance précise et déchiffre la réponse.
+    pub async fn invoke_e2e(
+        &self,
+        chute_id: &str,
+        instance: &E2eInstance,
+        invoke_nonce: &str,
+        path: &str,
+        payload: &serde_json::Value,
+    ) -> Result<serde_json::Value, Error> {
+        let req = e2ee::encrypt_request(&instance.e2e_pubkey, payload)?;
+        let url = format!("{API_BASE}/e2e/invoke");
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.api_key)
+            .header("X-Chute-Id", chute_id)
+            .header("X-Instance-Id", &instance.instance_id)
+            .header("X-E2E-Nonce", invoke_nonce)
+            .header("X-E2E-Stream", "false")
+            .header("X-E2E-Path", path)
+            .header("Content-Type", "application/octet-stream")
+            .body(req.blob)
+            .send()
+            .await?;
+        let status = resp.status();
+        let body = resp.bytes().await?;
+        if !status.is_success() {
+            return Err(Error::Api {
+                endpoint: url,
+                status: status.as_u16(),
+                body: String::from_utf8_lossy(&body).into_owned(),
+            });
+        }
+        req.response_key.decrypt_response(&body)
+    }
+
+    /// Chat de bout en bout : atteste les instances, puis chiffre uniquement vers une instance
+    /// dont l'attestation vient de passer. Rien n'est envoyé si aucune instance n'est attestée.
+    pub async fn secure_chat(
+        &self,
+        model: &str,
+        messages: serde_json::Value,
+        max_tokens: u32,
+    ) -> Result<SecureReply, Error> {
+        let model = self.resolve_confidential(model).await?;
+        let (instances, results) = self.attest(&model).await?;
+        let instances_total = results.len();
+
+        let mut verified = Vec::new();
+        let mut refusals = Vec::new();
+        for (id, outcome) in results {
+            match outcome {
+                Ok(report) => verified.push(report),
+                Err(e) => refusals.push(format!("{id} : {e}")),
+            }
+        }
+        let instances_verified = verified.len();
+
+        let (instance, report) = verified
+            .into_iter()
+            .find_map(|report| {
+                instances
+                    .instances
+                    .iter()
+                    .find(|i| i.instance_id == report.instance_id && !i.nonces.is_empty())
+                    .map(|i| (i, report))
+            })
+            .ok_or_else(|| {
+                Error::Attestation(format!(
+                    "aucune instance attestée disponible ({instances_total} proposée(s)). {}",
+                    refusals.join(" ; ")
+                ))
+            })?;
+
+        let payload = serde_json::json!({
+            "model": model.id,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "stream": false,
+        });
+        let response = self
+            .invoke_e2e(
+                &model.chute_id,
+                instance,
+                &instance.nonces[0],
+                "/v1/chat/completions",
+                &payload,
+            )
+            .await?;
+
+        Ok(SecureReply {
+            model,
+            attestation: report,
+            instances_verified,
+            instances_total,
+            response,
+        })
+    }
+}
