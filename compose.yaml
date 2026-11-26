@@ -1,0 +1,23 @@
+# Passerelle Mycel en local : docker compose up --build
+# Les secrets viennent du fichier .env à la racine (jamais commité).
+services:
+  gateway:
+    build:
+      context: .
+      dockerfile: services/mycel-gateway/Dockerfile
+    environment:
+      CHUTES_API_KEY: ${CHUTES_API_KEY:?CHUTES_API_KEY manquante dans .env}
+      MYCEL_TEST_TOKENS: ${MYCEL_TEST_TOKENS:?MYCEL_TEST_TOKENS manquante dans .env}
+    ports:
+      # Accessible seulement depuis ce PC.
+      - "127.0.0.1:8080:8080"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    # La passerelle n'écrit que sa ligne de démarrage ; on borne quand même les journaux.
+    logging:
+      driver: local
+      options:
+        max-size: "1m"
+        max-file: "1"

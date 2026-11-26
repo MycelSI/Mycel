@@ -6,6 +6,9 @@ use mycel_core::chutes::{AttestationReport, Client};
 #[derive(Parser)]
 #[command(name = "mycel", version, about)]
 struct Cli {
+    /// Appelle Chutes directement avec CHUTES_API_KEY, sans passer par la passerelle.
+    #[arg(long, global = true)]
+    direct: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -40,11 +43,23 @@ enum Command {
     },
 }
 
-fn client() -> Result<Client> {
+/// Adresse de la passerelle si `MYCEL_GATEWAY_URL` n'est pas défini.
+const DEFAULT_GATEWAY: &str = "http://127.0.0.1:8080";
+
+/// Par défaut, tout passe par la passerelle Mycel : la clé Chutes n'est pas nécessaire ici.
+fn client(direct: bool) -> Result<Client> {
     let _ = dotenvy::dotenv();
-    let key = std::env::var("CHUTES_API_KEY")
-        .context("CHUTES_API_KEY absente : ajoute-la dans le fichier .env à la racine du dépôt")?;
-    Ok(Client::new(key)?)
+    if direct {
+        let key = std::env::var("CHUTES_API_KEY")
+            .context("CHUTES_API_KEY absente : ajoute-la dans le fichier .env")?;
+        eprintln!("Connexion directe à Chutes");
+        return Ok(Client::new(key)?);
+    }
+    let url = std::env::var("MYCEL_GATEWAY_URL").unwrap_or_else(|_| DEFAULT_GATEWAY.into());
+    let token = std::env::var("MYCEL_TOKEN")
+        .context("MYCEL_TOKEN absent : ajoute le jeton de test de la passerelle dans .env")?;
+    eprintln!("Via la passerelle {url}");
+    Ok(Client::with_gateway(&url, token)?)
 }
 
 fn print_report(r: &AttestationReport) {
@@ -80,7 +95,7 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Version => println!("mycel-core {}", mycel_core::version()),
 
         Command::Models { all } => {
-            let client = client()?;
+            let client = client(cli.direct)?;
             let mut models = client.models().await?;
             if !all {
                 models.retain(|m| m.confidential_compute);
@@ -98,7 +113,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
 
         Command::Attest { model } => {
-            let client = client()?;
+            let client = client(cli.direct)?;
             let model = client.resolve_confidential(&model).await?;
             println!("Attestation de {} (chute {})", model.id, model.chute_id);
             let (_, results) = client.attest(&model).await?;
@@ -128,7 +143,7 @@ async fn run(cli: Cli) -> Result<()> {
             max_tokens,
             raw,
         } => {
-            let client = client()?;
+            let client = client(cli.direct)?;
             let messages = serde_json::json!([{"role": "user", "content": message}]);
             let reply = client.secure_chat(&model, messages, max_tokens).await?;
             println!(

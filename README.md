@@ -6,7 +6,8 @@ Monorepo de Mycel.
 crates/
   mycel-core/   cœur en Rust (bibliothèque)
   mycel-cli/    outil en ligne de commande (binaire `mycel`)
-services/       services backend
+services/
+  mycel-gateway/ passerelle : relaie le chiffré vers Chutes, n'enregistre rien
 apps/           applications
 .github/        CI GitHub Actions
 ```
@@ -20,6 +21,10 @@ Prérequis : Rust via [rustup](https://rustup.rs). La toolchain est fixée par
 cargo build                 # compiler tout le workspace
 cargo test                  # lancer les tests
 cargo run -p mycel-cli -- version
+docker compose up --build   # passerelle locale sur 127.0.0.1:8080
+cargo run -p mycel-cli -- models
+cargo run -p mycel-cli -- attest Qwen/Qwen3.6-27B-TEE
+cargo run -p mycel-cli -- chat Qwen/Qwen3.6-27B-TEE "Bonjour"
 cargo fmt --all             # formater
 cargo clippy --workspace --all-targets
 ```

@@ -95,9 +95,15 @@ pub struct SecureReply {
     pub response: serde_json::Value,
 }
 
+/// Client Chutes. Il parle soit directement à Chutes (avec une clé API Chutes), soit à une
+/// passerelle Mycel (avec un jeton Mycel), qui expose les mêmes chemins. Dans les deux cas,
+/// l'attestation et le chiffrement se font ici, côté client.
 pub struct Client {
     http: reqwest::Client,
-    api_key: String,
+    /// Clé API Chutes ou jeton de la passerelle.
+    token: String,
+    api_base: String,
+    llm_base: String,
 }
 
 /// Génère un nonce d'attestation : 32 octets aléatoires, en hex.
@@ -108,24 +114,32 @@ pub fn attestation_nonce() -> Result<String, Error> {
 }
 
 impl Client {
+    /// Accès direct à Chutes avec une clé API Chutes.
     pub fn new(api_key: impl Into<String>) -> Result<Self, Error> {
+        Self::build(api_key.into(), API_BASE.into(), LLM_BASE.into())
+    }
+
+    /// Accès via une passerelle Mycel. La clé Chutes reste sur la passerelle.
+    pub fn with_gateway(gateway_url: &str, token: impl Into<String>) -> Result<Self, Error> {
+        let base = gateway_url.trim_end_matches('/').to_string();
+        Self::build(token.into(), base.clone(), base)
+    }
+
+    fn build(token: String, api_base: String, llm_base: String) -> Result<Self, Error> {
         let http = reqwest::Client::builder()
             .user_agent(concat!("mycel/", env!("CARGO_PKG_VERSION")))
             .timeout(std::time::Duration::from_secs(180))
             .build()?;
         Ok(Self {
             http,
-            api_key: api_key.into(),
+            token,
+            api_base,
+            llm_base,
         })
     }
 
     async fn get_json<T: serde::de::DeserializeOwned>(&self, url: String) -> Result<T, Error> {
-        let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(&self.api_key)
-            .send()
-            .await?;
+        let resp = self.http.get(&url).bearer_auth(&self.token).send().await?;
         let status = resp.status();
         let body = resp.bytes().await?;
         if !status.is_success() {
@@ -144,7 +158,9 @@ impl Client {
         struct List {
             data: Vec<Model>,
         }
-        let list: List = self.get_json(format!("{LLM_BASE}/v1/models")).await?;
+        let list: List = self
+            .get_json(format!("{}/v1/models", self.llm_base))
+            .await?;
         Ok(list.data)
     }
 
@@ -175,13 +191,14 @@ impl Client {
     }
 
     pub async fn e2e_instances(&self, chute_id: &str) -> Result<E2eInstances, Error> {
-        self.get_json(format!("{API_BASE}/e2e/instances/{chute_id}"))
+        self.get_json(format!("{}/e2e/instances/{chute_id}", self.api_base))
             .await
     }
 
     pub async fn evidence(&self, chute_id: &str, nonce_hex: &str) -> Result<ChuteEvidence, Error> {
         self.get_json(format!(
-            "{API_BASE}/chutes/{chute_id}/evidence?nonce={nonce_hex}"
+            "{}/chutes/{chute_id}/evidence?nonce={nonce_hex}",
+            self.api_base
         ))
         .await
     }
@@ -236,11 +253,11 @@ impl Client {
         payload: &serde_json::Value,
     ) -> Result<serde_json::Value, Error> {
         let req = e2ee::encrypt_request(&instance.e2e_pubkey, payload)?;
-        let url = format!("{API_BASE}/e2e/invoke");
+        let url = format!("{}/e2e/invoke", self.api_base);
         let resp = self
             .http
             .post(&url)
-            .bearer_auth(&self.api_key)
+            .bearer_auth(&self.token)
             .header("X-Chute-Id", chute_id)
             .header("X-Instance-Id", &instance.instance_id)
             .header("X-E2E-Nonce", invoke_nonce)
