@@ -1,12 +1,14 @@
 //! Client Chutes : liste des modèles, attestation TEE et inférence chiffrée de bout en bout.
 
 pub mod attestation;
+pub mod beacon;
 pub mod e2ee;
 pub mod gpu;
 
 use serde::Deserialize;
 
 pub use attestation::AttestationReport;
+pub use beacon::{Beacon, Freshness};
 
 /// API de gestion et d'E2EE.
 pub const API_BASE: &str = "https://api.chutes.ai";
@@ -84,10 +86,30 @@ pub struct ChuteEvidence {
     pub failed_instance_ids: Vec<String>,
 }
 
+/// Preuve partagée servie par la passerelle : un tour drand et la preuve Chutes obtenue avec
+/// le nonce qui en dérive (voir [`beacon`]).
+#[derive(Debug, Clone, Deserialize)]
+pub struct SharedEvidence {
+    pub beacon: Beacon,
+    #[serde(flatten)]
+    pub evidence: ChuteEvidence,
+}
+
+/// Résultat de l'attestation des instances d'un modèle.
+pub struct Attestation {
+    pub instances: E2eInstances,
+    /// Pour chaque instance : le rapport, ou la raison du refus.
+    pub results: Vec<(String, Result<AttestationReport, Error>)>,
+    /// Fraîcheur prouvée par drand (via la passerelle). `None` en accès direct : le nonce a
+    /// alors été tiré au hasard par ce client.
+    pub freshness: Option<Freshness>,
+}
+
 /// Résultat d'un échange chiffré avec une instance attestée.
 pub struct SecureReply {
     pub model: Model,
     pub attestation: AttestationReport,
+    pub freshness: Option<Freshness>,
     /// Nombre d'instances attestées avec succès / proposées.
     pub instances_verified: usize,
     pub instances_total: usize,
@@ -104,6 +126,8 @@ pub struct Client {
     token: String,
     api_base: String,
     llm_base: String,
+    /// Vrai si l'on passe par une passerelle Mycel (preuves partagées, fraîcheur drand).
+    via_gateway: bool,
 }
 
 /// Génère un nonce d'attestation : 32 octets aléatoires, en hex.
@@ -116,16 +140,21 @@ pub fn attestation_nonce() -> Result<String, Error> {
 impl Client {
     /// Accès direct à Chutes avec une clé API Chutes.
     pub fn new(api_key: impl Into<String>) -> Result<Self, Error> {
-        Self::build(api_key.into(), API_BASE.into(), LLM_BASE.into())
+        Self::build(api_key.into(), API_BASE.into(), LLM_BASE.into(), false)
     }
 
     /// Accès via une passerelle Mycel. La clé Chutes reste sur la passerelle.
     pub fn with_gateway(gateway_url: &str, token: impl Into<String>) -> Result<Self, Error> {
         let base = gateway_url.trim_end_matches('/').to_string();
-        Self::build(token.into(), base.clone(), base)
+        Self::build(token.into(), base.clone(), base, true)
     }
 
-    fn build(token: String, api_base: String, llm_base: String) -> Result<Self, Error> {
+    fn build(
+        token: String,
+        api_base: String,
+        llm_base: String,
+        via_gateway: bool,
+    ) -> Result<Self, Error> {
         let http = reqwest::Client::builder()
             .user_agent(concat!("mycel/", env!("CARGO_PKG_VERSION")))
             .timeout(std::time::Duration::from_secs(180))
@@ -135,6 +164,7 @@ impl Client {
             token,
             api_base,
             llm_base,
+            via_gateway,
         })
     }
 
@@ -203,21 +233,30 @@ impl Client {
         .await
     }
 
+    /// Preuve partagée de la passerelle (une preuve par modèle, renouvelée toutes les
+    /// quelques minutes).
+    pub async fn shared_evidence(&self, chute_id: &str) -> Result<SharedEvidence, Error> {
+        self.get_json(format!("{}/mycel/attestation/{chute_id}", self.api_base))
+            .await
+    }
+
     /// Atteste toutes les instances E2EE d'un modèle. Renvoie, pour chaque instance, l'attestation
     /// ou la raison du refus, plus les instances E2EE découvertes.
-    pub async fn attest(
-        &self,
-        model: &Model,
-    ) -> Result<
-        (
-            E2eInstances,
-            Vec<(String, Result<AttestationReport, Error>)>,
-        ),
-        Error,
-    > {
+    ///
+    /// En accès direct, le nonce est tiré au hasard ici. Via la passerelle, la preuve est
+    /// partagée : son nonce doit dériver d'un tour drand récent, vérifié ici. Sinon, rien ne
+    /// passe.
+    pub async fn attest(&self, model: &Model) -> Result<Attestation, Error> {
         let instances = self.e2e_instances(&model.chute_id).await?;
-        let nonce = attestation_nonce()?;
-        let evidence = self.evidence(&model.chute_id, &nonce).await?;
+        let (nonce, evidence, freshness) = if self.via_gateway {
+            let shared = self.shared_evidence(&model.chute_id).await?;
+            let fresh = shared.beacon.verify_now()?;
+            (fresh.nonce_hex.clone(), shared.evidence, Some(fresh))
+        } else {
+            let nonce = attestation_nonce()?;
+            let evidence = self.evidence(&model.chute_id, &nonce).await?;
+            (nonce, evidence, None)
+        };
 
         let mut results = Vec::new();
         for inst in &instances.instances {
@@ -240,7 +279,11 @@ impl Client {
             };
             results.push((inst.instance_id.clone(), outcome));
         }
-        Ok((instances, results))
+        Ok(Attestation {
+            instances,
+            results,
+            freshness,
+        })
     }
 
     /// Envoie une requête chiffrée à une instance précise et déchiffre la réponse.
@@ -288,7 +331,11 @@ impl Client {
         max_tokens: u32,
     ) -> Result<SecureReply, Error> {
         let model = self.resolve_confidential(model).await?;
-        let (instances, results) = self.attest(&model).await?;
+        let Attestation {
+            instances,
+            results,
+            freshness,
+        } = self.attest(&model).await?;
         let instances_total = results.len();
 
         let mut verified = Vec::new();
@@ -336,6 +383,7 @@ impl Client {
         Ok(SecureReply {
             model,
             attestation: report,
+            freshness,
             instances_verified,
             instances_total,
             response,

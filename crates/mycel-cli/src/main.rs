@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use mycel_core::chutes::{AttestationReport, Client};
+use mycel_core::chutes::{AttestationReport, Client, Freshness};
 
 /// Outil en ligne de commande de Mycel.
 #[derive(Parser)]
@@ -62,6 +62,16 @@ fn client(direct: bool) -> Result<Client> {
     Ok(Client::with_gateway(&url, token)?)
 }
 
+fn print_freshness(f: Option<&Freshness>) {
+    match f {
+        Some(f) => println!(
+            "    Fraîcheur             : beacon drand n°{} vérifié, il y a {} s (preuve partagée)",
+            f.round, f.age_secs
+        ),
+        None => println!("    Fraîcheur             : nonce aléatoire de ce client"),
+    }
+}
+
 fn print_report(r: &AttestationReport) {
     println!(
         "    TDX (DCAP)            : signature Intel valide, TCB {}",
@@ -116,7 +126,9 @@ async fn run(cli: Cli) -> Result<()> {
             let client = client(cli.direct)?;
             let model = client.resolve_confidential(&model).await?;
             println!("Attestation de {} (chute {})", model.id, model.chute_id);
-            let (_, results) = client.attest(&model).await?;
+            let att = client.attest(&model).await?;
+            let results = att.results;
+            print_freshness(att.freshness.as_ref());
             if results.is_empty() {
                 bail!("aucune instance E2EE active pour ce modèle");
             }
@@ -153,6 +165,7 @@ async fn run(cli: Cli) -> Result<()> {
                 reply.instances_total,
                 reply.attestation.instance_id
             );
+            print_freshness(reply.freshness.as_ref());
             print_report(&reply.attestation);
             println!("\nRéponse déchiffrée :\n");
             if raw {

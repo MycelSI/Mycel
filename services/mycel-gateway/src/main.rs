@@ -9,6 +9,7 @@
 //! - `GET  /v1/models`                           catalogue, mis en cache 60 s
 //! - `GET  /e2e/instances/{chute_id}`            clés publiques + nonces, depuis un stock partagé
 //! - `GET  /chutes/{chute_id}/evidence?nonce=…`  preuve d'attestation (le client la vérifie)
+//! - `GET  /mycel/attestation/{chute_id}`        preuve partagée, avec nonce tiré d'un tour drand
 //! - `POST /e2e/invoke`                          blob chiffré, réponse chiffrée renvoyée en flux
 
 use std::collections::{HashMap, VecDeque};
@@ -23,6 +24,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
 
@@ -37,6 +39,17 @@ const EVIDENCE_PER_MINUTE: usize = 60;
 /// Marge avant l'expiration des nonces annoncée par Chutes.
 const NONCE_SAFETY_MARGIN: Duration = Duration::from_secs(10);
 const MODELS_CACHE_TTL: Duration = Duration::from_secs(60);
+/// Durée de vie d'une preuve partagée. Le client refuse un tour drand de plus de 10 min.
+const SHARED_EVIDENCE_TTL: Duration = Duration::from_secs(5 * 60);
+/// Âge minimal avant de renouveler une preuve pour couvrir une nouvelle instance.
+const SHARED_EVIDENCE_MIN_AGE: Duration = Duration::from_secs(60);
+/// Réseau drand quicknet et ses relais publics, essayés dans l'ordre.
+const DRAND_CHAIN: &str = "52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971";
+const DRAND_RELAYS: &[&str] = &[
+    "https://api.drand.sh",
+    "https://api2.drand.sh",
+    "https://drand.cloudflare.com",
+];
 
 // ---------------------------------------------------------------------------
 // Configuration et état
@@ -132,6 +145,19 @@ impl Window {
     }
 }
 
+/// Preuve partagée d'un chute : réponse JSON prête à servir, et les instances qu'elle couvre.
+struct SharedEvidence {
+    fetched_at: Instant,
+    instance_ids: Vec<String>,
+    body: Bytes,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Beacon {
+    round: u64,
+    signature: String,
+}
+
 struct AppState {
     cfg: Config,
     http: reqwest::Client,
@@ -139,6 +165,7 @@ struct AppState {
     instances_window: Mutex<Window>,
     evidence_window: Mutex<Window>,
     models_cache: Mutex<Option<(Instant, Bytes)>>,
+    shared_evidence: Mutex<HashMap<String, SharedEvidence>>,
 }
 
 type Shared = Arc<AppState>;
@@ -379,6 +406,133 @@ async fn evidence(
     passthrough(resp).await
 }
 
+/// Dernier tour drand quicknet. La passerelle ne le vérifie pas : c'est le client qui le fait.
+async fn latest_beacon(http: &reqwest::Client) -> Result<Beacon, ApiError> {
+    for relay in DRAND_RELAYS {
+        let url = format!("{relay}/{DRAND_CHAIN}/public/latest");
+        let Ok(resp) = http.get(&url).timeout(Duration::from_secs(5)).send().await else {
+            continue;
+        };
+        let Ok(resp) = resp.error_for_status() else {
+            continue;
+        };
+        if let Ok(b) = resp.json::<Beacon>().await {
+            return Ok(b);
+        }
+    }
+    Err(ApiError::new(
+        StatusCode::BAD_GATEWAY,
+        "beacon drand injoignable",
+    ))
+}
+
+/// Nonce d'attestation dérivé d'un tour : `hex(SHA256(signature))`, comme côté client.
+fn beacon_nonce(b: &Beacon) -> Result<String, ApiError> {
+    let sig = hex::decode(&b.signature)
+        .map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "beacon drand illisible"))?;
+    Ok(hex::encode(Sha256::digest(&sig)))
+}
+
+/// Demande une preuve à Chutes avec un nonce drand et la prépare pour tous les clients.
+async fn fetch_shared_evidence(
+    state: &AppState,
+    chute_id: &str,
+) -> Result<SharedEvidence, ApiError> {
+    let beacon = latest_beacon(&state.http).await?;
+    let nonce = beacon_nonce(&beacon)?;
+    state
+        .evidence_window
+        .lock()
+        .await
+        .try_hit()
+        .map_err(ApiError::rate_limited)?;
+    let resp = state
+        .http
+        .get(format!(
+            "{CHUTES_API}/chutes/{chute_id}/evidence?nonce={nonce}"
+        ))
+        .bearer_auth(&state.cfg.chutes_api_key)
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            format!("Chutes a refusé la preuve ({})", resp.status().as_u16()),
+        ));
+    }
+    let mut doc: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "réponse Chutes illisible"))?;
+    let instance_ids = doc["evidence"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|e| e["instance_id"].as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let obj = doc
+        .as_object_mut()
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, "réponse Chutes illisible"))?;
+    obj.insert(
+        "beacon".into(),
+        serde_json::to_value(&beacon).expect("beacon sérialisable"),
+    );
+    let body = serde_json::to_vec(&doc).expect("JSON sérialisable");
+    Ok(SharedEvidence {
+        fetched_at: Instant::now(),
+        instance_ids,
+        body: Bytes::from(body),
+    })
+}
+
+/// Preuve partagée : une seule demande à Chutes par modèle toutes les 5 minutes, quel que
+/// soit le nombre de clients. Le client vérifie le tour drand, donc sa fraîcheur.
+async fn shared_attestation(
+    State(state): State<Shared>,
+    Path(chute_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    authorize(&state, &headers)?;
+    if !is_uuid(&chute_id) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "chute_id invalide"));
+    }
+
+    // Instances connues du stock de nonces : une preuve qui n'en couvre pas une est incomplète.
+    let known: Vec<String> = state
+        .pools
+        .lock()
+        .await
+        .get(&chute_id)
+        .map(|p| p.instances.iter().map(|i| i.instance_id.clone()).collect())
+        .unwrap_or_default();
+
+    let mut cache = state.shared_evidence.lock().await;
+    let refresh = match cache.get(&chute_id) {
+        None => true,
+        Some(e) => {
+            let age = e.fetched_at.elapsed();
+            let incomplete = known.iter().any(|id| !e.instance_ids.contains(id));
+            age >= SHARED_EVIDENCE_TTL || (incomplete && age >= SHARED_EVIDENCE_MIN_AGE)
+        }
+    };
+    if refresh {
+        match fetch_shared_evidence(&state, &chute_id).await {
+            Ok(fresh) => {
+                cache.insert(chute_id.clone(), fresh);
+            }
+            // Échec du renouvellement : on garde une preuve encore valable si on en a une.
+            Err(e) => match cache.get(&chute_id) {
+                Some(old) if old.fetched_at.elapsed() < SHARED_EVIDENCE_TTL => {}
+                _ => return Err(e),
+            },
+        }
+    }
+    let body = cache.get(&chute_id).expect("preuve en cache").body.clone();
+    Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
+}
+
 fn required_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str, ApiError> {
     headers
         .get(name)
@@ -444,6 +598,7 @@ fn app(state: Shared) -> Router {
         .route("/v1/models", get(models))
         .route("/e2e/instances/{chute_id}", get(e2e_instances))
         .route("/chutes/{chute_id}/evidence", get(evidence))
+        .route("/mycel/attestation/{chute_id}", get(shared_attestation))
         .route("/e2e/invoke", post(invoke))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
@@ -487,6 +642,7 @@ async fn main() {
         instances_window: Mutex::new(Window::new(INSTANCES_PER_MINUTE)),
         evidence_window: Mutex::new(Window::new(EVIDENCE_PER_MINUTE)),
         models_cache: Mutex::new(None),
+        shared_evidence: Mutex::new(HashMap::new()),
     });
 
     let listener = tokio::net::TcpListener::bind(addr)
@@ -522,6 +678,19 @@ mod tests {
         assert!(!is_token("a/b", 64));
         assert!(!is_token("", 64));
         assert!(!is_token(&"a".repeat(65), 64));
+    }
+
+    #[test]
+    fn beacon_nonce_matches_drand_randomness() {
+        // Tour réel de quicknet : le relais publie randomness = SHA256(signature).
+        let b = Beacon {
+            round: 34_325_565,
+            signature: "b94538b3bf2e616b05b2a1a755ccb7dda5b7b28a240c903a97985016f8b88c9ac507231982282e5e0bde800f889adc25".into(),
+        };
+        assert_eq!(
+            beacon_nonce(&b).ok().unwrap(),
+            "10cdf504ab151be5efb93b33fcd8fc86f8bfd731c0bf3d4165544aaa46fd199f"
+        );
     }
 
     #[test]
