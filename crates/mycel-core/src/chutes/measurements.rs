@@ -16,7 +16,7 @@ use crate::chutes::Error;
 
 /// Liste publique de Chutes.
 pub const CHUTES_MEASUREMENTS_URL: &str = "https://api.chutes.ai/servers/tdx/measurements";
-/// Copie du 27 novembre 2026 (images 1.4.0 et 1.4.1).
+/// Copie du 27 novembre 2026 (42 configurations, images 1.4.0 à 1.5.0).
 const EMBEDDED: &str = include_str!("tdx_measurements.json");
 
 /// Une configuration de référence (une image Chutes sur un type de machine).
