@@ -149,8 +149,10 @@ impl Meter {
         }
         let mut factors = self.input_factor.lock().ok()?;
         let factor = factors.entry(chute_id.to_string()).or_insert(1.0);
-        // Volume trop faible : pas assez fiable pour recaler.
-        if ours.input_tokens >= 2000 && real.input_tokens > 0 {
+        // On ne recale que si l'heure est complète des deux côtés : même nombre de requêtes.
+        // Sinon (redémarrage en cours d'heure, clé Chutes utilisée ailleurs), l'écart ne dit
+        // rien de notre estimation. Volume trop faible : pas assez fiable non plus.
+        if ours.requests == real.requests && ours.input_tokens >= 2000 && real.input_tokens > 0 {
             let ratio = real.input_tokens as f64 / ours.input_tokens as f64;
             // Recalage progressif, borné.
             *factor = (*factor * (1.0 + 0.3 * (ratio - 1.0))).clamp(0.5, 5.0);
@@ -450,6 +452,36 @@ mod tests {
         assert!(m.reconcile(CHUTE, hour, real).is_none());
         // Les estimations suivantes tiennent compte du facteur.
         assert_eq!(m.estimate_input(CHUTE, 2480 + 140), 130);
+    }
+
+    #[test]
+    fn incomplete_hours_do_not_move_the_factor() {
+        let m = Meter::new(1);
+        let hour = current_hour();
+        m.record(
+            0,
+            CHUTE,
+            hour,
+            &Recorded {
+                input: 10_000,
+                output: 500,
+                request_bytes: 0,
+                estimated: true,
+            },
+        );
+        // Chutes a vu 3 requêtes, nous 1 : redémarrage ou clé utilisée ailleurs.
+        let r = m
+            .reconcile(
+                CHUTE,
+                hour,
+                HourAgg {
+                    requests: 3,
+                    input_tokens: 30_000,
+                    output_tokens: 1500,
+                },
+            )
+            .unwrap();
+        assert_eq!(r.input_factor_after, 1.0);
     }
 
     #[test]
