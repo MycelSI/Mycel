@@ -1,0 +1,48 @@
+# Passerelle Mycel en production, derrière Caddy (HTTPS).
+#   cd deploy && docker compose up -d --build
+# Les secrets viennent de deploy/.env (jamais commité, chmod 600).
+services:
+  gateway:
+    build:
+      context: ..
+      dockerfile: services/mycel-gateway/Dockerfile
+    environment:
+      CHUTES_API_KEY: ${CHUTES_API_KEY:?CHUTES_API_KEY manquante dans deploy/.env}
+      MYCEL_TEST_TOKENS: ${MYCEL_TEST_TOKENS:?MYCEL_TEST_TOKENS manquante dans deploy/.env}
+    # Aucun port publié : seul Caddy peut joindre la passerelle.
+    expose: ["8080"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    logging: &logs
+      driver: local
+      options:
+        max-size: "1m"
+        max-file: "1"
+        compress: "false"
+
+  caddy:
+    image: caddy:2
+    depends_on: [gateway]
+    environment:
+      MYCEL_DOMAIN: ${MYCEL_DOMAIN:-}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    logging: *logs
+
+volumes:
+  caddy_data:
+  caddy_config:

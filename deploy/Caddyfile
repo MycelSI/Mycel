@@ -1,0 +1,43 @@
+# Caddy : HTTPS automatique (Let's Encrypt) devant la passerelle Mycel.
+#
+# Vie privée :
+# - pas de journal d'accès (aucune directive `log` dans le site) ;
+# - les journaux d'erreur sont filtrés : ni IP, ni port, ni en-têtes, ni chemin.
+{
+	log default {
+		output stderr
+		format filter {
+			wrap console
+			fields {
+				request>remote_ip delete
+				request>client_ip delete
+				request>remote_port delete
+				request>headers delete
+				request>uri delete
+				request>tls delete
+			}
+		}
+		level WARN
+	}
+}
+
+{$MYCEL_DOMAIN} {
+	encode zstd gzip
+
+	# En-têtes de sécurité.
+	header {
+		Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		-Server
+	}
+
+	reverse_proxy gateway:8080 {
+		# On ne transmet pas l'IP du client à la passerelle : elle n'en a pas besoin.
+		header_up -X-Forwarded-For
+		header_up -X-Real-IP
+		header_up -Forwarded
+		# Réponses en streaming envoyées immédiatement.
+		flush_interval -1
+	}
+}

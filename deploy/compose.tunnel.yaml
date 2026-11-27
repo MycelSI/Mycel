@@ -1,0 +1,7 @@
+# Mode sans domaine : passerelle seule, joignable uniquement depuis le VPS lui-même
+# (127.0.0.1). On s'y connecte depuis son PC par un tunnel SSH, voir README.
+#   docker compose -f compose.yaml -f compose.tunnel.yaml up -d --build gateway
+services:
+  gateway:
+    ports:
+      - "127.0.0.1:8080:8080"
