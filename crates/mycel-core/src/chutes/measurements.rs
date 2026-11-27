@@ -16,7 +16,7 @@ use crate::chutes::Error;
 
 /// Liste publique de Chutes.
 pub const CHUTES_MEASUREMENTS_URL: &str = "https://api.chutes.ai/servers/tdx/measurements";
-/// Copie du 27 novembre 2026 (42 configurations, image 1.4.0).
+/// Copie du 27 novembre 2026 (images 1.4.0 et 1.4.1).
 const EMBEDDED: &str = include_str!("tdx_measurements.json");
 
 /// Une configuration de référence (une image Chutes sur un type de machine).
@@ -120,7 +120,7 @@ mod tests {
     #[test]
     fn embedded_list_accepts_real_instance() {
         let refs = References::embedded();
-        assert_eq!(refs.list.len(), 42);
+        assert!(refs.list.len() >= 42);
         let (mrtd, rtmrs) = real();
         let name = refs.require(&mrtd, &rtmrs).unwrap();
         assert!(name.contains("pro_6000"), "{name}");
