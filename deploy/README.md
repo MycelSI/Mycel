@@ -1,79 +1,65 @@
-# Déployer la passerelle Mycel sur un VPS (Ubuntu 24.04)
+# Déployer la passerelle Mycel sur un VPS (Ubuntu 24.04 ou 26.04)
 
 Deux modes :
-- **Tunnel (sans domaine)** : la passerelle n'est pas exposée sur Internet. On la teste depuis son PC par un tunnel SSH.
+- **Tunnel (sans domaine)** : la passerelle n'est pas exposée sur Internet. On l'utilise depuis son PC par un tunnel SSH.
 - **Production (avec domaine)** : Caddy publie la passerelle en HTTPS, avec un certificat Let's Encrypt automatique.
 
+L'image est **construite sur le PC puis envoyée au VPS**. Ça évite de compiler du Rust sur un petit serveur, et le VPS n'a pas besoin d'accéder au dépôt.
+
+Dans les exemples, `mycel-vps` est un raccourci défini dans `~/.ssh/config` (hôte, port, utilisateur, clé).
+
 ## 1. Préparer le VPS (une seule fois)
-Depuis ton PC :
 ```sh
-scp deploy/setup-vps.sh root@IP_DU_VPS:/root/
-ssh root@IP_DU_VPS "bash /root/setup-vps.sh"
+scp deploy/setup-vps.sh mycel-vps:~/
+ssh mycel-vps "sudo bash ~/setup-vps.sh PORT_SSH && rm ~/setup-vps.sh"
 ```
-Ce script installe Docker, crée l'utilisateur `mycel`, active les mises à jour de sécurité automatiques et ouvre seulement les ports 22, 80 et 443 dans le pare-feu.
+Le script installe seulement Docker et crée `/opt/mycel`, accessible à root seulement. Il ne fait **pas** de mise à jour complète du système et ne modifie pas les règles existantes du pare-feu, ce qui le rend sûr sur un serveur qui fait déjà tourner d'autres services. **Donne le bon port SSH**, sinon tu risques de perdre l'accès au serveur.
 
-## 2. Récupérer le code (dépôt privé : clé de déploiement)
-Sur le VPS, en tant que `mycel` :
+## 2. Envoyer l'image et la configuration (depuis le PC)
 ```sh
-sudo -iu mycel
-ssh-keygen -t ed25519 -N "" -f ~/.ssh/mycel_deploy
-cat ~/.ssh/mycel_deploy.pub
+cd deploy
+CHUTES_API_KEY=x MYCEL_TEST_TOKENS=x docker compose build gateway
+docker save mycel-gateway:latest | gzip | ssh mycel-vps "gunzip | sudo docker load"
+scp compose.yaml compose.tunnel.yaml Caddyfile mycel-vps:/tmp/
+ssh mycel-vps "cd /tmp && sudo install -m 0644 compose.yaml compose.tunnel.yaml Caddyfile /opt/mycel/ && rm compose.yaml compose.tunnel.yaml Caddyfile"
 ```
-Sur GitHub, ouvre **MycelSI/Mycel → Settings → Deploy keys → Add deploy key**, colle la clé et laisse « Allow write access » **décoché** (lecture seule). Ensuite :
-```sh
-cat >> ~/.ssh/config <<'EOF'
-Host github.com
-  IdentityFile ~/.ssh/mycel_deploy
-EOF
-git clone git@github.com:MycelSI/Mycel.git ~/Mycel
-```
-Quand le dépôt sera public, un simple `git clone https://github.com/MycelSI/Mycel.git` suffira.
 
-## 3. Les secrets
+## 3. Les secrets (une seule fois, ou quand une clé change)
+Le fichier `/opt/mycel/.env` contient `CHUTES_API_KEY`, `MYCEL_TEST_TOKENS` et `MYCEL_DOMAIN` (voir `.env.example`). Il doit être en `chmod 600` et appartenir à root :
 ```sh
-cd ~/Mycel/deploy
-cp .env.example .env
-chmod 600 .env
-nano .env        # CHUTES_API_KEY, MYCEL_TEST_TOKENS ; MYCEL_DOMAIN vide pour l'instant
+ssh mycel-vps "sudo sh -c 'umask 077 && nano /opt/mycel/.env'"
 ```
 
 ## 4a. Lancer en mode tunnel (sans domaine)
-Sur le VPS :
 ```sh
-cd ~/Mycel/deploy
-docker compose -f compose.yaml -f compose.tunnel.yaml up -d --build gateway
+ssh mycel-vps "sudo sh -c 'cd /opt/mycel && docker compose -f compose.yaml -f compose.tunnel.yaml up -d --no-build gateway'"
 ```
-Sur ton PC, ouvre le tunnel et laisse ce terminal ouvert :
+Sur le PC, ouvre le tunnel et laisse ce terminal ouvert :
 ```sh
-ssh -N -L 8080:127.0.0.1:8080 mycel@IP_DU_VPS
+ssh -N -L 8080:127.0.0.1:8080 mycel-vps
 ```
-Dans un autre terminal, avec `MYCEL_GATEWAY_URL=http://127.0.0.1:8080` dans ton `.env` :
+Puis, avec `MYCEL_GATEWAY_URL=http://127.0.0.1:8080` dans ton `.env` :
 ```sh
 cargo run -p mycel-cli -- chat Qwen/Qwen3.6-27B-TEE "Bonjour"
 ```
-Le trafic passe par le tunnel SSH chiffré jusqu'au VPS, puis par la passerelle jusqu'à Chutes.
 
 ## 4b. Passer en production (avec domaine)
 1. Chez ton registraire, crée un enregistrement **A** (et **AAAA** pour l'IPv6) : `api.ton-domaine` → IP du VPS.
-2. Dans `deploy/.env` : `MYCEL_DOMAIN=api.ton-domaine`.
-3. Sur le VPS :
+2. Ouvre 80 et 443 : `ssh mycel-vps "sudo ufw allow 80/tcp && sudo ufw allow 443/tcp && sudo ufw allow 443/udp"`.
+3. Mets `MYCEL_DOMAIN=api.ton-domaine` dans `/opt/mycel/.env`.
+4. Relance sans le mode tunnel :
    ```sh
-   cd ~/Mycel/deploy
-   docker compose down
-   docker compose up -d --build
+   ssh mycel-vps "sudo sh -c 'cd /opt/mycel && docker compose -f compose.yaml -f compose.tunnel.yaml down && docker compose up -d --no-build'"
    ```
-4. Sur ton PC : `MYCEL_GATEWAY_URL=https://api.ton-domaine`.
+5. Sur le PC : `MYCEL_GATEWAY_URL=https://api.ton-domaine`.
 
 Caddy obtient le certificat tout seul au premier démarrage.
 
 ## Mettre à jour
-```sh
-cd ~/Mycel && git pull && cd deploy && docker compose up -d --build
-# en mode tunnel : ajoute -f compose.yaml -f compose.tunnel.yaml ... gateway
-```
+Refais l'étape 2, puis relance la même commande qu'à l'étape 4a ou 4b.
 
 ## Vie privée
 - La passerelle n'écrit qu'une ligne au démarrage. Aucun journal par requête.
 - Caddy n'a pas de journal d'accès. Ses journaux d'erreur sont filtrés : pas d'IP, de port, d'en-têtes ni de chemin.
 - Caddy ne transmet pas l'IP du client à la passerelle.
-- Note : Docker contourne `ufw` pour les ports qu'il publie. Seul Caddy publie des ports (80 et 443, voulus publics) ; en mode tunnel, la passerelle n'écoute que sur 127.0.0.1.
+- Docker contourne `ufw` pour les ports qu'il publie. Seul Caddy publie des ports (80 et 443, voulus publics). En mode tunnel, la passerelle n'écoute que sur 127.0.0.1.

@@ -3,6 +3,8 @@
 # Les secrets viennent de deploy/.env (jamais commité, chmod 600).
 services:
   gateway:
+    # Image construite sur un PC puis envoyée au VPS (voir README), ou construite sur place.
+    image: mycel-gateway:latest
     build:
       context: ..
       dockerfile: services/mycel-gateway/Dockerfile
