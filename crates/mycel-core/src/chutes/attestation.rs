@@ -41,6 +41,9 @@ pub struct AttestationReport {
     pub key_possession_verified: bool,
     /// GPU attestés par NVIDIA.
     pub gpus: Vec<GpuReport>,
+    /// Configuration Chutes publiée dont les registres correspondent (logiciel officiel).
+    /// Rempli par le client après la vérification matérielle.
+    pub reference: Option<String>,
 }
 
 /// Valeur attendue dans la première moitié de `report_data`.
@@ -151,6 +154,7 @@ pub async fn verify_instance(
         ],
         key_possession_verified,
         gpus,
+        reference: None,
     })
 }
 

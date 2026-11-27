@@ -8,7 +8,6 @@
 //! - `GET  /health`                              (sans authentification)
 //! - `GET  /v1/models`                           catalogue, mis en cache 60 s
 //! - `GET  /e2e/instances/{chute_id}`            clés publiques + nonces, depuis un stock partagé
-//! - `GET  /chutes/{chute_id}/evidence?nonce=…`  preuve d'attestation (le client la vérifie)
 //! - `GET  /mycel/attestation/{chute_id}`        preuve partagée, avec nonce tiré d'un tour drand
 //! - `POST /e2e/invoke`                          blob chiffré, réponse chiffrée renvoyée en flux
 //!   (streaming obligatoire : les morceaux chiffrés y sont comptés pour estimer l'usage)
@@ -24,7 +23,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -43,6 +42,12 @@ const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
 /// Limites documentées par Chutes, par compte : on reste en dessous.
 const INSTANCES_PER_MINUTE: usize = 10;
 const EVIDENCE_PER_MINUTE: usize = 60;
+/// Limites par jeton d'accès, pour qu'un utilisateur ne puisse pas bloquer les autres.
+/// Un message coûte environ 4 requêtes (modèles, instances, preuve, envoi).
+const PER_TOKEN_REQUESTS_PER_MINUTE: usize = 120;
+/// Chaque appel prend un nonce par instance dans le stock partagé.
+const PER_TOKEN_INSTANCES_PER_MINUTE: usize = 20;
+const PER_TOKEN_CONCURRENT_STREAMS: usize = 4;
 /// Marge avant l'expiration des nonces annoncée par Chutes.
 const NONCE_SAFETY_MARGIN: Duration = Duration::from_secs(10);
 const MODELS_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -175,8 +180,35 @@ struct Beacon {
     signature: String,
 }
 
+/// Limites d'un jeton d'accès.
+struct TokenLimits {
+    requests: std::sync::Mutex<Window>,
+    instances: std::sync::Mutex<Window>,
+    streams: Arc<tokio::sync::Semaphore>,
+}
+
+impl TokenLimits {
+    fn new() -> Self {
+        Self {
+            requests: std::sync::Mutex::new(Window::new(PER_TOKEN_REQUESTS_PER_MINUTE)),
+            instances: std::sync::Mutex::new(Window::new(PER_TOKEN_INSTANCES_PER_MINUTE)),
+            streams: Arc::new(tokio::sync::Semaphore::new(PER_TOKEN_CONCURRENT_STREAMS)),
+        }
+    }
+}
+
+/// Applique une fenêtre d'un jeton ; refuse avec 429 si elle est pleine.
+fn hit(window: &std::sync::Mutex<Window>) -> Result<(), ApiError> {
+    window
+        .lock()
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "état interne"))?
+        .try_hit()
+        .map_err(ApiError::rate_limited)
+}
+
 struct AppState {
     cfg: Config,
+    limits: Vec<TokenLimits>,
     http: reqwest::Client,
     pools: Mutex<HashMap<String, NoncePool>>,
     instances_window: Mutex<Window>,
@@ -274,7 +306,9 @@ fn authorize(state: &AppState, headers: &HeaderMap) -> Result<usize, ApiError> {
             found = Some(i);
         }
     }
-    found.ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "jeton invalide"))
+    let token = found.ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "jeton invalide"))?;
+    hit(&state.limits[token].requests)?;
+    Ok(token)
 }
 
 /// Totaux d'usage du jeton présenté.
@@ -355,7 +389,8 @@ async fn e2e_instances(
     Path(chute_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    authorize(&state, &headers)?;
+    let token = authorize(&state, &headers)?;
+    hit(&state.limits[token].instances)?;
     if !is_uuid(&chute_id) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "chute_id invalide"));
     }
@@ -414,46 +449,6 @@ async fn e2e_instances(
         "nonce_expires_in": expires_in,
     }))
     .into_response())
-}
-
-#[derive(Deserialize)]
-struct EvidenceQuery {
-    nonce: String,
-}
-
-async fn evidence(
-    State(state): State<Shared>,
-    Path(chute_id): Path<String>,
-    Query(q): Query<EvidenceQuery>,
-    headers: HeaderMap,
-) -> Result<Response, ApiError> {
-    authorize(&state, &headers)?;
-    if !is_uuid(&chute_id) {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "chute_id invalide"));
-    }
-    if q.nonce.len() != 64 || !q.nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "nonce : 64 caractères hex",
-        ));
-    }
-    state
-        .evidence_window
-        .lock()
-        .await
-        .try_hit()
-        .map_err(ApiError::rate_limited)?;
-    let resp = state
-        .http
-        // Le nonce est validé (64 caractères hex) : il peut aller tel quel dans l'URL.
-        .get(format!(
-            "{CHUTES_API}/chutes/{chute_id}/evidence?nonce={}",
-            q.nonce
-        ))
-        .bearer_auth(&state.cfg.chutes_api_key)
-        .send()
-        .await?;
-    passthrough(resp).await
 }
 
 /// Dernier tour drand quicknet. La passerelle ne le vérifie pas : c'est le client qui le fait.
@@ -620,6 +615,16 @@ async fn invoke(
         ));
     }
 
+    let stream_permit = state.limits[token]
+        .streams
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "trop de réponses en cours pour ce jeton",
+            )
+        })?;
     let request_bytes = body.len();
     let resp = state
         .http
@@ -642,6 +647,8 @@ async fn invoke(
     let body = if status.is_success() {
         let mut tap = usage::Tap::new(state.meter.clone(), token, chute_id, request_bytes);
         Body::from_stream(resp.bytes_stream().map(move |chunk| {
+            // La place est rendue quand le flux se termine (ou que le client part).
+            let _held = &stream_permit;
             if let Ok(bytes) = &chunk {
                 tap.feed(bytes);
             }
@@ -667,7 +674,6 @@ fn app(state: Shared) -> Router {
         .route("/health", get(health))
         .route("/v1/models", get(models))
         .route("/e2e/instances/{chute_id}", get(e2e_instances))
-        .route("/chutes/{chute_id}/evidence", get(evidence))
         .route("/mycel/attestation/{chute_id}", get(shared_attestation))
         .route("/mycel/usage", get(my_usage))
         .route("/mycel/admin/reconciliation", get(admin_reconciliation))
@@ -713,8 +719,10 @@ async fn main() {
         http.clone(),
         cfg.chutes_api_key.clone(),
     ));
+    let limits = (0..cfg.tokens.len()).map(|_| TokenLimits::new()).collect();
     let state = Arc::new(AppState {
         cfg,
+        limits,
         http,
         pools: Mutex::new(HashMap::new()),
         instances_window: Mutex::new(Window::new(INSTANCES_PER_MINUTE)),

@@ -4,6 +4,7 @@ pub mod attestation;
 pub mod beacon;
 pub mod e2ee;
 pub mod gpu;
+pub mod measurements;
 
 use serde::Deserialize;
 
@@ -128,7 +129,13 @@ pub struct Client {
     llm_base: String,
     /// Vrai si l'on passe par une passerelle Mycel (preuves partagées, fraîcheur drand).
     via_gateway: bool,
+    /// Empreintes de référence des images Chutes, gardées une heure.
+    references:
+        std::sync::Mutex<Option<(std::time::Instant, std::sync::Arc<measurements::References>)>>,
 }
+
+/// Durée de conservation de la liste des empreintes de référence.
+const REFERENCES_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// Génère un nonce d'attestation : 32 octets aléatoires, en hex.
 pub fn attestation_nonce() -> Result<String, Error> {
@@ -165,6 +172,7 @@ impl Client {
             api_base,
             llm_base,
             via_gateway,
+            references: std::sync::Mutex::new(None),
         })
     }
 
@@ -233,6 +241,21 @@ impl Client {
         .await
     }
 
+    /// Empreintes de référence, prises directement chez Chutes (jamais via la passerelle).
+    pub async fn references(&self) -> std::sync::Arc<measurements::References> {
+        if let Ok(cache) = self.references.lock()
+            && let Some((at, refs)) = cache.as_ref()
+            && at.elapsed() < REFERENCES_TTL
+        {
+            return refs.clone();
+        }
+        let refs = std::sync::Arc::new(measurements::References::load(&self.http).await);
+        if let Ok(mut cache) = self.references.lock() {
+            *cache = Some((std::time::Instant::now(), refs.clone()));
+        }
+        refs
+    }
+
     /// Preuve partagée de la passerelle (une preuve par modèle, renouvelée toutes les
     /// quelques minutes).
     pub async fn shared_evidence(&self, chute_id: &str) -> Result<SharedEvidence, Error> {
@@ -258,6 +281,7 @@ impl Client {
             (nonce, evidence, None)
         };
 
+        let refs = self.references().await;
         let mut results = Vec::new();
         for inst in &instances.instances {
             let outcome = match evidence
@@ -265,9 +289,13 @@ impl Client {
                 .iter()
                 .find(|e| e.instance_id == inst.instance_id)
             {
-                Some(ev) => {
-                    attestation::verify_instance(&self.http, ev, &nonce, &inst.e2e_pubkey).await
-                }
+                // Matériel authentique, puis logiciel officiel : les deux sont exigés.
+                Some(ev) => attestation::verify_instance(&self.http, ev, &nonce, &inst.e2e_pubkey)
+                    .await
+                    .and_then(|mut report| {
+                        report.reference = Some(refs.require(&report.mr_td, &report.rtmrs)?);
+                        Ok(report)
+                    }),
                 None if evidence.failed_instance_ids.contains(&inst.instance_id) => {
                     Err(Error::Attestation(
                         "Chutes n'a pas pu récupérer la preuve de cette instance".into(),

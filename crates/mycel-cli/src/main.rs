@@ -97,6 +97,9 @@ fn print_report(r: &AttestationReport) {
             g.name, g.hwmodel, g.driver_version, g.vbios_version
         );
     }
+    if let Some(reference) = &r.reference {
+        println!("    Logiciel              : image officielle Chutes, {reference}");
+    }
     println!("    MRTD                  : {}", r.mr_td);
     for (i, rtmr) in r.rtmrs.iter().enumerate() {
         println!("    RTMR{i}                 : {rtmr}");
