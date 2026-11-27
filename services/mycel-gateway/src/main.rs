@@ -13,7 +13,9 @@
 //! - `POST /e2e/invoke`                          blob chiffré, réponse chiffrée renvoyée en flux
 //!   (streaming obligatoire : les morceaux chiffrés y sont comptés pour estimer l'usage)
 //! - `GET  /mycel/usage`                         totaux d'usage du jeton présenté
+//! - `GET  /mycel/admin/reconciliation`          rapprochement avec Chutes (MYCEL_ADMIN_TOKEN)
 
+mod reconcile;
 mod usage;
 
 use std::collections::{HashMap, VecDeque};
@@ -63,6 +65,8 @@ const DRAND_RELAYS: &[&str] = &[
 struct Config {
     chutes_api_key: String,
     tokens: Vec<String>,
+    /// Jeton d'administration, facultatif. Sans lui, les points d'entrée d'admin sont fermés.
+    admin_token: Option<String>,
     addr: SocketAddr,
 }
 
@@ -83,9 +87,17 @@ impl Config {
             .unwrap_or_else(|_| "0.0.0.0:8080".into())
             .parse()
             .map_err(|e| format!("MYCEL_GATEWAY_ADDR invalide : {e}"))?;
+        let admin_token = std::env::var("MYCEL_ADMIN_TOKEN")
+            .ok()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        if admin_token.as_ref().is_some_and(|t| t.len() < 32) {
+            return Err("MYCEL_ADMIN_TOKEN : 32 caractères minimum".into());
+        }
         Ok(Self {
             chutes_api_key,
             tokens,
+            admin_token,
             addr,
         })
     }
@@ -171,7 +183,7 @@ struct AppState {
     evidence_window: Mutex<Window>,
     models_cache: Mutex<Option<(Instant, Bytes)>>,
     shared_evidence: Mutex<HashMap<String, SharedEvidence>>,
-    ledger: usage::Ledger,
+    meter: Arc<usage::Meter>,
 }
 
 type Shared = Arc<AppState>;
@@ -268,13 +280,32 @@ fn authorize(state: &AppState, headers: &HeaderMap) -> Result<usize, ApiError> {
 /// Totaux d'usage du jeton présenté.
 async fn my_usage(State(state): State<Shared>, headers: HeaderMap) -> Result<Response, ApiError> {
     let token = authorize(&state, &headers)?;
-    let totals = state
-        .ledger
-        .lock()
-        .ok()
-        .and_then(|l| l.get(token).copied())
-        .unwrap_or_default();
-    Ok(Json(totals).into_response())
+    Ok(Json(state.meter.totals(token)).into_response())
+}
+
+/// Rapprochement avec Chutes : facteurs de correction, dernières heures, solde du compte.
+/// Ne contient que des cumuls tous utilisateurs confondus.
+async fn admin_reconciliation(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let presented = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("");
+    let ok = state
+        .cfg
+        .admin_token
+        .as_ref()
+        .is_some_and(|t| bool::from(t.as_bytes().ct_eq(presented.as_bytes())));
+    if !ok {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "jeton d'admin invalide",
+        ));
+    }
+    Ok(Json(state.meter.admin_snapshot()).into_response())
 }
 
 /// Relaie une réponse amont telle quelle (statut + type de contenu + corps).
@@ -609,7 +640,7 @@ async fn invoke(
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let content_type = resp.headers().get(header::CONTENT_TYPE).cloned();
     let body = if status.is_success() {
-        let mut tap = usage::Tap::new(state.ledger.clone(), token, request_bytes);
+        let mut tap = usage::Tap::new(state.meter.clone(), token, chute_id, request_bytes);
         Body::from_stream(resp.bytes_stream().map(move |chunk| {
             if let Ok(bytes) = &chunk {
                 tap.feed(bytes);
@@ -639,6 +670,7 @@ fn app(state: Shared) -> Router {
         .route("/chutes/{chute_id}/evidence", get(evidence))
         .route("/mycel/attestation/{chute_id}", get(shared_attestation))
         .route("/mycel/usage", get(my_usage))
+        .route("/mycel/admin/reconciliation", get(admin_reconciliation))
         .route("/e2e/invoke", post(invoke))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
@@ -675,10 +707,12 @@ async fn main() {
         .timeout(Duration::from_secs(300))
         .build()
         .expect("client HTTP");
-    let ledger = Arc::new(std::sync::Mutex::new(vec![
-        usage::Totals::default();
-        cfg.tokens.len()
-    ]));
+    let meter = usage::Meter::new(cfg.tokens.len());
+    tokio::spawn(reconcile::run(
+        meter.clone(),
+        http.clone(),
+        cfg.chutes_api_key.clone(),
+    ));
     let state = Arc::new(AppState {
         cfg,
         http,
@@ -687,7 +721,7 @@ async fn main() {
         evidence_window: Mutex::new(Window::new(EVIDENCE_PER_MINUTE)),
         models_cache: Mutex::new(None),
         shared_evidence: Mutex::new(HashMap::new()),
-        ledger,
+        meter,
     });
 
     let listener = tokio::net::TcpListener::bind(addr)

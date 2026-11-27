@@ -11,6 +11,8 @@ services:
     environment:
       CHUTES_API_KEY: ${CHUTES_API_KEY:?CHUTES_API_KEY manquante dans deploy/.env}
       MYCEL_TEST_TOKENS: ${MYCEL_TEST_TOKENS:?MYCEL_TEST_TOKENS manquante dans deploy/.env}
+      # Facultatif : ouvre /mycel/admin/reconciliation (32 caractères minimum).
+      MYCEL_ADMIN_TOKEN: ${MYCEL_ADMIN_TOKEN:-}
     # Aucun port publié : seul Caddy peut joindre la passerelle.
     expose: ["8080"]
     read_only: true

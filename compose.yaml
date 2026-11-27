@@ -8,6 +8,8 @@ services:
     environment:
       CHUTES_API_KEY: ${CHUTES_API_KEY:?CHUTES_API_KEY manquante dans .env}
       MYCEL_TEST_TOKENS: ${MYCEL_TEST_TOKENS:?MYCEL_TEST_TOKENS manquante dans .env}
+      # Facultatif : ouvre /mycel/admin/reconciliation (32 caractères minimum).
+      MYCEL_ADMIN_TOKEN: ${MYCEL_ADMIN_TOKEN:-}
     ports:
       # Accessible seulement depuis ce PC.
       - "127.0.0.1:8080:8080"

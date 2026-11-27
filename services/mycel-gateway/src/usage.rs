@@ -1,18 +1,24 @@
 //! Comptage de l'usage sans rien lire du contenu.
 //!
-//! En streaming E2EE, Chutes envoie un événement SSE `{"e2e": …}` par morceau chiffré. Mesuré
-//! en novembre 2026 sur Qwen3.6, Gemma 4 et Kimi K2.6 : **2 morceaux par jeton de sortie**, plus
-//! 4 à 6 morceaux fixes. La passerelle compte donc les morceaux au passage pour estimer les
-//! jetons de sortie. Le client ne peut pas tricher : c'est l'enclave qui produit les morceaux.
+//! **Jetons de sortie.** En streaming E2EE, Chutes envoie un événement SSE `{"e2e": …}` par
+//! morceau chiffré. Mesuré en novembre 2026 sur Qwen3.6, Gemma 4 et Kimi K2.6 : 2 morceaux par
+//! jeton de sortie, plus 4 à 6 morceaux fixes. La passerelle compte les morceaux au passage.
+//! Le client ne peut pas tricher : c'est l'enclave qui les produit.
 //!
-//! Les jetons d'entrée ne sont pas visibles (la requête est compressée puis chiffrée) : on garde
-//! seulement la taille des requêtes, en attendant mieux.
+//! **Jetons d'entrée.** La requête est compressée (gzip) puis chiffrée : on n'en voit que la
+//! taille. Mesuré : environ 2,5 Ko fixes (clés), puis 1,5 à 1,7 octet par jeton pour du texte
+//! courant. On estime avec 1,4 octet par jeton (légèrement en notre faveur), multiplié par un
+//! facteur de correction par modèle, recalé chaque heure sur les vrais chiffres de Chutes
+//! (voir [`crate::reconcile`]).
 //!
 //! La référence de Chutes prévoit aussi un événement `{"usage": …}` en clair. S'il apparaît, il
-//! est exact et remplace l'estimation.
+//! est exact et remplace les estimations.
 //!
-//! Rien n'est journalisé par requête : on ne garde que des totaux en mémoire.
+//! Rien n'est journalisé par requête. On garde seulement :
+//! - des totaux par jeton d'accès ;
+//! - des cumuls par heure et par modèle, **tous utilisateurs confondus**, pour le rapprochement.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
@@ -23,23 +29,179 @@ const USAGE_PREFIX: &[u8] = b"data: {\"usage\"";
 const CHUNK_PREFIX: &[u8] = b"data: {\"e2e\":";
 /// Morceaux par jeton de sortie, mesuré.
 const CHUNKS_PER_TOKEN: u64 = 2;
+/// Partie fixe d'une requête chiffrée : chiffré ML-KEM, nonce, tag, clé de réponse, en-tête gzip.
+pub const INPUT_OVERHEAD_BYTES: u64 = 2480;
+/// Octets compressés par jeton d'entrée, pour l'estimation (mesuré : 1,5 à 1,7).
+pub const BYTES_PER_INPUT_TOKEN: f64 = 1.4;
+/// Heures de cumuls gardées pour le rapprochement.
+const HOURLY_RETENTION: u64 = 72;
+/// Rapports de rapprochement gardés.
+const MAX_REPORTS: usize = 500;
 
 /// Totaux d'un jeton d'accès.
 #[derive(Clone, Copy, Default, Serialize)]
 pub struct Totals {
     pub requests: u64,
+    /// Jetons d'entrée : exacts si Chutes envoie l'usage en clair, sinon estimés.
+    pub prompt_tokens: u64,
     /// Jetons de sortie : exacts si Chutes envoie l'usage en clair, sinon estimés.
     pub completion_tokens: u64,
-    /// Jetons d'entrée : seulement quand l'usage exact est disponible.
-    pub prompt_tokens: u64,
-    /// Taille totale des requêtes chiffrées, en octets (indice pour les jetons d'entrée).
+    /// Taille totale des requêtes chiffrées, en octets.
     pub request_bytes: u64,
-    /// Requêtes dont l'usage est estimé (pas d'événement d'usage en clair).
+    /// Requêtes dont l'usage est estimé.
     pub estimated: u64,
 }
 
-/// Totaux de tous les jetons d'accès, indexés comme la configuration.
-pub type Ledger = Arc<Mutex<Vec<Totals>>>;
+/// Cumul d'une heure pour un modèle, tous utilisateurs confondus.
+#[derive(Clone, Copy, Default, Serialize)]
+pub struct HourAgg {
+    pub requests: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+/// Résultat du rapprochement d'une heure pour un modèle.
+#[derive(Clone, Serialize)]
+pub struct Report {
+    /// Heure (secondes Unix du début de l'heure, UTC).
+    pub hour_start: u64,
+    pub chute_id: String,
+    pub requests: (u64, u64),
+    /// (estimé, réel)
+    pub input_tokens: (u64, u64),
+    /// (estimé, réel)
+    pub output_tokens: (u64, u64),
+    /// Facteur de correction des jetons d'entrée après ce rapprochement.
+    pub input_factor_after: f64,
+}
+
+/// Compteurs partagés de la passerelle.
+pub struct Meter {
+    ledger: Mutex<Vec<Totals>>,
+    hourly: Mutex<HashMap<(String, u64), HourAgg>>,
+    input_factor: Mutex<HashMap<String, f64>>,
+    reconciled: Mutex<HashSet<(String, u64)>>,
+    reports: Mutex<VecDeque<Report>>,
+    /// Solde du compte Chutes au dernier relevé, en dollars.
+    pub chutes_balance: Mutex<Option<f64>>,
+}
+
+impl Meter {
+    pub fn new(tokens: usize) -> Arc<Self> {
+        Arc::new(Self {
+            ledger: Mutex::new(vec![Totals::default(); tokens]),
+            hourly: Mutex::new(HashMap::new()),
+            input_factor: Mutex::new(HashMap::new()),
+            reconciled: Mutex::new(HashSet::new()),
+            reports: Mutex::new(VecDeque::new()),
+            chutes_balance: Mutex::new(None),
+        })
+    }
+
+    pub fn totals(&self, token: usize) -> Totals {
+        self.ledger
+            .lock()
+            .ok()
+            .and_then(|l| l.get(token).copied())
+            .unwrap_or_default()
+    }
+
+    pub fn input_factor(&self, chute_id: &str) -> f64 {
+        self.input_factor
+            .lock()
+            .ok()
+            .and_then(|f| f.get(chute_id).copied())
+            .unwrap_or(1.0)
+    }
+
+    /// Jetons d'entrée estimés d'après la taille de la requête chiffrée, arrondis au supérieur.
+    pub fn estimate_input(&self, chute_id: &str, request_bytes: usize) -> u64 {
+        let text = (request_bytes as u64).saturating_sub(INPUT_OVERHEAD_BYTES) as f64;
+        (text / BYTES_PER_INPUT_TOKEN * self.input_factor(chute_id)).ceil() as u64
+    }
+
+    fn record(&self, token: usize, chute_id: &str, hour: u64, r: &Recorded) {
+        if let Ok(mut l) = self.ledger.lock()
+            && let Some(t) = l.get_mut(token)
+        {
+            t.requests += 1;
+            t.prompt_tokens += r.input;
+            t.completion_tokens += r.output;
+            t.request_bytes += r.request_bytes;
+            t.estimated += u64::from(r.estimated);
+        }
+        if let Ok(mut h) = self.hourly.lock() {
+            let agg = h.entry((chute_id.to_string(), hour)).or_default();
+            agg.requests += 1;
+            agg.input_tokens += r.input;
+            agg.output_tokens += r.output;
+            h.retain(|(_, hr), _| hr + HOURLY_RETENTION >= hour);
+        }
+    }
+
+    /// Compare nos cumuls d'une heure aux chiffres réels de Chutes, et recale le facteur de
+    /// correction des jetons d'entrée du modèle. Une heure n'est rapprochée qu'une fois.
+    pub fn reconcile(&self, chute_id: &str, hour: u64, real: HourAgg) -> Option<Report> {
+        let key = (chute_id.to_string(), hour);
+        let ours = self.hourly.lock().ok()?.get(&key).copied()?;
+        if !self.reconciled.lock().ok()?.insert(key) {
+            return None;
+        }
+        let mut factors = self.input_factor.lock().ok()?;
+        let factor = factors.entry(chute_id.to_string()).or_insert(1.0);
+        // Volume trop faible : pas assez fiable pour recaler.
+        if ours.input_tokens >= 2000 && real.input_tokens > 0 {
+            let ratio = real.input_tokens as f64 / ours.input_tokens as f64;
+            // Recalage progressif, borné.
+            *factor = (*factor * (1.0 + 0.3 * (ratio - 1.0))).clamp(0.5, 5.0);
+        }
+        let report = Report {
+            hour_start: hour * 3600,
+            chute_id: chute_id.to_string(),
+            requests: (ours.requests, real.requests),
+            input_tokens: (ours.input_tokens, real.input_tokens),
+            output_tokens: (ours.output_tokens, real.output_tokens),
+            input_factor_after: *factor,
+        };
+        drop(factors);
+        if let Ok(mut r) = self.reports.lock() {
+            r.push_back(report.clone());
+            while r.len() > MAX_REPORTS {
+                r.pop_front();
+            }
+        }
+        Some(report)
+    }
+
+    /// Instantané pour l'administration : facteurs, derniers rapprochements, solde Chutes.
+    pub fn admin_snapshot(&self) -> serde_json::Value {
+        let factors = self
+            .input_factor
+            .lock()
+            .map(|f| f.clone())
+            .unwrap_or_default();
+        let reports: Vec<Report> = self
+            .reports
+            .lock()
+            .map(|r| r.iter().rev().take(100).cloned().collect())
+            .unwrap_or_default();
+        let balance = self.chutes_balance.lock().ok().and_then(|b| *b);
+        serde_json::json!({
+            "chutes_balance_usd": balance,
+            "input_factor": factors,
+            "bytes_per_input_token": BYTES_PER_INPUT_TOKEN,
+            "reports": reports,
+        })
+    }
+}
+
+/// Ce qui est ajouté aux compteurs à la fin d'un flux.
+struct Recorded {
+    input: u64,
+    output: u64,
+    request_bytes: u64,
+    estimated: bool,
+}
 
 /// Usage exact, quand Chutes l'envoie en clair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,12 +223,23 @@ enum Line {
     Other,
 }
 
+/// Heure courante (heures depuis l'époque Unix, UTC).
+pub fn current_hour() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() / 3600)
+        .unwrap_or(0)
+}
+
 /// Observe un flux SSE au passage. À sa destruction (fin du flux ou client parti), il ajoute
-/// l'usage relevé aux totaux du jeton.
+/// l'usage relevé aux compteurs.
 pub struct Tap {
-    ledger: Ledger,
+    meter: Arc<Meter>,
     token: usize,
+    chute_id: String,
+    hour: u64,
     request_bytes: u64,
+    input_estimate: u64,
     line: Vec<u8>,
     state: Line,
     chunks: u64,
@@ -74,11 +247,15 @@ pub struct Tap {
 }
 
 impl Tap {
-    pub fn new(ledger: Ledger, token: usize, request_bytes: usize) -> Self {
+    pub fn new(meter: Arc<Meter>, token: usize, chute_id: &str, request_bytes: usize) -> Self {
+        let input_estimate = meter.estimate_input(chute_id, request_bytes);
         Self {
-            ledger,
+            meter,
             token,
+            chute_id: chute_id.to_string(),
+            hour: current_hour(),
             request_bytes: request_bytes as u64,
+            input_estimate,
             line: Vec::new(),
             state: Line::Undecided,
             chunks: 0,
@@ -159,25 +336,21 @@ impl Tap {
 
 impl Drop for Tap {
     fn drop(&mut self) {
-        let estimate = self.estimated_completion_tokens();
-        let Ok(mut ledger) = self.ledger.lock() else {
-            return;
+        let r = match self.usage {
+            Some(u) => Recorded {
+                input: u.prompt_tokens,
+                output: u.completion_tokens,
+                request_bytes: self.request_bytes,
+                estimated: false,
+            },
+            None => Recorded {
+                input: self.input_estimate,
+                output: self.estimated_completion_tokens(),
+                request_bytes: self.request_bytes,
+                estimated: true,
+            },
         };
-        let Some(t) = ledger.get_mut(self.token) else {
-            return;
-        };
-        t.requests += 1;
-        t.request_bytes += self.request_bytes;
-        match self.usage {
-            Some(u) => {
-                t.prompt_tokens += u.prompt_tokens;
-                t.completion_tokens += u.completion_tokens;
-            }
-            None => {
-                t.completion_tokens += estimate;
-                t.estimated += 1;
-            }
-        }
+        self.meter.record(self.token, &self.chute_id, self.hour, &r);
     }
 }
 
@@ -185,9 +358,7 @@ impl Drop for Tap {
 mod tests {
     use super::*;
 
-    fn ledger() -> Ledger {
-        Arc::new(Mutex::new(vec![Totals::default(); 2]))
-    }
+    const CHUTE: &str = "7aa5e899-c0ba-5482-af48-d3f31d635c9f";
 
     fn chunk(n: usize) -> String {
         format!("data: {{\"e2e\":\"{}\"}}\n\n", "A".repeat(n))
@@ -195,12 +366,13 @@ mod tests {
 
     #[test]
     fn counts_chunks_across_boundaries_and_estimates_tokens() {
-        let l = ledger();
+        let m = Meter::new(2);
         let mut stream = format!("data: {{\"e2e_init\":\"{}\"}}\n\n", "K".repeat(1450));
         for i in 0..378 {
             stream.push_str(&chunk(20 + i % 40));
         }
-        let mut tap = Tap::new(l.clone(), 1, 3000);
+        // Mesuré : 4286 octets pour 1181 jetons d'entrée (texte français).
+        let mut tap = Tap::new(m.clone(), 1, CHUTE, 4286);
         for piece in stream.as_bytes().chunks(7) {
             tap.feed(piece);
         }
@@ -208,27 +380,21 @@ mod tests {
         assert_eq!(tap.estimated_completion_tokens(), 189);
         assert_eq!(tap.usage(), None);
         drop(tap);
-        let t = l.lock().unwrap()[1];
-        assert_eq!(
-            (
-                t.requests,
-                t.completion_tokens,
-                t.request_bytes,
-                t.estimated
-            ),
-            (1, 189, 3000, 1)
-        );
+        let t = m.totals(1);
+        assert_eq!((t.requests, t.completion_tokens, t.estimated), (1, 189, 1));
+        // (4286 - 2480) / 1.4 = 1290 : un peu au-dessus des 1181 réels.
+        assert_eq!(t.prompt_tokens, 1290);
     }
 
     #[test]
     fn plaintext_usage_wins_over_estimate() {
-        let l = ledger();
+        let m = Meter::new(1);
         let stream = format!(
             "{}{}data: {{\"usage\": {{\"prompt_tokens\": 23, \"completion_tokens\": 476}}}}\r\n\ndata: [DONE]\n\n",
             chunk(30),
             chunk(30)
         );
-        let mut tap = Tap::new(l.clone(), 0, 100);
+        let mut tap = Tap::new(m.clone(), 0, CHUTE, 100);
         for piece in stream.as_bytes().chunks(5) {
             tap.feed(piece);
         }
@@ -240,7 +406,7 @@ mod tests {
             })
         );
         drop(tap);
-        let t = l.lock().unwrap()[0];
+        let t = m.totals(0);
         assert_eq!(
             (t.prompt_tokens, t.completion_tokens, t.estimated),
             (23, 476, 0)
@@ -249,10 +415,69 @@ mod tests {
 
     #[test]
     fn usage_inside_other_line_is_not_trusted() {
-        let l = ledger();
-        let mut tap = Tap::new(l, 0, 0);
+        let m = Meter::new(1);
+        let mut tap = Tap::new(m, 0, CHUTE, 0);
         tap.feed(b"data: {\"e2e_init\":\"x\", \"usage\": {\"prompt_tokens\": 1, \"completion_tokens\": 1}}\n");
         assert_eq!(tap.usage(), None);
         assert_eq!(tap.estimated_completion_tokens(), 0);
+    }
+
+    #[test]
+    fn reconciliation_moves_input_factor_toward_reality() {
+        let m = Meter::new(1);
+        let hour = current_hour();
+        // Nos estimations : 10 000 jetons d'entrée ; Chutes en a compté 20 000.
+        m.record(
+            0,
+            CHUTE,
+            hour,
+            &Recorded {
+                input: 10_000,
+                output: 500,
+                request_bytes: 0,
+                estimated: true,
+            },
+        );
+        let real = HourAgg {
+            requests: 1,
+            input_tokens: 20_000,
+            output_tokens: 498,
+        };
+        let r = m.reconcile(CHUTE, hour, real).unwrap();
+        assert!((r.input_factor_after - 1.3).abs() < 1e-9);
+        assert_eq!(r.input_tokens, (10_000, 20_000));
+        // Une heure n'est rapprochée qu'une fois.
+        assert!(m.reconcile(CHUTE, hour, real).is_none());
+        // Les estimations suivantes tiennent compte du facteur.
+        assert_eq!(m.estimate_input(CHUTE, 2480 + 140), 130);
+    }
+
+    #[test]
+    fn small_hours_do_not_move_the_factor() {
+        let m = Meter::new(1);
+        let hour = current_hour();
+        m.record(
+            0,
+            CHUTE,
+            hour,
+            &Recorded {
+                input: 100,
+                output: 10,
+                request_bytes: 0,
+                estimated: true,
+            },
+        );
+        let r = m
+            .reconcile(
+                CHUTE,
+                hour,
+                HourAgg {
+                    requests: 1,
+                    input_tokens: 5000,
+                    output_tokens: 10,
+                },
+            )
+            .unwrap();
+        assert_eq!(r.input_factor_after, 1.0);
     }
 }
