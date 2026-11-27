@@ -31,3 +31,7 @@ cargo clippy --workspace --all-targets
 
 La CI (`.github/workflows/ci.yml`) vérifie le formatage, clippy, les tests et
 le build à chaque push et à chaque pull request.
+
+## Licence
+
+Mycel est un logiciel libre sous licence [GNU AGPL-3.0](LICENSE) (ou toute version ultérieure). Si vous faites tourner une version modifiée comme service, vous devez publier vos modifications.
