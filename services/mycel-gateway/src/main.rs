@@ -11,6 +11,10 @@
 //! - `GET  /chutes/{chute_id}/evidence?nonce=…`  preuve d'attestation (le client la vérifie)
 //! - `GET  /mycel/attestation/{chute_id}`        preuve partagée, avec nonce tiré d'un tour drand
 //! - `POST /e2e/invoke`                          blob chiffré, réponse chiffrée renvoyée en flux
+//!   (streaming obligatoire : les morceaux chiffrés y sont comptés pour estimer l'usage)
+//! - `GET  /mycel/usage`                         totaux d'usage du jeton présenté
+
+mod usage;
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -23,6 +27,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -166,6 +171,7 @@ struct AppState {
     evidence_window: Mutex<Window>,
     models_cache: Mutex<Option<(Instant, Bytes)>>,
     shared_evidence: Mutex<HashMap<String, SharedEvidence>>,
+    ledger: usage::Ledger,
 }
 
 type Shared = Arc<AppState>;
@@ -242,20 +248,33 @@ fn is_token(s: &str, max: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+/// Vérifie le jeton d'accès et renvoie son rang dans la configuration. Tous les jetons sont
+/// comparés, en temps constant.
+fn authorize(state: &AppState, headers: &HeaderMap) -> Result<usize, ApiError> {
     let presented = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or("");
-    let ok = state.cfg.tokens.iter().fold(false, |acc, t| {
-        acc | bool::from(t.as_bytes().ct_eq(presented.as_bytes()))
-    });
-    if ok {
-        Ok(())
-    } else {
-        Err(ApiError::new(StatusCode::UNAUTHORIZED, "jeton invalide"))
+    let mut found = None;
+    for (i, t) in state.cfg.tokens.iter().enumerate() {
+        if bool::from(t.as_bytes().ct_eq(presented.as_bytes())) {
+            found = Some(i);
+        }
     }
+    found.ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "jeton invalide"))
+}
+
+/// Totaux d'usage du jeton présenté.
+async fn my_usage(State(state): State<Shared>, headers: HeaderMap) -> Result<Response, ApiError> {
+    let token = authorize(&state, &headers)?;
+    let totals = state
+        .ledger
+        .lock()
+        .ok()
+        .and_then(|l| l.get(token).copied())
+        .unwrap_or_default();
+    Ok(Json(totals).into_response())
 }
 
 /// Relaie une réponse amont telle quelle (statut + type de contenu + corps).
@@ -545,7 +564,7 @@ async fn invoke(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    authorize(&state, &headers)?;
+    let token = authorize(&state, &headers)?;
     let chute_id = required_header(&headers, "x-chute-id")?;
     let instance_id = required_header(&headers, "x-instance-id")?;
     let nonce = required_header(&headers, "x-e2e-nonce")?;
@@ -562,7 +581,15 @@ async fn invoke(
             "en-têtes E2EE invalides",
         ));
     }
+    // Sans streaming, la réponse est un seul bloc chiffré : impossible d'estimer l'usage.
+    if stream != "true" {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "streaming obligatoire (X-E2E-Stream: true) : l'usage ne se compte qu'en streaming",
+        ));
+    }
 
+    let request_bytes = body.len();
     let resp = state
         .http
         .post(format!("{CHUTES_API}/e2e/invoke"))
@@ -577,10 +604,22 @@ async fn invoke(
         .send()
         .await?;
 
-    // La réponse (chiffrée) est renvoyée en flux, sans être mise en mémoire en entier.
+    // La réponse (chiffrée) est renvoyée en flux, sans être mise en mémoire en entier. Au
+    // passage, on compte les morceaux chiffrés ; les totaux sont mis à jour à la fin.
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let content_type = resp.headers().get(header::CONTENT_TYPE).cloned();
-    let mut out = Response::new(Body::from_stream(resp.bytes_stream()));
+    let body = if status.is_success() {
+        let mut tap = usage::Tap::new(state.ledger.clone(), token, request_bytes);
+        Body::from_stream(resp.bytes_stream().map(move |chunk| {
+            if let Ok(bytes) = &chunk {
+                tap.feed(bytes);
+            }
+            chunk
+        }))
+    } else {
+        Body::from_stream(resp.bytes_stream())
+    };
+    let mut out = Response::new(body);
     *out.status_mut() = status;
     if let Some(ct) = content_type {
         out.headers_mut().insert(header::CONTENT_TYPE, ct);
@@ -599,6 +638,7 @@ fn app(state: Shared) -> Router {
         .route("/e2e/instances/{chute_id}", get(e2e_instances))
         .route("/chutes/{chute_id}/evidence", get(evidence))
         .route("/mycel/attestation/{chute_id}", get(shared_attestation))
+        .route("/mycel/usage", get(my_usage))
         .route("/e2e/invoke", post(invoke))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
@@ -635,6 +675,10 @@ async fn main() {
         .timeout(Duration::from_secs(300))
         .build()
         .expect("client HTTP");
+    let ledger = Arc::new(std::sync::Mutex::new(vec![
+        usage::Totals::default();
+        cfg.tokens.len()
+    ]));
     let state = Arc::new(AppState {
         cfg,
         http,
@@ -643,6 +687,7 @@ async fn main() {
         evidence_window: Mutex::new(Window::new(EVIDENCE_PER_MINUTE)),
         models_cache: Mutex::new(None),
         shared_evidence: Mutex::new(HashMap::new()),
+        ledger,
     });
 
     let listener = tokio::net::TcpListener::bind(addr)

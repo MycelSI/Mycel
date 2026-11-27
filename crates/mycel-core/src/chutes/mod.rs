@@ -331,39 +331,7 @@ impl Client {
         max_tokens: u32,
     ) -> Result<SecureReply, Error> {
         let model = self.resolve_confidential(model).await?;
-        let Attestation {
-            instances,
-            results,
-            freshness,
-        } = self.attest(&model).await?;
-        let instances_total = results.len();
-
-        let mut verified = Vec::new();
-        let mut refusals = Vec::new();
-        for (id, outcome) in results {
-            match outcome {
-                Ok(report) => verified.push(report),
-                Err(e) => refusals.push(format!("{id} : {e}")),
-            }
-        }
-        let instances_verified = verified.len();
-
-        let (instance, report) = verified
-            .into_iter()
-            .find_map(|report| {
-                instances
-                    .instances
-                    .iter()
-                    .find(|i| i.instance_id == report.instance_id && !i.nonces.is_empty())
-                    .map(|i| (i, report))
-            })
-            .ok_or_else(|| {
-                Error::Attestation(format!(
-                    "aucune instance attestée disponible ({instances_total} proposée(s)). {}",
-                    refusals.join(" ; ")
-                ))
-            })?;
-
+        let sel = choose_instance(self.attest(&model).await?)?;
         let payload = serde_json::json!({
             "model": model.id,
             "messages": messages,
@@ -373,8 +341,8 @@ impl Client {
         let response = self
             .invoke_e2e(
                 &model.chute_id,
-                instance,
-                &instance.nonces[0],
+                &sel.instance,
+                &sel.instance.nonces[0],
                 "/v1/chat/completions",
                 &payload,
             )
@@ -382,11 +350,205 @@ impl Client {
 
         Ok(SecureReply {
             model,
-            attestation: report,
-            freshness,
-            instances_verified,
-            instances_total,
+            attestation: sel.report,
+            freshness: sel.freshness,
+            instances_verified: sel.verified,
+            instances_total: sel.total,
             response,
         })
+    }
+
+    /// Comme [`Self::secure_chat`], mais en streaming : `on_text` reçoit le texte déchiffré au
+    /// fur et à mesure. L'usage (jetons consommés) est lu dans le dernier morceau déchiffré.
+    pub async fn secure_chat_stream(
+        &self,
+        model: &str,
+        messages: serde_json::Value,
+        max_tokens: u32,
+        mut on_text: impl FnMut(&str),
+    ) -> Result<StreamReply, Error> {
+        use futures_util::StreamExt;
+
+        let model = self.resolve_confidential(model).await?;
+        let sel = choose_instance(self.attest(&model).await?)?;
+        let payload = serde_json::json!({
+            "model": model.id,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "stream": true,
+            "stream_options": {"include_usage": true},
+        });
+        let req = e2ee::encrypt_request(&sel.instance.e2e_pubkey, &payload)?;
+        let url = format!("{}/e2e/invoke", self.api_base);
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.token)
+            .header("X-Chute-Id", &model.chute_id)
+            .header("X-Instance-Id", &sel.instance.instance_id)
+            .header("X-E2E-Nonce", &sel.instance.nonces[0])
+            .header("X-E2E-Stream", "true")
+            .header("X-E2E-Path", "/v1/chat/completions")
+            .header("Content-Type", "application/octet-stream")
+            .body(req.blob)
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.bytes().await.unwrap_or_default();
+            return Err(Error::Api {
+                endpoint: url,
+                status: status.as_u16(),
+                body: String::from_utf8_lossy(&body).into_owned(),
+            });
+        }
+
+        let mut parser = StreamParser::new(req.response_key);
+        let mut bytes = resp.bytes_stream();
+        let mut buf = Vec::new();
+        'read: while let Some(chunk) = bytes.next().await {
+            buf.extend_from_slice(&chunk?);
+            while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = buf.drain(..=pos).collect();
+                let line = String::from_utf8_lossy(&line);
+                if parser.feed(line.trim_end(), &mut on_text)? {
+                    break 'read;
+                }
+            }
+        }
+
+        Ok(StreamReply {
+            model,
+            attestation: sel.report,
+            freshness: sel.freshness,
+            instances_verified: sel.verified,
+            instances_total: sel.total,
+            text: parser.text,
+            usage: parser.usage,
+        })
+    }
+}
+
+/// Résultat d'un chat en streaming.
+pub struct StreamReply {
+    pub model: Model,
+    pub attestation: AttestationReport,
+    pub freshness: Option<Freshness>,
+    pub instances_verified: usize,
+    pub instances_total: usize,
+    /// Texte complet déchiffré.
+    pub text: String,
+    /// Jetons consommés (`prompt_tokens`, `completion_tokens`, …), lus dans le flux déchiffré.
+    pub usage: Option<serde_json::Value>,
+}
+
+/// Instance retenue pour un envoi : attestée à l'instant et munie d'un nonce d'invocation.
+struct Selected {
+    instance: E2eInstance,
+    report: AttestationReport,
+    freshness: Option<Freshness>,
+    verified: usize,
+    total: usize,
+}
+
+/// Choisit une instance dont l'attestation vient de passer. Échoue si aucune ne convient :
+/// rien n'est alors envoyé.
+fn choose_instance(att: Attestation) -> Result<Selected, Error> {
+    let total = att.results.len();
+    let mut verified = Vec::new();
+    let mut refusals = Vec::new();
+    for (id, outcome) in att.results {
+        match outcome {
+            Ok(report) => verified.push(report),
+            Err(e) => refusals.push(format!("{id} : {e}")),
+        }
+    }
+    let count = verified.len();
+    verified
+        .into_iter()
+        .find_map(|report| {
+            att.instances
+                .instances
+                .iter()
+                .find(|i| i.instance_id == report.instance_id && !i.nonces.is_empty())
+                .map(|i| (i.clone(), report))
+        })
+        .map(|(instance, report)| Selected {
+            instance,
+            report,
+            freshness: att.freshness,
+            verified: count,
+            total,
+        })
+        .ok_or_else(|| {
+            Error::Attestation(format!(
+                "aucune instance attestée disponible ({total} proposée(s)). {}",
+                refusals.join(" ; ")
+            ))
+        })
+}
+
+/// Lit les événements SSE chiffrés de `/e2e/invoke`, ligne par ligne.
+struct StreamParser {
+    response_key: e2ee::ResponseKey,
+    stream_key: Option<e2ee::StreamKey>,
+    text: String,
+    usage: Option<serde_json::Value>,
+}
+
+impl StreamParser {
+    fn new(response_key: e2ee::ResponseKey) -> Self {
+        Self {
+            response_key,
+            stream_key: None,
+            text: String::new(),
+            usage: None,
+        }
+    }
+
+    /// Traite une ligne. Renvoie vrai à la fin du flux (`[DONE]`).
+    fn feed(&mut self, line: &str, on_text: &mut impl FnMut(&str)) -> Result<bool, Error> {
+        let Some(raw) = line.strip_prefix("data: ").map(str::trim) else {
+            return Ok(false);
+        };
+        if raw == "[DONE]" {
+            return Ok(true);
+        }
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return Ok(false);
+        };
+        if let Some(ct) = event["e2e_init"].as_str() {
+            self.stream_key = Some(self.response_key.stream_key(ct)?);
+        } else if let Some(chunk) = event["e2e"].as_str() {
+            let key = self
+                .stream_key
+                .as_ref()
+                .ok_or_else(|| Error::Crypto("morceau reçu avant e2e_init".into()))?;
+            let plain = key.decrypt_chunk(chunk)?;
+            for inner in plain.lines() {
+                let Some(inner) = inner.strip_prefix("data: ").map(str::trim) else {
+                    continue;
+                };
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(inner) else {
+                    continue;
+                };
+                if let Some(t) = v["choices"][0]["delta"]["content"].as_str() {
+                    self.text.push_str(t);
+                    on_text(t);
+                }
+                if v["usage"].is_object() {
+                    self.usage = Some(v["usage"].clone());
+                }
+            }
+        } else if event["usage"].is_object() {
+            // Événement en clair prévu par la référence Chutes, pas encore observé en pratique.
+            self.usage = Some(event["usage"].clone());
+        } else if !event["e2e_error"].is_null() {
+            return Err(Error::Other(format!(
+                "erreur de l'instance : {}",
+                event["e2e_error"]
+            )));
+        }
+        Ok(false)
     }
 }

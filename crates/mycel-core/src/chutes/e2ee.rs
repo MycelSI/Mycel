@@ -7,6 +7,10 @@
 //!   requête, compressé en gzip, auquel on ajoute `e2e_response_pk` : la clé publique ML-KEM
 //!   éphémère du client, en base64.
 //! - Réponse : même format, encapsulée vers `e2e_response_pk`, avec `info = "e2e-resp-v1"`.
+//! - Réponse en streaming (SSE) : un événement `{"e2e_init": base64(ct_kem)}` donne la clé du
+//!   flux (`info = "e2e-stream-v1"`), puis chaque `{"e2e": base64(nonce ‖ chiffré ‖ tag)}` est
+//!   un morceau. La référence prévoit aussi un événement `{"usage": …}` en clair ; en pratique
+//!   (novembre 2026), Chutes ne l'envoie pas : l'usage n'est que dans les morceaux chiffrés.
 
 use std::io::{Read, Write};
 
@@ -30,6 +34,7 @@ const TAG_SIZE: usize = 16;
 
 const INFO_REQ: &[u8] = b"e2e-req-v1";
 const INFO_RESP: &[u8] = b"e2e-resp-v1";
+const INFO_STREAM: &[u8] = b"e2e-stream-v1";
 
 /// Clé privée éphémère qui permet de déchiffrer la réponse à une requête.
 /// Elle ne quitte jamais la mémoire du client.
@@ -157,6 +162,50 @@ impl ResponseKey {
         let plaintext = gunzip(&open(&self.0, INFO_RESP, blob)?)?;
         Ok(serde_json::from_slice(&plaintext)?)
     }
+
+    /// Dérive la clé du flux à partir de l'événement `e2e_init` (chiffré ML-KEM en base64).
+    pub fn stream_key(&self, mlkem_ct_b64: &str) -> Result<StreamKey, Error> {
+        let ct = B64
+            .decode(mlkem_ct_b64)
+            .map_err(|e| Error::Crypto(format!("e2e_init base64 invalide : {e}")))?;
+        if ct.len() != MLKEM_CT_SIZE {
+            return Err(Error::Crypto(format!(
+                "e2e_init de {} octets (attendu {MLKEM_CT_SIZE})",
+                ct.len()
+            )));
+        }
+        let shared_secret = self
+            .0
+            .decapsulate_slice(&ct)
+            .map_err(|_| Error::Crypto("chiffré ML-KEM invalide".into()))?;
+        Ok(StreamKey(derive_key(
+            shared_secret.as_slice(),
+            &ct,
+            INFO_STREAM,
+        )))
+    }
+}
+
+/// Clé symétrique d'une réponse en streaming : chaque morceau vaut
+/// `base64(nonce (12) ‖ chiffré ‖ tag (16))`, sans compression.
+pub struct StreamKey([u8; 32]);
+
+impl StreamKey {
+    /// Déchiffre un événement `e2e`. Le clair est une ou plusieurs lignes SSE (`data: {...}`).
+    pub fn decrypt_chunk(&self, chunk_b64: &str) -> Result<String, Error> {
+        let raw = B64
+            .decode(chunk_b64)
+            .map_err(|e| Error::Crypto(format!("morceau base64 invalide : {e}")))?;
+        if raw.len() < NONCE_SIZE + TAG_SIZE {
+            return Err(Error::Crypto("morceau chiffré trop court".into()));
+        }
+        let (nonce, sealed) = raw.split_at(NONCE_SIZE);
+        let nonce: [u8; NONCE_SIZE] = nonce.try_into().expect("taille vérifiée");
+        let plain = ChaCha20Poly1305::new(&self.0.into())
+            .decrypt(&Nonce::from(nonce), sealed)
+            .map_err(|_| Error::Crypto("authentification ChaCha20-Poly1305 échouée".into()))?;
+        String::from_utf8(plain).map_err(|_| Error::Crypto("morceau non UTF-8".into()))
+    }
 }
 
 #[cfg(test)]
@@ -193,6 +242,37 @@ mod tests {
             req.response_key.decrypt_response(&resp_blob).unwrap(),
             answer
         );
+    }
+
+    /// Simule un flux : l'instance encapsule une clé de flux vers le client, puis chiffre un morceau.
+    #[test]
+    fn stream_round_trip() {
+        let (instance_sk, instance_pk) = MlKem768::generate_keypair();
+        let pk_b64 = B64.encode(instance_pk.to_bytes().as_slice());
+        let req = encrypt_request(&pk_b64, &serde_json::json!({"x": 1})).unwrap();
+        let received: serde_json::Value = serde_json::from_slice(
+            &gunzip(&open(&instance_sk, INFO_REQ, &req.blob).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let client_pk = parse_public_key(received["e2e_response_pk"].as_str().unwrap()).unwrap();
+
+        let (ct, ss) = client_pk.encapsulate();
+        let key = derive_key(ss.as_slice(), ct.as_slice(), INFO_STREAM);
+        let nonce = [7u8; NONCE_SIZE];
+        let line = "data: {\"choices\":[{\"delta\":{\"content\":\"bon\"}}]}";
+        let sealed = ChaCha20Poly1305::new(&key.into())
+            .encrypt(&Nonce::from(nonce), line.as_bytes())
+            .unwrap();
+        let chunk = B64.encode([nonce.as_slice(), &sealed].concat());
+
+        let sk = req
+            .response_key
+            .stream_key(&B64.encode(ct.as_slice()))
+            .unwrap();
+        assert_eq!(sk.decrypt_chunk(&chunk).unwrap(), line);
+        let mut bad = B64.decode(&chunk).unwrap();
+        bad[20] ^= 1;
+        assert!(sk.decrypt_chunk(&B64.encode(bad)).is_err());
     }
 
     #[test]

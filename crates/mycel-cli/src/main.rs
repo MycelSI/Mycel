@@ -35,11 +35,14 @@ enum Command {
         /// Le message à envoyer.
         message: String,
         /// Nombre maximal de jetons de réponse.
-        #[arg(long, default_value_t = 512)]
+        #[arg(long, default_value_t = 4096)]
         max_tokens: u32,
-        /// Affiche la réponse déchiffrée complète (JSON).
+        /// Affiche la réponse déchiffrée complète (JSON). Implique --no-stream.
         #[arg(long)]
         raw: bool,
+        /// Attend la réponse complète au lieu de l'afficher au fur et à mesure.
+        #[arg(long)]
+        no_stream: bool,
     },
 }
 
@@ -154,9 +157,37 @@ async fn run(cli: Cli) -> Result<()> {
             message,
             max_tokens,
             raw,
+            no_stream,
         } => {
             let client = client(cli.direct)?;
             let messages = serde_json::json!([{"role": "user", "content": message}]);
+            if !no_stream && !raw {
+                use std::io::Write;
+                println!("Réponse déchiffrée (en direct) :\n");
+                let reply = client
+                    .secure_chat_stream(&model, messages, max_tokens, |t| {
+                        print!("{t}");
+                        let _ = std::io::stdout().flush();
+                    })
+                    .await?;
+                println!(
+                    "\n\nModèle : {}\nInstances attestées : {}/{}\nInstance utilisée : {}",
+                    reply.model.id,
+                    reply.instances_verified,
+                    reply.instances_total,
+                    reply.attestation.instance_id
+                );
+                print_freshness(reply.freshness.as_ref());
+                print_report(&reply.attestation);
+                match &reply.usage {
+                    Some(u) => println!(
+                        "    Usage                 : {} jetons d'entrée, {} jetons de sortie",
+                        u["prompt_tokens"], u["completion_tokens"]
+                    ),
+                    None => println!("    Usage                 : non reçu"),
+                }
+                return Ok(());
+            }
             let reply = client.secure_chat(&model, messages, max_tokens).await?;
             println!(
                 "Modèle : {}\nInstances attestées : {}/{}\nInstance utilisée : {}",
