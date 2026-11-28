@@ -3606,6 +3606,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "futures-util",
+ "getrandom 0.4.3",
  "hex",
  "k256 0.14.0",
  "reqwest",

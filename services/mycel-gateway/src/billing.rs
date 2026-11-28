@@ -194,6 +194,27 @@ pub struct Epoch {
     pub miners: i64,
 }
 
+/// Dépôt par adresse unique en attente de paiement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingInvoice {
+    pub id: [u8; 16],
+    pub salt: [u8; 32],
+    pub send_units: u128,
+    pub credit: i64,
+    pub expires_at: u64,
+}
+
+/// État d'un dépôt, vu par le client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InvoiceStatus {
+    Pending,
+    Credited,
+}
+
+/// Compteur : part Chutes des dépôts et de l'usage, pas encore convertie en TAO.
+pub const TO_CONVERT: &str = "to_convert";
+
 /// Soldes (SQLite, écrits à chaque débit) et réserves (en mémoire).
 pub struct Ledger {
     db: Mutex<Connection>,
@@ -220,6 +241,22 @@ impl Ledger {
              );
              CREATE TABLE IF NOT EXISTS deposits (
                  id BLOB PRIMARY KEY
+             );
+             -- Dépôts par adresse unique. `account` est effacé dès le crédit ; la ligne ne sert
+             -- ensuite qu'à balayer l'adresse vers le collecteur.
+             CREATE TABLE IF NOT EXISTS invoices (
+                 id         BLOB PRIMARY KEY,
+                 salt       BLOB NOT NULL,
+                 method     TEXT NOT NULL,
+                 account    BLOB,
+                 send_units TEXT NOT NULL,
+                 credit     INTEGER NOT NULL,
+                 expires_at INTEGER NOT NULL,
+                 status     INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE IF NOT EXISTS counters (
+                 name  TEXT PRIMARY KEY,
+                 value INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS epochs (
                  epoch    INTEGER PRIMARY KEY,
@@ -342,6 +379,152 @@ impl Ledger {
         add
     }
 
+    /// Enregistre un devis de dépôt.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_invoice(
+        &self,
+        id: &[u8; 16],
+        salt: &[u8; 32],
+        method: &str,
+        account: &AccountId,
+        send_units: u128,
+        credit: i64,
+        expires_at: u64,
+    ) -> rusqlite::Result<()> {
+        self.db.lock().map_err(|_| poisoned())?.execute(
+            "INSERT INTO invoices (id, salt, method, account, send_units, credit, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                id.as_slice(),
+                salt.as_slice(),
+                method,
+                account.as_slice(),
+                send_units.to_string(),
+                credit,
+                expires_at as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Dépôts en attente de paiement pour un moyen donné.
+    pub fn pending_invoices(&self, method: &str) -> Vec<PendingInvoice> {
+        let Ok(db) = self.db.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) = db.prepare(
+            "SELECT id, salt, send_units, credit, expires_at FROM invoices
+             WHERE method = ?1 AND status = 0",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![method], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })
+        .map(|rows| {
+            rows.filter_map(Result::ok)
+                .filter_map(|(id, salt, send, credit, exp)| {
+                    Some(PendingInvoice {
+                        id: id.try_into().ok()?,
+                        salt: salt.try_into().ok()?,
+                        send_units: send.parse().ok()?,
+                        credit,
+                        expires_at: exp as u64,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// Crédite un dépôt payé, une seule fois : crédit du compte, effacement du lien avec le
+    /// compte, et la moitié du crédit ajoutée au montant à convertir pour Chutes (la part Chutes
+    /// minimale ; le complément suit l'usage réel, voir [`Self::settle`]).
+    pub fn credit_invoice(&self, id: &[u8; 16], credit: i64) -> rusqlite::Result<Option<i64>> {
+        let mut accounts = self.accounts.lock().map_err(|_| poisoned())?;
+        let mut db = self.db.lock().map_err(|_| poisoned())?;
+        let tx = db.transaction()?;
+        let account: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT account FROM invoices WHERE id = ?1 AND status = 0",
+                params![id.as_slice()],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        let Some(account) = account.and_then(|a| AccountId::try_from(a.as_slice()).ok()) else {
+            return Ok(None);
+        };
+        let acc = accounts.entry(account).or_default();
+        let balance = acc.balance.saturating_add(credit);
+        tx.execute(
+            "UPDATE invoices SET status = 1, account = NULL WHERE id = ?1",
+            params![id.as_slice()],
+        )?;
+        tx.execute(
+            "INSERT INTO accounts (id, balance) VALUES (?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET balance = excluded.balance",
+            params![account.as_slice(), balance],
+        )?;
+        tx.execute(
+            "INSERT INTO counters (name, value) VALUES (?1, ?2)
+             ON CONFLICT(name) DO UPDATE SET value = value + excluded.value",
+            params![TO_CONVERT, credit / 2],
+        )?;
+        tx.commit()?;
+        acc.balance = balance;
+        Ok(Some(balance))
+    }
+
+    /// Oublie un devis jamais payé.
+    pub fn forget_invoice(&self, id: &[u8; 16]) {
+        if let Ok(db) = self.db.lock() {
+            let _ = db.execute(
+                "DELETE FROM invoices WHERE id = ?1 AND status = 0",
+                params![id.as_slice()],
+            );
+        }
+    }
+
+    /// État d'un dépôt. Un dépôt en attente n'est visible que par son compte.
+    pub fn invoice_status(&self, id: &[u8; 16], account: &AccountId) -> Option<InvoiceStatus> {
+        let db = self.db.lock().ok()?;
+        let (status, owner): (i64, Option<Vec<u8>>) = db
+            .query_row(
+                "SELECT status, account FROM invoices WHERE id = ?1",
+                params![id.as_slice()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok()?;
+        match status {
+            0 if owner.as_deref() == Some(account.as_slice()) => Some(InvoiceStatus::Pending),
+            0 => None,
+            _ => Some(InvoiceStatus::Credited),
+        }
+    }
+
+    /// Valeur d'un compteur, en nano-dollars.
+    pub fn counter(&self, name: &str) -> i64 {
+        self.db
+            .lock()
+            .ok()
+            .and_then(|db| {
+                db.query_row(
+                    "SELECT value FROM counters WHERE name = ?1",
+                    params![name],
+                    |r| r.get(0),
+                )
+                .ok()
+            })
+            .unwrap_or(0)
+    }
+
     /// Rend une réserve sans rien débiter (requête refusée avant toute réponse).
     pub fn release(&self, id: &AccountId, held: i64) {
         if let Ok(mut accounts) = self.accounts.lock()
@@ -369,6 +552,17 @@ impl Ledger {
                 params![id.as_slice(), balance],
             )
             .ok()?;
+            // La moitié du prix payé a été convertie au dépôt ; si Chutes coûte plus (modèles
+            // ×1,5), le complément s'ajoute au montant à convertir.
+            let complement = (split.chutes - split.revenue / 2).max(0);
+            if complement > 0 {
+                tx.execute(
+                    "INSERT INTO counters (name, value) VALUES (?1, ?2)
+                     ON CONFLICT(name) DO UPDATE SET value = value + excluded.value",
+                    params![TO_CONVERT, complement],
+                )
+                .ok()?;
+            }
             tx.execute(
                 "INSERT INTO epochs (epoch, requests, revenue, chutes, mycel, miners)
                  VALUES (?1, 1, ?2, ?3, ?4, ?5)
@@ -537,6 +731,52 @@ mod tests {
         );
         assert_eq!(l.credit_deposit(&dep, &id, 5 * NANO).unwrap(), None);
         assert_eq!(l.balance(&id), Some((5 * NANO, 5 * NANO)));
+    }
+
+    #[test]
+    fn invoices_are_credited_once_and_unlinked() {
+        let l = Ledger::in_memory();
+        let id = account_id("jeton");
+        let inv = [1u8; 16];
+        l.create_invoice(
+            &inv,
+            &[2; 32],
+            "ethereum:usdc",
+            &id,
+            101_190_000,
+            100 * NANO,
+            99,
+        )
+        .unwrap();
+        assert_eq!(l.pending_invoices("ethereum:usdc").len(), 1);
+        assert!(l.pending_invoices("robinhood:usdg").is_empty());
+        assert_eq!(l.invoice_status(&inv, &id), Some(InvoiceStatus::Pending));
+        // Un autre compte ne voit pas un dépôt en attente.
+        assert_eq!(l.invoice_status(&inv, &account_id("autre")), None);
+        assert_eq!(
+            l.credit_invoice(&inv, 100 * NANO).unwrap(),
+            Some(100 * NANO)
+        );
+        assert_eq!(l.credit_invoice(&inv, 100 * NANO).unwrap(), None);
+        assert_eq!(l.balance(&id), Some((100 * NANO, 100 * NANO)));
+        assert!(l.pending_invoices("ethereum:usdc").is_empty());
+        assert_eq!(l.invoice_status(&inv, &id), Some(InvoiceStatus::Credited));
+        // La moitié part à la conversion.
+        assert_eq!(l.counter(TO_CONVERT), 50 * NANO);
+        // Usage d'un gros modèle (Chutes = 2/3 du prix) : le complément s'ajoute.
+        let held = l.hold(&id, 1, 30 * NANO).unwrap();
+        l.settle(
+            &id,
+            held,
+            Split {
+                revenue: 30 * NANO,
+                chutes: 20 * NANO,
+                mycel: 6 * NANO,
+                miners: 4 * NANO,
+            },
+            1,
+        );
+        assert_eq!(l.counter(TO_CONVERT), 55 * NANO);
     }
 
     #[test]

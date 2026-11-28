@@ -19,6 +19,10 @@ services:
       MYCEL_RPC_BASE: ${MYCEL_RPC_BASE:-https://base-rpc.publicnode.com}
       MYCEL_RPC_ETHEREUM: ${MYCEL_RPC_ETHEREUM:-https://ethereum-rpc.publicnode.com}
       MYCEL_LOW_BALANCE_USD: ${MYCEL_LOW_BALANCE_USD:-1}
+      # Facultatif : adresses de dépôt uniques (USDC Ethereum, USDG Robinhood Chain).
+      MYCEL_DEPOSIT_FACTORY_ETHEREUM: ${MYCEL_DEPOSIT_FACTORY_ETHEREUM:-}
+      MYCEL_DEPOSIT_FACTORY_ROBINHOOD: ${MYCEL_DEPOSIT_FACTORY_ROBINHOOD:-}
+      MYCEL_RPC_ROBINHOOD: ${MYCEL_RPC_ROBINHOOD:-https://rpc.mainnet.chain.robinhood.com}
     # Aucun port publié : seul Caddy peut joindre la passerelle.
     expose: ["8080"]
     # Soldes et cumuls par jour (SQLite). Le reste du système de fichiers est en lecture seule.

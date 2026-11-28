@@ -17,6 +17,8 @@
 //! - `GET  /mycel/admin/epochs`                  cumuls par jour : chiffre, Chutes, Mycel, mineurs
 //! - `GET  /mycel/deposit/info`                  adresse de trésorerie et moyens de paiement
 //! - `POST /mycel/deposit/evm`                   réclame un dépôt (USDC Base, USDG ou ETH Ethereum)
+//! - `POST /mycel/deposit/quote`                 devis : montant à envoyer à une adresse unique
+//! - `GET  /mycel/deposit/quote/{id}`            état d'un dépôt par adresse unique
 //!
 //! Chaque requête est débitée du compte présenté (voir [`billing`]). Sans solde, rien n'est
 //! envoyé ; si le solde s'épuise pendant la réponse, le flux est coupé. À la fin de chaque
@@ -25,6 +27,7 @@
 
 mod billing;
 mod deposits;
+mod invoices;
 mod reconcile;
 mod usage;
 
@@ -253,6 +256,9 @@ fn hit(window: &std::sync::Mutex<Window>) -> Result<(), ApiError> {
 
 struct AppState {
     cfg: Config,
+    /// Dépôts par adresse unique (USDC Ethereum, USDG Robinhood), si une fabrique est configurée.
+    invoices: Option<Arc<invoices::Config>>,
+    rates: invoices::RateCache,
     limits: std::sync::Mutex<HashMap<AccountId, Arc<TokenLimits>>>,
     ledger: Arc<Ledger>,
     prices: Arc<Prices>,
@@ -412,6 +418,9 @@ async fn admin_reconciliation(
     authorize_admin(&state, &headers)?;
     let mut snap = state.meter.admin_snapshot();
     snap["prices"] = serde_json::to_value(state.prices.snapshot()).unwrap_or_default();
+    snap["to_convert_usd"] = serde_json::json!(billing::nano_to_usd(
+        state.ledger.counter(billing::TO_CONVERT)
+    ));
     Ok(Json(snap).into_response())
 }
 
@@ -512,6 +521,88 @@ async fn deposit_evm(
         .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "dépôt déjà crédité"))?;
     Ok(Json(serde_json::json!({
         "credited_usd": billing::nano_to_usd(amount),
+        "balance_usd": billing::nano_to_usd(balance),
+    }))
+    .into_response())
+}
+
+#[derive(Deserialize)]
+struct QuoteRequest {
+    method: String,
+    credit_usd: f64,
+}
+
+/// Devis de dépôt : combien envoyer, et à quelle adresse (neuve, pour ce seul dépôt).
+async fn deposit_quote(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<QuoteRequest>,
+) -> Result<Response, ApiError> {
+    let account = authorize(&state, &headers)?;
+    let cfg = state.invoices.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "dépôts par adresse désactivés (MYCEL_DEPOSIT_FACTORY_* absent)",
+        )
+    })?;
+    let method = invoices::Method::parse(&req.method).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "moyen inconnu : ethereum:usdc ou robinhood:usdg",
+        )
+    })?;
+    let q = invoices::quote(
+        &state.http,
+        cfg,
+        &state.rates,
+        &state.ledger,
+        &account,
+        method,
+        req.credit_usd,
+    )
+    .await
+    .map_err(|e| match e {
+        invoices::QuoteError::Disabled => ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ce moyen de paiement n'est pas activé",
+        ),
+        invoices::QuoteError::Invalid(_) => ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "crédit entre {} et {} $",
+                invoices::MIN_CREDIT_USD,
+                invoices::MAX_CREDIT_USD
+            ),
+        ),
+        invoices::QuoteError::Rates => ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "prix de conversion indisponibles, réessaie dans un instant",
+        ),
+        invoices::QuoteError::Storage => {
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "base des soldes")
+        }
+    })?;
+    Ok(Json(q).into_response())
+}
+
+/// État d'un dépôt par adresse unique.
+async fn deposit_quote_status(
+    State(state): State<Shared>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let account = authorize(&state, &headers)?;
+    let id: [u8; 16] = hex::decode(&id)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "identifiant invalide"))?;
+    let status = state
+        .ledger
+        .invoice_status(&id, &account)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "dépôt inconnu"))?;
+    let (balance, _) = state.ledger.balance(&account).unwrap_or_default();
+    Ok(Json(serde_json::json!({
+        "status": status,
         "balance_usd": billing::nano_to_usd(balance),
     }))
     .into_response())
@@ -973,6 +1064,8 @@ fn app(state: Shared) -> Router {
         .route("/mycel/admin/epochs", get(admin_epochs))
         .route("/mycel/deposit/info", get(deposit_info))
         .route("/mycel/deposit/evm", post(deposit_evm))
+        .route("/mycel/deposit/quote", post(deposit_quote))
+        .route("/mycel/deposit/quote/{id}", get(deposit_quote_status))
         .route("/e2e/invoke", post(invoke))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
@@ -1042,6 +1135,16 @@ async fn main() {
             std::process::exit(1);
         }
     }
+    let invoices_cfg = match invoices::Config::load(&http).await {
+        Ok(c) => c.map(Arc::new),
+        Err(e) => {
+            eprintln!("dépôts par adresse : {e}");
+            std::process::exit(1);
+        }
+    };
+    if let Some(c) = &invoices_cfg {
+        tokio::spawn(invoices::watch(http.clone(), c.clone(), ledger.clone()));
+    }
     let meter = usage::Meter::new();
     let prices = Arc::new(Prices::default());
     tokio::spawn(refresh_prices(prices.clone(), http.clone()));
@@ -1052,6 +1155,8 @@ async fn main() {
     ));
     let state = Arc::new(AppState {
         cfg,
+        invoices: invoices_cfg,
+        rates: invoices::RateCache::default(),
         limits: std::sync::Mutex::new(HashMap::new()),
         ledger,
         prices,
