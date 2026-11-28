@@ -41,7 +41,7 @@ contract MycelDepositTest is Test {
     }
 
     function test_fundsSentBeforeDeploymentReachTheCollector() public {
-        bytes32 salt = keccak256("dépôt 1");
+        bytes32 salt = keccak256("depot 1");
         address predicted = factory.addressOf(salt);
         assertEq(predicted.code.length, 0);
         // L'utilisateur paie l'adresse avant qu'elle n'existe.
@@ -56,7 +56,7 @@ contract MycelDepositTest is Test {
     }
 
     function test_addressIsReusableAfterDeployment() public {
-        bytes32 salt = keccak256("dépôt 2");
+        bytes32 salt = keccak256("depot 2");
         address a = factory.addressOf(salt);
         usd.mint(a, 5);
         factory.sweep(salt, address(usd));
@@ -67,7 +67,7 @@ contract MycelDepositTest is Test {
     }
 
     function test_walletCanBeFlushedDirectlyButOnlyToCollector() public {
-        bytes32 salt = keccak256("dépôt 3");
+        bytes32 salt = keccak256("depot 3");
         address a = factory.addressOf(salt);
         factory.sweep(salt, address(usd));
         usd.mint(a, 42);
@@ -78,7 +78,7 @@ contract MycelDepositTest is Test {
     }
 
     function test_nativeEthSentByMistakeIsRecovered() public {
-        bytes32 salt = keccak256("dépôt 4");
+        bytes32 salt = keccak256("depot 4");
         address a = factory.addressOf(salt);
         vm.deal(a, 1 ether);
         factory.sweep(salt, address(usd));
@@ -119,6 +119,6 @@ contract MycelDepositTest is Test {
             uint160(uint256(keccak256(abi.encodePacked(bytes1(0xff), factoryAddr, salt, keccak256(code)))))
         );
         // Même valeur que la passerelle, vérifiée aussi avec le keccak d'un nœud Ethereum.
-        assertEq(got, 0xd4E5293552fa161181AFe657C9F3D3597938F2D2);
+        assertEq(got, 0xd4e5293552fa161181afe657C9F3d3597938F2D2);
     }
 }

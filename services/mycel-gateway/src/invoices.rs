@@ -37,8 +37,9 @@ pub const CONVERTED_SHARE_DEN: i64 = 3;
 pub const REFERENCE_BATCH_USD: u64 = 1000;
 /// Marge de sécurité sur les taux de conversion (mouvements de prix entre le devis et le lot).
 pub const SAFETY_BPS: i64 = 25;
-/// Gas d'un balayage : création du clone, puis transfert du jeton.
-pub const SWEEP_GAS: u64 = 120_000;
+/// Gas d'un balayage : création du clone puis transfert du jeton (mesuré : 106 000 au plus
+/// avec un jeton simple ; marge pour USDC et USDG).
+pub const SWEEP_GAS: u64 = 150_000;
 /// Fréquence de lecture des adresses en attente.
 pub const WATCH_EVERY: Duration = Duration::from_secs(20);
 
@@ -656,8 +657,8 @@ mod tests {
         let f = fees_for(Method::EthereumUsdc, credit, &rates());
         // 66,67 $ convertis à 1,50 % + 0,25 % = 1,1667 $.
         assert_eq!(f.conversion, 1_166_666_667);
-        // 120 000 gas × 0,04 gwei × 3000 $ = 0,0144 $.
-        assert_eq!(f.network, 14_400_000);
+        // 150 000 gas × 0,04 gwei × 3000 $ = 0,018 $.
+        assert_eq!(f.network, 18_000_000);
         // 101,181… → 101,19 USDC.
         assert_eq!(send_units(credit, &f), 101_190_000);
         // L'USDG ajoute Across.
