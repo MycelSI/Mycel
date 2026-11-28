@@ -571,6 +571,9 @@ impl StreamParser {
         } else if event["usage"].is_object() {
             // Événement en clair prévu par la référence Chutes, pas encore observé en pratique.
             self.usage = Some(event["usage"].clone());
+        } else if let Some(e) = event["mycel_error"].as_str() {
+            // Message de la passerelle, en clair (solde épuisé, par exemple).
+            return Err(Error::Other(format!("passerelle Mycel : {e}")));
         } else if !event["e2e_error"].is_null() {
             return Err(Error::Other(format!(
                 "erreur de l'instance : {}",

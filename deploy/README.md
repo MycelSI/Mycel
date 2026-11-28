@@ -25,7 +25,7 @@ ssh mycel-vps "cd /tmp && sudo install -m 0644 compose.yaml compose.tunnel.yaml 
 ```
 
 ## 3. Les secrets (une seule fois, ou quand une clé change)
-Le fichier `/opt/mycel/.env` contient `CHUTES_API_KEY`, `MYCEL_TEST_TOKENS` et `MYCEL_DOMAIN` (voir `.env.example`). Il doit être en `chmod 600` et appartenir à root :
+Le fichier `/opt/mycel/.env` contient `CHUTES_API_KEY`, `MYCEL_TEST_TOKENS` (facultatif), `MYCEL_ADMIN_TOKEN` et `MYCEL_DOMAIN` (voir `.env.example`). Il doit être en `chmod 600` et appartenir à root :
 ```sh
 ssh mycel-vps "sudo sh -c 'umask 077 && nano /opt/mycel/.env'"
 ```

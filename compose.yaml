@@ -7,12 +7,16 @@ services:
       dockerfile: services/mycel-gateway/Dockerfile
     environment:
       CHUTES_API_KEY: ${CHUTES_API_KEY:?CHUTES_API_KEY manquante dans .env}
-      MYCEL_TEST_TOKENS: ${MYCEL_TEST_TOKENS:?MYCEL_TEST_TOKENS manquante dans .env}
+      # Facultatif : comptes de test ouverts au démarrage (crédités par /mycel/admin/credit).
+      MYCEL_TEST_TOKENS: ${MYCEL_TEST_TOKENS:-}
       # Facultatif : ouvre /mycel/admin/reconciliation (32 caractères minimum).
       MYCEL_ADMIN_TOKEN: ${MYCEL_ADMIN_TOKEN:-}
     ports:
       # Accessible seulement depuis ce PC.
       - "127.0.0.1:8080:8080"
+    # Soldes et cumuls par jour (SQLite). Le reste du système de fichiers est en lecture seule.
+    volumes:
+      - mycel_data:/data
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
@@ -24,3 +28,6 @@ services:
         max-size: "1m"
         max-file: "1"
         compress: "false"
+
+volumes:
+  mycel_data:

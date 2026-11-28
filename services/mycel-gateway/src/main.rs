@@ -11,14 +11,21 @@
 //! - `GET  /mycel/attestation/{chute_id}`        preuve partagée, avec nonce tiré d'un tour drand
 //! - `POST /e2e/invoke`                          blob chiffré, réponse chiffrée renvoyée en flux
 //!   (streaming obligatoire : les morceaux chiffrés y sont comptés pour estimer l'usage)
-//! - `GET  /mycel/usage`                         totaux d'usage du jeton présenté
+//! - `GET  /mycel/usage`                         solde et totaux d'usage du compte présenté
 //! - `GET  /mycel/admin/reconciliation`          rapprochement avec Chutes (MYCEL_ADMIN_TOKEN)
+//! - `POST /mycel/admin/credit`                  crédite un compte (MYCEL_ADMIN_TOKEN)
+//! - `GET  /mycel/admin/epochs`                  cumuls par jour : chiffre, Chutes, Mycel, mineurs
+//!
+//! Chaque requête est débitée du compte présenté (voir [`billing`]). Sans solde, rien n'est
+//! envoyé ; si le solde s'épuise pendant la réponse, le flux est coupé.
 
+mod billing;
 mod reconcile;
 mod usage;
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -34,11 +41,17 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
 
+use crate::billing::{AccountId, HoldError, Ledger, Prices};
+
 const CHUTES_API: &str = "https://api.chutes.ai";
 const CHUTES_LLM: &str = "https://llm.chutes.ai";
 /// Chemins d'inférence que l'on accepte de relayer.
 const ALLOWED_E2E_PATHS: &[&str] = &["/v1/chat/completions", "/v1/completions"];
 const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
+/// Événement en clair envoyé quand le solde ne couvre plus la réponse.
+const BALANCE_EXHAUSTED_EVENT: &str = "\n\ndata: {\"mycel_error\": \"solde épuisé\"}\n\n";
+/// Rafraîchissement des prix depuis le catalogue public de Chutes.
+const PRICES_REFRESH: Duration = Duration::from_secs(5 * 60);
 /// Limites documentées par Chutes, par compte : on reste en dessous.
 const INSTANCES_PER_MINUTE: usize = 10;
 const EVIDENCE_PER_MINUTE: usize = 60;
@@ -69,7 +82,10 @@ const DRAND_RELAYS: &[&str] = &[
 
 struct Config {
     chutes_api_key: String,
+    /// Jetons de test : leurs comptes sont ouverts au démarrage (à zéro s'ils sont nouveaux).
     tokens: Vec<String>,
+    /// Dossier de la base des soldes.
+    data_dir: PathBuf,
     /// Jeton d'administration, facultatif. Sans lui, les points d'entrée d'admin sont fermés.
     admin_token: Option<String>,
     addr: SocketAddr,
@@ -80,14 +96,17 @@ impl Config {
         let chutes_api_key =
             std::env::var("CHUTES_API_KEY").map_err(|_| "CHUTES_API_KEY manquante".to_string())?;
         let tokens: Vec<String> = std::env::var("MYCEL_TEST_TOKENS")
-            .map_err(|_| "MYCEL_TEST_TOKENS manquante".to_string())?
+            .unwrap_or_default()
             .split(',')
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty())
             .collect();
-        if tokens.iter().any(|t| t.len() < 32) || tokens.is_empty() {
-            return Err("MYCEL_TEST_TOKENS : au moins un jeton, de 32 caractères minimum".into());
+        if tokens.iter().any(|t| t.len() < 32) {
+            return Err("MYCEL_TEST_TOKENS : 32 caractères minimum par jeton".into());
         }
+        let data_dir = std::env::var("MYCEL_DATA_DIR")
+            .unwrap_or_else(|_| "mycel-data".into())
+            .into();
         let addr = std::env::var("MYCEL_GATEWAY_ADDR")
             .unwrap_or_else(|_| "0.0.0.0:8080".into())
             .parse()
@@ -102,6 +121,7 @@ impl Config {
         Ok(Self {
             chutes_api_key,
             tokens,
+            data_dir,
             admin_token,
             addr,
         })
@@ -208,7 +228,9 @@ fn hit(window: &std::sync::Mutex<Window>) -> Result<(), ApiError> {
 
 struct AppState {
     cfg: Config,
-    limits: Vec<TokenLimits>,
+    limits: std::sync::Mutex<HashMap<AccountId, Arc<TokenLimits>>>,
+    ledger: Arc<Ledger>,
+    prices: Arc<Prices>,
     http: reqwest::Client,
     pools: Mutex<HashMap<String, NoncePool>>,
     instances_window: Mutex<Window>,
@@ -292,54 +314,134 @@ fn is_token(s: &str, max: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// Vérifie le jeton d'accès et renvoie son rang dans la configuration. Tous les jetons sont
-/// comparés, en temps constant.
-fn authorize(state: &AppState, headers: &HeaderMap) -> Result<usize, ApiError> {
-    let presented = headers
+fn bearer(headers: &HeaderMap) -> &str {
+    headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .unwrap_or("");
-    let mut found = None;
-    for (i, t) in state.cfg.tokens.iter().enumerate() {
-        if bool::from(t.as_bytes().ct_eq(presented.as_bytes())) {
-            found = Some(i);
-        }
+        .unwrap_or("")
+}
+
+/// Vérifie le jeton d'accès et renvoie le compte. Le jeton n'est jamais gardé : seule son
+/// empreinte SHA-256 sert d'identifiant (trouver une empreinte connue revient à deviner le jeton).
+fn authorize(state: &AppState, headers: &HeaderMap) -> Result<AccountId, ApiError> {
+    let presented = bearer(headers);
+    if presented.len() < 32 {
+        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "jeton invalide"));
     }
-    let token = found.ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "jeton invalide"))?;
-    hit(&state.limits[token].requests)?;
-    Ok(token)
+    let account = billing::account_id(presented);
+    if !state.ledger.exists(&account) {
+        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "jeton invalide"));
+    }
+    hit(&limits_of(state, &account)?.requests)?;
+    Ok(account)
 }
 
-/// Totaux d'usage du jeton présenté.
-async fn my_usage(State(state): State<Shared>, headers: HeaderMap) -> Result<Response, ApiError> {
-    let token = authorize(&state, &headers)?;
-    Ok(Json(state.meter.totals(token)).into_response())
+fn limits_of(state: &AppState, account: &AccountId) -> Result<Arc<TokenLimits>, ApiError> {
+    let mut limits = state
+        .limits
+        .lock()
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "état interne"))?;
+    Ok(limits
+        .entry(*account)
+        .or_insert_with(|| Arc::new(TokenLimits::new()))
+        .clone())
 }
 
-/// Rapprochement avec Chutes : facteurs de correction, dernières heures, solde du compte.
-/// Ne contient que des cumuls tous utilisateurs confondus.
-async fn admin_reconciliation(
-    State(state): State<Shared>,
-    headers: HeaderMap,
-) -> Result<Response, ApiError> {
-    let presented = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .unwrap_or("");
+fn authorize_admin(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+    let presented = bearer(headers);
     let ok = state
         .cfg
         .admin_token
         .as_ref()
         .is_some_and(|t| bool::from(t.as_bytes().ct_eq(presented.as_bytes())));
-    if !ok {
-        return Err(ApiError::new(
+    if ok {
+        Ok(())
+    } else {
+        Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
             "jeton d'admin invalide",
-        ));
+        ))
     }
-    Ok(Json(state.meter.admin_snapshot()).into_response())
+}
+
+/// Solde et totaux d'usage du compte présenté.
+async fn my_usage(State(state): State<Shared>, headers: HeaderMap) -> Result<Response, ApiError> {
+    let account = authorize(&state, &headers)?;
+    let (balance, available) = state.ledger.balance(&account).unwrap_or_default();
+    Ok(Json(serde_json::json!({
+        "balance_usd": billing::nano_to_usd(balance),
+        "available_usd": billing::nano_to_usd(available),
+        "since_restart": state.meter.totals(&account),
+    }))
+    .into_response())
+}
+
+/// Rapprochement avec Chutes : facteurs de correction, dernières heures, solde du compte,
+/// prix appliqués. Ne contient que des cumuls tous utilisateurs confondus.
+async fn admin_reconciliation(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    authorize_admin(&state, &headers)?;
+    let mut snap = state.meter.admin_snapshot();
+    snap["prices"] = serde_json::to_value(state.prices.snapshot()).unwrap_or_default();
+    Ok(Json(snap).into_response())
+}
+
+#[derive(Deserialize)]
+struct CreditRequest {
+    /// Empreinte du jeton d'accès, `hex(SHA256(jeton))`.
+    account: String,
+    /// Montant en dollars ; négatif pour corriger.
+    amount_usd: f64,
+}
+
+/// Crédite un compte, en l'ouvrant au besoin. En attendant les dépôts et les crédits anonymes.
+async fn admin_credit(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<CreditRequest>,
+) -> Result<Response, ApiError> {
+    authorize_admin(&state, &headers)?;
+    let account: AccountId = hex::decode(&req.account)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "compte : 64 caractères hex"))?;
+    if !req.amount_usd.is_finite() || req.amount_usd.abs() > 1_000_000.0 {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "montant invalide"));
+    }
+    let amount = (req.amount_usd * billing::NANO as f64).round() as i64;
+    let balance = state
+        .ledger
+        .credit(&account, amount)
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "base des soldes"))?;
+    Ok(Json(serde_json::json!({ "balance_usd": billing::nano_to_usd(balance) })).into_response())
+}
+
+/// Cumuls par jour, tous utilisateurs confondus : la base du partage avec les mineurs.
+async fn admin_epochs(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    authorize_admin(&state, &headers)?;
+    let epochs: Vec<serde_json::Value> = state
+        .ledger
+        .epochs(90)
+        .into_iter()
+        .map(|e| {
+            serde_json::json!({
+                "epoch": e.epoch,
+                "day_start": e.epoch * billing::EPOCH_SECS,
+                "requests": e.requests,
+                "revenue_usd": billing::nano_to_usd(e.revenue),
+                "chutes_usd": billing::nano_to_usd(e.chutes),
+                "mycel_usd": billing::nano_to_usd(e.mycel),
+                "miners_usd": billing::nano_to_usd(e.miners),
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({ "epochs": epochs })).into_response())
 }
 
 /// Relaie une réponse amont telle quelle (statut + type de contenu + corps).
@@ -380,6 +482,9 @@ async fn models(State(state): State<Shared>, headers: HeaderMap) -> Result<Respo
         return passthrough(resp).await;
     }
     let body = resp.bytes().await?;
+    if let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&body) {
+        state.prices.update_from_models(&doc);
+    }
     *cache = Some((Instant::now(), body.clone()));
     Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
 }
@@ -389,8 +494,8 @@ async fn e2e_instances(
     Path(chute_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let token = authorize(&state, &headers)?;
-    hit(&state.limits[token].instances)?;
+    let account = authorize(&state, &headers)?;
+    hit(&limits_of(&state, &account)?.instances)?;
     if !is_uuid(&chute_id) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "chute_id invalide"));
     }
@@ -590,7 +695,7 @@ async fn invoke(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    let token = authorize(&state, &headers)?;
+    let account = authorize(&state, &headers)?;
     let chute_id = required_header(&headers, "x-chute-id")?;
     let instance_id = required_header(&headers, "x-instance-id")?;
     let nonce = required_header(&headers, "x-e2e-nonce")?;
@@ -615,7 +720,13 @@ async fn invoke(
         ));
     }
 
-    let stream_permit = state.limits[token]
+    let price = state.prices.get(chute_id).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "prix du modèle inconnu, réessaie dans un instant",
+        )
+    })?;
+    let stream_permit = limits_of(&state, &account)?
         .streams
         .clone()
         .try_acquire_owned()
@@ -626,6 +737,29 @@ async fn invoke(
             )
         })?;
     let request_bytes = body.len();
+    // Réserve avant d'envoyer : de quoi payer l'entrée et un début de réponse.
+    let input_estimate = state.meter.estimate_input(chute_id, request_bytes);
+    let held = state
+        .ledger
+        .hold(
+            &account,
+            price.revenue(input_estimate, billing::MIN_OUTPUT_TOKENS),
+            price.revenue(input_estimate, billing::HOLD_OUTPUT_TOKENS),
+        )
+        .map_err(|e| match e {
+            HoldError::InsufficientBalance => {
+                ApiError::new(StatusCode::PAYMENT_REQUIRED, "solde insuffisant")
+            }
+            HoldError::UnknownAccount => ApiError::new(StatusCode::UNAUTHORIZED, "jeton invalide"),
+            HoldError::Internal => ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "état interne"),
+        })?;
+    let bill = usage::Bill {
+        ledger: state.ledger.clone(),
+        account,
+        price,
+        held,
+    };
+    let tap = usage::Tap::new(state.meter.clone(), bill, chute_id, request_bytes);
     let resp = state
         .http
         .post(format!("{CHUTES_API}/e2e/invoke"))
@@ -638,31 +772,70 @@ async fn invoke(
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .body(body)
         .send()
-        .await?;
+        .await;
+    let resp = match resp {
+        Ok(r) if r.status().is_success() => r,
+        // Échec avant toute réponse : Chutes ne facture rien, on ne débite rien.
+        other => {
+            tap.cancel();
+            return match other {
+                Ok(r) => passthrough(r).await,
+                Err(e) => Err(e.into()),
+            };
+        }
+    };
 
-    // La réponse (chiffrée) est renvoyée en flux, sans être mise en mémoire en entier. Au
-    // passage, on compte les morceaux chiffrés ; les totaux sont mis à jour à la fin.
+    // La réponse (chiffrée) est relayée en flux par une tâche à part, qui compte les morceaux
+    // au passage. Si le client part, elle lit quand même la réponse jusqu'au bout : Chutes la
+    // facture en entier, elle doit donc être comptée en entier. Si le solde s'épuise, elle
+    // prévient le client et coupe la réponse.
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let content_type = resp.headers().get(header::CONTENT_TYPE).cloned();
-    let body = if status.is_success() {
-        let mut tap = usage::Tap::new(state.meter.clone(), token, chute_id, request_bytes);
-        Body::from_stream(resp.bytes_stream().map(move |chunk| {
-            // La place est rendue quand le flux se termine (ou que le client part).
-            let _held = &stream_permit;
-            if let Ok(bytes) = &chunk {
-                tap.feed(bytes);
-            }
-            chunk
-        }))
-    } else {
-        Body::from_stream(resp.bytes_stream())
-    };
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(64);
+    tokio::spawn(relay_stream(resp, tap, tx, stream_permit));
+    let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    }));
     let mut out = Response::new(body);
     *out.status_mut() = status;
     if let Some(ct) = content_type {
         out.headers_mut().insert(header::CONTENT_TYPE, ct);
     }
     Ok(out)
+}
+
+/// Relaie la réponse de Chutes vers le client, en la comptant. Le débit est fait quand `tap`
+/// est détruit, à la fin de cette fonction.
+async fn relay_stream(
+    resp: reqwest::Response,
+    mut tap: usage::Tap,
+    tx: tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+) {
+    let mut upstream = resp.bytes_stream();
+    let mut client_gone = false;
+    while let Some(chunk) = upstream.next().await {
+        let Ok(bytes) = chunk else {
+            if !client_gone {
+                let _ = tx
+                    .send(Err(std::io::Error::other("flux Chutes interrompu")))
+                    .await;
+            }
+            break;
+        };
+        tap.feed(&bytes);
+        if !client_gone && tx.send(Ok(bytes)).await.is_err() {
+            client_gone = true;
+        }
+        if tap.exhausted() {
+            if !client_gone {
+                let _ = tx
+                    .send(Ok(Bytes::from_static(BALANCE_EXHAUSTED_EVENT.as_bytes())))
+                    .await;
+            }
+            break;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -677,9 +850,27 @@ fn app(state: Shared) -> Router {
         .route("/mycel/attestation/{chute_id}", get(shared_attestation))
         .route("/mycel/usage", get(my_usage))
         .route("/mycel/admin/reconciliation", get(admin_reconciliation))
+        .route("/mycel/admin/credit", post(admin_credit))
+        .route("/mycel/admin/epochs", get(admin_epochs))
         .route("/e2e/invoke", post(invoke))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
+}
+
+/// Tâche de fond : prix de tous les modèles depuis le catalogue public de Chutes.
+async fn refresh_prices(prices: Arc<Prices>, http: reqwest::Client) {
+    loop {
+        if let Ok(resp) = http
+            .get(format!("{CHUTES_LLM}/v1/models"))
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            && let Ok(doc) = resp.json::<serde_json::Value>().await
+        {
+            prices.update_from_models(&doc);
+        }
+        tokio::time::sleep(PRICES_REFRESH).await;
+    }
 }
 
 async fn shutdown_signal() {
@@ -713,16 +904,36 @@ async fn main() {
         .timeout(Duration::from_secs(300))
         .build()
         .expect("client HTTP");
-    let meter = usage::Meter::new(cfg.tokens.len());
+    if let Err(e) = std::fs::create_dir_all(&cfg.data_dir) {
+        eprintln!("dossier de données {} : {e}", cfg.data_dir.display());
+        std::process::exit(1);
+    }
+    let ledger = match Ledger::open(&cfg.data_dir.join("ledger.sqlite")) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("base des soldes : {e}");
+            std::process::exit(1);
+        }
+    };
+    for t in &cfg.tokens {
+        if let Err(e) = ledger.ensure(&billing::account_id(t)) {
+            eprintln!("base des soldes : {e}");
+            std::process::exit(1);
+        }
+    }
+    let meter = usage::Meter::new();
+    let prices = Arc::new(Prices::default());
+    tokio::spawn(refresh_prices(prices.clone(), http.clone()));
     tokio::spawn(reconcile::run(
         meter.clone(),
         http.clone(),
         cfg.chutes_api_key.clone(),
     ));
-    let limits = (0..cfg.tokens.len()).map(|_| TokenLimits::new()).collect();
     let state = Arc::new(AppState {
         cfg,
-        limits,
+        limits: std::sync::Mutex::new(HashMap::new()),
+        ledger,
+        prices,
         http,
         pools: Mutex::new(HashMap::new()),
         instances_window: Mutex::new(Window::new(INSTANCES_PER_MINUTE)),

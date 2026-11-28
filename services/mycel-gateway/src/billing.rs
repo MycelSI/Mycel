@@ -1,0 +1,524 @@
+//! Soldes, débits et partage du chiffre d'affaires.
+//!
+//! **Comptes.** Un compte est identifié par `SHA256(jeton d'accès)` : la passerelle ne garde
+//! jamais le jeton lui-même. Aujourd'hui, les jetons de test et les crédits passés par l'admin ;
+//! demain, les crédits anonymes (signature aveugle) ouvriront des comptes de la même façon.
+//!
+//! **Unité.** Tous les montants sont en nano-dollars (1 $ = 10⁹), en entiers : aucun arrondi
+//! flottant ne s'accumule. Chutes publie ses prix en dollars par million de jetons, soit
+//! `prix × 1000` nano-dollars par jeton.
+//!
+//! **Débit.** Avant d'envoyer une requête, la passerelle réserve une partie du solde. Pendant
+//! le flux, si le coût dépasse la réserve, elle l'étend ; si le solde ne suffit plus, le flux
+//! est coupé. À la fin, le coût réel est débité et le reste de la réserve est rendu. Le solde
+//! ne passe donc pas sous zéro, sauf quand Chutes annonce plus de jetons d'entrée que prévu.
+//!
+//! **Partage.** Chaque débit est découpé tout de suite : coût Chutes, puis la marge, dont
+//! [`MINER_SHARE_BPS`] pour la cagnotte des mineurs et le reste pour Mycel. Seuls les cumuls
+//! par jour (tous utilisateurs confondus) sont gardés : ils serviront à financer les rachats du
+//! jeton et à calculer les récompenses des relais. Rien n'est gardé par requête.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex, RwLock};
+
+use rusqlite::{Connection, params};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+pub type AccountId = [u8; 32];
+
+/// Nano-dollars par dollar.
+pub const NANO: i64 = 1_000_000_000;
+/// Part de la marge versée à la cagnotte des mineurs, en points de base (40 %).
+pub const MINER_SHARE_BPS: i64 = 4_000;
+/// Multiplicateur sur le prix Chutes : ×2 pour les petits modèles, ×1,5 pour les gros.
+pub const SMALL_MODEL_MULTIPLIER: f64 = 2.0;
+pub const LARGE_MODEL_MULTIPLIER: f64 = 1.5;
+/// Un modèle est « gros » si Chutes facture l'entrée au moins à ce prix ($ par million).
+pub const LARGE_MODEL_INPUT_USD_PER_M: f64 = 0.80;
+/// Réserve initiale et extensions, en jetons de sortie.
+pub const HOLD_OUTPUT_TOKENS: u64 = 2048;
+pub const EXTEND_OUTPUT_TOKENS: u64 = 1024;
+/// Solde minimal pour lancer une requête, en jetons de sortie (en plus de l'entrée).
+pub const MIN_OUTPUT_TOKENS: u64 = 256;
+/// Durée d'une période de cumul : un jour UTC.
+pub const EPOCH_SECS: u64 = 86_400;
+
+pub fn account_id(bearer: &str) -> AccountId {
+    Sha256::digest(bearer.as_bytes()).into()
+}
+
+pub fn current_epoch() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() / EPOCH_SECS)
+        .unwrap_or(0)
+}
+
+pub fn nano_to_usd(n: i64) -> f64 {
+    n as f64 / NANO as f64
+}
+
+// ---------------------------------------------------------------------------
+// Prix
+// ---------------------------------------------------------------------------
+
+/// Prix de vente d'un modèle, en nano-dollars par jeton (prix Chutes × multiplicateur).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Price {
+    /// Prix Chutes, en nano-dollars par jeton.
+    pub chutes_in: f64,
+    pub chutes_out: f64,
+    pub multiplier: f64,
+}
+
+impl Price {
+    /// Depuis les prix Chutes, en dollars par million de jetons.
+    pub fn from_chutes(input_usd_per_m: f64, output_usd_per_m: f64) -> Option<Self> {
+        let ok = |p: f64| p.is_finite() && p >= 0.0;
+        if !ok(input_usd_per_m) || !ok(output_usd_per_m) {
+            return None;
+        }
+        let multiplier = if input_usd_per_m >= LARGE_MODEL_INPUT_USD_PER_M {
+            LARGE_MODEL_MULTIPLIER
+        } else {
+            SMALL_MODEL_MULTIPLIER
+        };
+        Some(Self {
+            chutes_in: input_usd_per_m * 1000.0,
+            chutes_out: output_usd_per_m * 1000.0,
+            multiplier,
+        })
+    }
+
+    /// Coût Chutes, arrondi au nano-dollar supérieur.
+    pub fn chutes_cost(&self, input: u64, output: u64) -> i64 {
+        (input as f64 * self.chutes_in + output as f64 * self.chutes_out).ceil() as i64
+    }
+
+    /// Prix payé par l'utilisateur, arrondi au nano-dollar supérieur.
+    pub fn revenue(&self, input: u64, output: u64) -> i64 {
+        ((input as f64 * self.chutes_in + output as f64 * self.chutes_out) * self.multiplier).ceil()
+            as i64
+    }
+
+    pub fn split(&self, input: u64, output: u64) -> Split {
+        let chutes = self.chutes_cost(input, output);
+        let revenue = self.revenue(input, output).max(chutes);
+        let margin = revenue - chutes;
+        let miners = margin * MINER_SHARE_BPS / 10_000;
+        Split {
+            revenue,
+            chutes,
+            mycel: margin - miners,
+            miners,
+        }
+    }
+}
+
+/// Découpage d'un débit. `revenue = chutes + mycel + miners`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Split {
+    pub revenue: i64,
+    pub chutes: i64,
+    pub mycel: i64,
+    pub miners: i64,
+}
+
+/// Prix courants par `chute_id`, rafraîchis depuis le catalogue public de Chutes.
+#[derive(Default)]
+pub struct Prices(RwLock<HashMap<String, Price>>);
+
+impl Prices {
+    pub fn get(&self, chute_id: &str) -> Option<Price> {
+        self.0.read().ok()?.get(chute_id).copied()
+    }
+
+    pub fn snapshot(&self) -> HashMap<String, Price> {
+        self.0.read().map(|p| p.clone()).unwrap_or_default()
+    }
+
+    /// Remplace les prix d'après la réponse de `GET /v1/models`. Renvoie le nombre de modèles.
+    pub fn update_from_models(&self, doc: &serde_json::Value) -> usize {
+        let mut fresh = HashMap::new();
+        for m in doc["data"].as_array().into_iter().flatten() {
+            let (Some(id), Some(i), Some(o)) = (
+                m["chute_id"].as_str(),
+                m["pricing"]["prompt"].as_f64(),
+                m["pricing"]["completion"].as_f64(),
+            ) else {
+                continue;
+            };
+            if let Some(p) = Price::from_chutes(i, o) {
+                fresh.insert(id.to_string(), p);
+            }
+        }
+        let n = fresh.len();
+        // Une réponse vide ne doit pas effacer des prix connus.
+        if n > 0
+            && let Ok(mut p) = self.0.write()
+        {
+            *p = fresh;
+        }
+        n
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Grand livre
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum HoldError {
+    UnknownAccount,
+    InsufficientBalance,
+    Internal,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Account {
+    balance: i64,
+    /// Montant réservé par les flux en cours (en mémoire seulement).
+    held: i64,
+}
+
+/// Cumuls d'une période, tous utilisateurs confondus.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Epoch {
+    pub epoch: u64,
+    pub requests: u64,
+    pub revenue: i64,
+    pub chutes: i64,
+    pub mycel: i64,
+    pub miners: i64,
+}
+
+/// Soldes (SQLite, écrits à chaque débit) et réserves (en mémoire).
+pub struct Ledger {
+    db: Mutex<Connection>,
+    accounts: Mutex<HashMap<AccountId, Account>>,
+}
+
+impl Ledger {
+    pub fn open(path: &Path) -> rusqlite::Result<Arc<Self>> {
+        Self::with_connection(Connection::open(path)?)
+    }
+
+    #[cfg(test)]
+    pub fn in_memory() -> Arc<Self> {
+        Self::with_connection(Connection::open_in_memory().expect("SQLite")).expect("schéma")
+    }
+
+    fn with_connection(conn: Connection) -> rusqlite::Result<Arc<Self>> {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = FULL;
+             CREATE TABLE IF NOT EXISTS accounts (
+                 id      BLOB PRIMARY KEY,
+                 balance INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS epochs (
+                 epoch    INTEGER PRIMARY KEY,
+                 requests INTEGER NOT NULL,
+                 revenue  INTEGER NOT NULL,
+                 chutes   INTEGER NOT NULL,
+                 mycel    INTEGER NOT NULL,
+                 miners   INTEGER NOT NULL
+             );",
+        )?;
+        let mut accounts = HashMap::new();
+        {
+            let mut stmt = conn.prepare("SELECT id, balance FROM accounts")?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))?;
+            for row in rows {
+                let (id, balance) = row?;
+                if let Ok(id) = AccountId::try_from(id.as_slice()) {
+                    accounts.insert(id, Account { balance, held: 0 });
+                }
+            }
+        }
+        Ok(Arc::new(Self {
+            db: Mutex::new(conn),
+            accounts: Mutex::new(accounts),
+        }))
+    }
+
+    pub fn exists(&self, id: &AccountId) -> bool {
+        self.accounts.lock().is_ok_and(|a| a.contains_key(id))
+    }
+
+    /// (solde, disponible) en nano-dollars.
+    pub fn balance(&self, id: &AccountId) -> Option<(i64, i64)> {
+        let a = *self.accounts.lock().ok()?.get(id)?;
+        Some((a.balance, a.balance - a.held))
+    }
+
+    /// Ouvre un compte à zéro s'il n'existe pas.
+    pub fn ensure(&self, id: &AccountId) -> rusqlite::Result<()> {
+        let mut accounts = self.accounts.lock().map_err(|_| poisoned())?;
+        if accounts.contains_key(id) {
+            return Ok(());
+        }
+        self.db.lock().map_err(|_| poisoned())?.execute(
+            "INSERT OR IGNORE INTO accounts (id, balance) VALUES (?1, 0)",
+            params![id.as_slice()],
+        )?;
+        accounts.insert(*id, Account::default());
+        Ok(())
+    }
+
+    /// Crédite un compte (en le créant au besoin). Renvoie le nouveau solde.
+    pub fn credit(&self, id: &AccountId, amount: i64) -> rusqlite::Result<i64> {
+        let mut accounts = self.accounts.lock().map_err(|_| poisoned())?;
+        let acc = accounts.entry(*id).or_default();
+        let balance = acc.balance.saturating_add(amount);
+        self.db.lock().map_err(|_| poisoned())?.execute(
+            "INSERT INTO accounts (id, balance) VALUES (?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET balance = excluded.balance",
+            params![id.as_slice(), balance],
+        )?;
+        acc.balance = balance;
+        Ok(balance)
+    }
+
+    /// Réserve `want` (au plus le disponible), à condition qu'au moins `min` soit disponible.
+    pub fn hold(&self, id: &AccountId, min: i64, want: i64) -> Result<i64, HoldError> {
+        let mut accounts = self.accounts.lock().map_err(|_| HoldError::Internal)?;
+        let acc = accounts.get_mut(id).ok_or(HoldError::UnknownAccount)?;
+        let available = acc.balance - acc.held;
+        if available < min.max(1) {
+            return Err(HoldError::InsufficientBalance);
+        }
+        let held = want.clamp(min.max(1), available);
+        acc.held += held;
+        Ok(held)
+    }
+
+    /// Étend une réserve d'au plus `want`. Renvoie le montant ajouté (0 si le solde est épuisé).
+    pub fn extend(&self, id: &AccountId, want: i64) -> i64 {
+        let Ok(mut accounts) = self.accounts.lock() else {
+            return 0;
+        };
+        let Some(acc) = accounts.get_mut(id) else {
+            return 0;
+        };
+        let add = want.clamp(0, (acc.balance - acc.held).max(0));
+        acc.held += add;
+        add
+    }
+
+    /// Rend une réserve sans rien débiter (requête refusée avant toute réponse).
+    pub fn release(&self, id: &AccountId, held: i64) {
+        if let Ok(mut accounts) = self.accounts.lock()
+            && let Some(acc) = accounts.get_mut(id)
+        {
+            acc.held = (acc.held - held).max(0);
+        }
+    }
+
+    /// Fin d'un flux : rend la réserve, débite le prix et ajoute le découpage aux cumuls du jour,
+    /// le tout dans une seule transaction.
+    pub fn settle(&self, id: &AccountId, held: i64, split: Split, epoch: u64) {
+        let Ok(mut accounts) = self.accounts.lock() else {
+            return;
+        };
+        let Some(acc) = accounts.get_mut(id) else {
+            return;
+        };
+        acc.held = (acc.held - held).max(0);
+        let balance = acc.balance - split.revenue;
+        let written = self.db.lock().ok().and_then(|mut db| {
+            let tx = db.transaction().ok()?;
+            tx.execute(
+                "UPDATE accounts SET balance = ?2 WHERE id = ?1",
+                params![id.as_slice(), balance],
+            )
+            .ok()?;
+            tx.execute(
+                "INSERT INTO epochs (epoch, requests, revenue, chutes, mycel, miners)
+                 VALUES (?1, 1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(epoch) DO UPDATE SET
+                     requests = requests + 1,
+                     revenue  = revenue + excluded.revenue,
+                     chutes   = chutes + excluded.chutes,
+                     mycel    = mycel + excluded.mycel,
+                     miners   = miners + excluded.miners",
+                params![
+                    epoch as i64,
+                    split.revenue,
+                    split.chutes,
+                    split.mycel,
+                    split.miners
+                ],
+            )
+            .ok()?;
+            tx.commit().ok()
+        });
+        // Le solde en mémoire suit toujours le débit, même si l'écriture a échoué : mieux vaut
+        // un écart avec le disque (rattrapé au prochain débit réussi) qu'un crédit gratuit.
+        if written.is_none() {
+            eprintln!("base des soldes : écriture d'un débit impossible");
+        }
+        acc.balance = balance;
+    }
+
+    /// Dernières périodes, de la plus récente à la plus ancienne.
+    pub fn epochs(&self, limit: usize) -> Vec<Epoch> {
+        let Ok(db) = self.db.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) = db.prepare(
+            "SELECT epoch, requests, revenue, chutes, mycel, miners
+             FROM epochs ORDER BY epoch DESC LIMIT ?1",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![limit as i64], |r| {
+            Ok(Epoch {
+                epoch: r.get::<_, i64>(0)? as u64,
+                requests: r.get::<_, i64>(1)? as u64,
+                revenue: r.get(2)?,
+                chutes: r.get(3)?,
+                mycel: r.get(4)?,
+                miners: r.get(5)?,
+            })
+        })
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
+    }
+
+    /// Cumuls d'une période donnée.
+    #[cfg(test)]
+    pub fn epoch(&self, epoch: u64) -> Option<Epoch> {
+        let db = self.db.lock().ok()?;
+        db.query_row(
+            "SELECT epoch, requests, revenue, chutes, mycel, miners FROM epochs WHERE epoch = ?1",
+            params![epoch as i64],
+            |r| {
+                Ok(Epoch {
+                    epoch: r.get::<_, i64>(0)? as u64,
+                    requests: r.get::<_, i64>(1)? as u64,
+                    revenue: r.get(2)?,
+                    chutes: r.get(3)?,
+                    mycel: r.get(4)?,
+                    miners: r.get(5)?,
+                })
+            },
+        )
+        .ok()
+    }
+}
+
+fn poisoned() -> rusqlite::Error {
+    rusqlite::Error::InvalidParameterName("verrou empoisonné".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prices_follow_chutes_with_multiplier() {
+        // Kimi K2.6 : 0,39 / 1,80 $ par million → ×2.
+        let p = Price::from_chutes(0.39, 1.80).unwrap();
+        assert_eq!(p.multiplier, 2.0);
+        // 1 million de jetons d'entrée : 0,39 $ chez Chutes, 0,78 $ pour l'utilisateur.
+        assert_eq!(p.chutes_cost(1_000_000, 0), 390_000_000);
+        assert_eq!(p.revenue(1_000_000, 0), 780_000_000);
+        // Kimi K3 : 1,85 / 9,50 $ → ×1,5.
+        assert_eq!(Price::from_chutes(1.85, 9.5).unwrap().multiplier, 1.5);
+        assert!(Price::from_chutes(f64::NAN, 1.0).is_none());
+        assert!(Price::from_chutes(-1.0, 1.0).is_none());
+    }
+
+    #[test]
+    fn split_gives_40_percent_of_margin_to_miners() {
+        let p = Price::from_chutes(0.39, 1.80).unwrap();
+        let s = p.split(1_000_000, 0);
+        assert_eq!(s.chutes, 390_000_000);
+        assert_eq!(s.revenue, 780_000_000);
+        assert_eq!(s.miners, 156_000_000);
+        assert_eq!(s.mycel, 234_000_000);
+        assert_eq!(s.revenue, s.chutes + s.mycel + s.miners);
+        // Petits montants : la somme tombe toujours juste.
+        let s = p.split(7, 3);
+        assert_eq!(s.revenue, s.chutes + s.mycel + s.miners);
+    }
+
+    #[test]
+    fn models_catalogue_is_parsed() {
+        let doc = serde_json::json!({"data": [
+            {"chute_id": "a", "pricing": {"prompt": 0.25, "completion": 2.0}},
+            {"chute_id": "b", "pricing": {"prompt": "x"}},
+            {"id": "sans chute"}
+        ]});
+        let prices = Prices::default();
+        assert_eq!(prices.update_from_models(&doc), 1);
+        assert_eq!(prices.get("a").unwrap().chutes_out, 2000.0);
+        // Un catalogue vide ne remplace pas les prix connus.
+        assert_eq!(
+            prices.update_from_models(&serde_json::json!({"data": []})),
+            0
+        );
+        assert!(prices.get("a").is_some());
+    }
+
+    #[test]
+    fn hold_extend_settle() {
+        let l = Ledger::in_memory();
+        let id = account_id("jeton");
+        assert_eq!(l.hold(&id, 1, 1), Err(HoldError::UnknownAccount));
+        l.credit(&id, 1000).unwrap();
+        // Pas assez pour le minimum.
+        assert_eq!(l.hold(&id, 2000, 3000), Err(HoldError::InsufficientBalance));
+        // On réserve au plus le disponible.
+        let held = l.hold(&id, 100, 600).unwrap();
+        assert_eq!(held, 600);
+        assert_eq!(l.balance(&id), Some((1000, 400)));
+        // Une deuxième requête ne peut prendre que ce qui reste.
+        assert_eq!(l.hold(&id, 100, 600), Ok(400));
+        assert_eq!(l.extend(&id, 50), 0);
+        let split = Split {
+            revenue: 700,
+            chutes: 350,
+            mycel: 210,
+            miners: 140,
+        };
+        l.settle(&id, 600, split, 7);
+        l.settle(&id, 400, Split::default(), 7);
+        assert_eq!(l.balance(&id), Some((300, 300)));
+        let e = l.epoch(7).unwrap();
+        assert_eq!((e.requests, e.revenue, e.miners), (2, 700, 140));
+    }
+
+    #[test]
+    fn balances_survive_a_restart() {
+        let dir = std::env::temp_dir().join(format!("mycel-ledger-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ledger.sqlite");
+        let _ = std::fs::remove_file(&path);
+        let id = account_id("jeton");
+        {
+            let l = Ledger::open(&path).unwrap();
+            l.credit(&id, 5_000).unwrap();
+            let held = l.hold(&id, 1, 5_000).unwrap();
+            l.settle(
+                &id,
+                held,
+                Split {
+                    revenue: 1_200,
+                    ..Split::default()
+                },
+                1,
+            );
+        }
+        let l = Ledger::open(&path).unwrap();
+        // Les réserves en cours ne survivent pas : seul le débit compte.
+        assert_eq!(l.balance(&id), Some((3_800, 3_800)));
+        assert_eq!(l.epoch(1).unwrap().revenue, 1_200);
+        drop(l);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

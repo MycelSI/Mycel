@@ -14,5 +14,8 @@ Thumbs.db
 # Rust
 target/
 
+# Soldes de la passerelle en local
+mycel-data/
+
 # Notes privées (business model)
 NOTES.md

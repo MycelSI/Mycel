@@ -10,11 +10,15 @@ services:
       dockerfile: services/mycel-gateway/Dockerfile
     environment:
       CHUTES_API_KEY: ${CHUTES_API_KEY:?CHUTES_API_KEY manquante dans deploy/.env}
-      MYCEL_TEST_TOKENS: ${MYCEL_TEST_TOKENS:?MYCEL_TEST_TOKENS manquante dans deploy/.env}
+      # Facultatif : comptes de test ouverts au démarrage (crédités par /mycel/admin/credit).
+      MYCEL_TEST_TOKENS: ${MYCEL_TEST_TOKENS:-}
       # Facultatif : ouvre /mycel/admin/reconciliation (32 caractères minimum).
       MYCEL_ADMIN_TOKEN: ${MYCEL_ADMIN_TOKEN:-}
     # Aucun port publié : seul Caddy peut joindre la passerelle.
     expose: ["8080"]
+    # Soldes et cumuls par jour (SQLite). Le reste du système de fichiers est en lecture seule.
+    volumes:
+      - mycel_data:/data
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
@@ -48,5 +52,6 @@ services:
     logging: *logs
 
 volumes:
+  mycel_data:
   caddy_data:
   caddy_config:

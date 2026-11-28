@@ -14,14 +14,19 @@
 //! La référence de Chutes prévoit aussi un événement `{"usage": …}` en clair. S'il apparaît, il
 //! est exact et remplace les estimations.
 //!
+//! Le même observateur débite le compte (voir [`crate::billing`]) : il étend la réserve au fil
+//! du flux, et signale quand le solde est épuisé pour que la passerelle coupe la réponse.
+//!
 //! Rien n'est journalisé par requête. On garde seulement :
-//! - des totaux par jeton d'accès ;
+//! - des totaux par compte, en mémoire ;
 //! - des cumuls par heure et par modèle, **tous utilisateurs confondus**, pour le rapprochement.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
+
+use crate::billing::{self, AccountId, Ledger, Price};
 
 /// Lignes plus longues ignorées pour l'événement d'usage : ce sont des morceaux chiffrés.
 const MAX_USAGE_LINE: usize = 4096;
@@ -38,7 +43,7 @@ const HOURLY_RETENTION: u64 = 72;
 /// Rapports de rapprochement gardés.
 const MAX_REPORTS: usize = 500;
 
-/// Totaux d'un jeton d'accès.
+/// Totaux d'un compte depuis le démarrage.
 #[derive(Clone, Copy, Default, Serialize)]
 pub struct Totals {
     pub requests: u64,
@@ -77,7 +82,7 @@ pub struct Report {
 
 /// Compteurs partagés de la passerelle.
 pub struct Meter {
-    ledger: Mutex<Vec<Totals>>,
+    totals: Mutex<HashMap<AccountId, Totals>>,
     hourly: Mutex<HashMap<(String, u64), HourAgg>>,
     input_factor: Mutex<HashMap<String, f64>>,
     reconciled: Mutex<HashSet<(String, u64)>>,
@@ -87,9 +92,9 @@ pub struct Meter {
 }
 
 impl Meter {
-    pub fn new(tokens: usize) -> Arc<Self> {
+    pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            ledger: Mutex::new(vec![Totals::default(); tokens]),
+            totals: Mutex::new(HashMap::new()),
             hourly: Mutex::new(HashMap::new()),
             input_factor: Mutex::new(HashMap::new()),
             reconciled: Mutex::new(HashSet::new()),
@@ -98,11 +103,11 @@ impl Meter {
         })
     }
 
-    pub fn totals(&self, token: usize) -> Totals {
-        self.ledger
+    pub fn totals(&self, account: &AccountId) -> Totals {
+        self.totals
             .lock()
             .ok()
-            .and_then(|l| l.get(token).copied())
+            .and_then(|l| l.get(account).copied())
             .unwrap_or_default()
     }
 
@@ -120,10 +125,9 @@ impl Meter {
         (text / BYTES_PER_INPUT_TOKEN * self.input_factor(chute_id)).ceil() as u64
     }
 
-    fn record(&self, token: usize, chute_id: &str, hour: u64, r: &Recorded) {
-        if let Ok(mut l) = self.ledger.lock()
-            && let Some(t) = l.get_mut(token)
-        {
+    fn record(&self, account: &AccountId, chute_id: &str, hour: u64, r: &Recorded) {
+        if let Ok(mut l) = self.totals.lock() {
+            let t = l.entry(*account).or_default();
             t.requests += 1;
             t.prompt_tokens += r.input;
             t.completion_tokens += r.output;
@@ -235,9 +239,20 @@ pub fn current_hour() -> u64 {
 
 /// Observe un flux SSE au passage. À sa destruction (fin du flux ou client parti), il ajoute
 /// l'usage relevé aux compteurs.
+/// Débit d'une requête : le compte, le prix du modèle et la réserve en cours.
+pub struct Bill {
+    pub ledger: Arc<Ledger>,
+    pub account: AccountId,
+    pub price: Price,
+    /// Montant réservé sur le compte, en nano-dollars.
+    pub held: i64,
+}
+
 pub struct Tap {
     meter: Arc<Meter>,
-    token: usize,
+    bill: Bill,
+    exhausted: bool,
+    cancelled: bool,
     chute_id: String,
     hour: u64,
     request_bytes: u64,
@@ -249,11 +264,13 @@ pub struct Tap {
 }
 
 impl Tap {
-    pub fn new(meter: Arc<Meter>, token: usize, chute_id: &str, request_bytes: usize) -> Self {
+    pub fn new(meter: Arc<Meter>, bill: Bill, chute_id: &str, request_bytes: usize) -> Self {
         let input_estimate = meter.estimate_input(chute_id, request_bytes);
         Self {
             meter,
-            token,
+            bill,
+            exhausted: false,
+            cancelled: false,
             chute_id: chute_id.to_string(),
             hour: current_hour(),
             request_bytes: request_bytes as u64,
@@ -296,6 +313,7 @@ impl Tap {
                     self.chunks += 1;
                     self.state = Line::Chunk;
                     self.line.clear();
+                    self.check_budget();
                 }
             } else if is_prefix_of(USAGE_PREFIX) {
                 if n == USAGE_PREFIX.len() {
@@ -325,6 +343,35 @@ impl Tap {
         }
     }
 
+    /// Étend la réserve si le coût courant la dépasse ; sinon, le solde est épuisé.
+    fn check_budget(&mut self) {
+        let b = &mut self.bill;
+        let cost = b
+            .price
+            .revenue(self.input_estimate, self.chunks.div_ceil(CHUNKS_PER_TOKEN));
+        if cost <= b.held {
+            return;
+        }
+        let want = b
+            .price
+            .revenue(0, billing::EXTEND_OUTPUT_TOKENS)
+            .max(cost - b.held);
+        b.held += b.ledger.extend(&b.account, want);
+        if cost > b.held {
+            self.exhausted = true;
+        }
+    }
+
+    /// Abandon avant toute réponse de Chutes : la réserve est rendue, rien n'est compté.
+    pub fn cancel(mut self) {
+        self.cancelled = true;
+    }
+
+    /// Vrai quand le solde ne couvre plus la réponse : la passerelle doit couper le flux.
+    pub fn exhausted(&self) -> bool {
+        self.exhausted
+    }
+
     /// Jetons de sortie estimés d'après les morceaux, arrondis au supérieur.
     pub fn estimated_completion_tokens(&self) -> u64 {
         self.chunks.div_ceil(CHUNKS_PER_TOKEN)
@@ -338,6 +385,10 @@ impl Tap {
 
 impl Drop for Tap {
     fn drop(&mut self) {
+        if self.cancelled {
+            self.bill.ledger.release(&self.bill.account, self.bill.held);
+            return;
+        }
         let r = match self.usage {
             Some(u) => Recorded {
                 input: u.prompt_tokens,
@@ -352,15 +403,39 @@ impl Drop for Tap {
                 estimated: true,
             },
         };
-        self.meter.record(self.token, &self.chute_id, self.hour, &r);
+        self.meter
+            .record(&self.bill.account, &self.chute_id, self.hour, &r);
+        let split = self.bill.price.split(r.input, r.output);
+        self.bill.ledger.settle(
+            &self.bill.account,
+            self.bill.held,
+            split,
+            billing::current_epoch(),
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::billing::NANO;
 
     const CHUTE: &str = "7aa5e899-c0ba-5482-af48-d3f31d635c9f";
+    const ACCOUNT: AccountId = [7; 32];
+
+    /// Compte crédité de `balance` nano-dollars, avec une réserve de `held`.
+    fn bill(balance: i64, held: i64) -> Bill {
+        let ledger = Ledger::in_memory();
+        ledger.credit(&ACCOUNT, balance).unwrap();
+        let held = ledger.hold(&ACCOUNT, 1, held).unwrap();
+        Bill {
+            ledger,
+            account: ACCOUNT,
+            // 0,25 / 2 $ par million (Qwen3.6) : ×2.
+            price: Price::from_chutes(0.25, 2.0).unwrap(),
+            held,
+        }
+    }
 
     fn chunk(n: usize) -> String {
         format!("data: {{\"e2e\":\"{}\"}}\n\n", "A".repeat(n))
@@ -368,13 +443,15 @@ mod tests {
 
     #[test]
     fn counts_chunks_across_boundaries_and_estimates_tokens() {
-        let m = Meter::new(2);
+        let m = Meter::new();
         let mut stream = format!("data: {{\"e2e_init\":\"{}\"}}\n\n", "K".repeat(1450));
         for i in 0..378 {
             stream.push_str(&chunk(20 + i % 40));
         }
         // Mesuré : 4286 octets pour 1181 jetons d'entrée (texte français).
-        let mut tap = Tap::new(m.clone(), 1, CHUTE, 4286);
+        let b = bill(NANO, 100_000);
+        let ledger = b.ledger.clone();
+        let mut tap = Tap::new(m.clone(), b, CHUTE, 4286);
         for piece in stream.as_bytes().chunks(7) {
             tap.feed(piece);
         }
@@ -382,21 +459,31 @@ mod tests {
         assert_eq!(tap.estimated_completion_tokens(), 189);
         assert_eq!(tap.usage(), None);
         drop(tap);
-        let t = m.totals(1);
+        let t = m.totals(&ACCOUNT);
         assert_eq!((t.requests, t.completion_tokens, t.estimated), (1, 189, 1));
         // (4286 - 2480) / 1.4 = 1290 : un peu au-dessus des 1181 réels.
         assert_eq!(t.prompt_tokens, 1290);
+        // Débit : (1290 × 250 + 189 × 2000) × 2 = 1 401 000 nano-dollars, réserve rendue.
+        assert_eq!(
+            ledger.balance(&ACCOUNT),
+            Some((NANO - 1_401_000, NANO - 1_401_000))
+        );
+        let e = ledger.epoch(billing::current_epoch()).unwrap();
+        assert_eq!(
+            (e.revenue, e.chutes, e.miners),
+            (1_401_000, 700_500, 280_200)
+        );
     }
 
     #[test]
     fn plaintext_usage_wins_over_estimate() {
-        let m = Meter::new(1);
+        let m = Meter::new();
         let stream = format!(
             "{}{}data: {{\"usage\": {{\"prompt_tokens\": 23, \"completion_tokens\": 476}}}}\r\n\ndata: [DONE]\n\n",
             chunk(30),
             chunk(30)
         );
-        let mut tap = Tap::new(m.clone(), 0, CHUTE, 100);
+        let mut tap = Tap::new(m.clone(), bill(NANO, 10_000), CHUTE, 100);
         for piece in stream.as_bytes().chunks(5) {
             tap.feed(piece);
         }
@@ -408,7 +495,7 @@ mod tests {
             })
         );
         drop(tap);
-        let t = m.totals(0);
+        let t = m.totals(&ACCOUNT);
         assert_eq!(
             (t.prompt_tokens, t.completion_tokens, t.estimated),
             (23, 476, 0)
@@ -417,8 +504,8 @@ mod tests {
 
     #[test]
     fn usage_inside_other_line_is_not_trusted() {
-        let m = Meter::new(1);
-        let mut tap = Tap::new(m, 0, CHUTE, 0);
+        let m = Meter::new();
+        let mut tap = Tap::new(m, bill(NANO, 10_000), CHUTE, 0);
         tap.feed(b"data: {\"e2e_init\":\"x\", \"usage\": {\"prompt_tokens\": 1, \"completion_tokens\": 1}}\n");
         assert_eq!(tap.usage(), None);
         assert_eq!(tap.estimated_completion_tokens(), 0);
@@ -426,11 +513,11 @@ mod tests {
 
     #[test]
     fn reconciliation_moves_input_factor_toward_reality() {
-        let m = Meter::new(1);
+        let m = Meter::new();
         let hour = current_hour();
         // Nos estimations : 10 000 jetons d'entrée ; Chutes en a compté 20 000.
         m.record(
-            0,
+            &ACCOUNT,
             CHUTE,
             hour,
             &Recorded {
@@ -456,10 +543,10 @@ mod tests {
 
     #[test]
     fn incomplete_hours_do_not_move_the_factor() {
-        let m = Meter::new(1);
+        let m = Meter::new();
         let hour = current_hour();
         m.record(
-            0,
+            &ACCOUNT,
             CHUTE,
             hour,
             &Recorded {
@@ -486,10 +573,10 @@ mod tests {
 
     #[test]
     fn small_hours_do_not_move_the_factor() {
-        let m = Meter::new(1);
+        let m = Meter::new();
         let hour = current_hour();
         m.record(
-            0,
+            &ACCOUNT,
             CHUTE,
             hour,
             &Recorded {
@@ -511,5 +598,27 @@ mod tests {
             )
             .unwrap();
         assert_eq!(r.input_factor_after, 1.0);
+    }
+
+    #[test]
+    fn reserve_is_extended_then_stream_is_cut_when_balance_runs_out() {
+        let m = Meter::new();
+        // Sortie à 4000 nano-dollars par jeton (2 $ × 2). Solde : 10 jetons ; réserve : 2.
+        let b = bill(40_000, 8_000);
+        let ledger = b.ledger.clone();
+        let mut tap = Tap::new(m, b, CHUTE, 0);
+        // 4 jetons : la réserve est étendue, le flux continue.
+        tap.feed(chunk(10).repeat(8).as_bytes());
+        assert!(!tap.exhausted());
+        // 11 jetons : plus que le solde.
+        tap.feed(chunk(10).repeat(14).as_bytes());
+        assert!(tap.exhausted());
+        drop(tap);
+        // Le débit est plafonné par ce qui a été relayé : 11 jetons, solde légèrement négatif
+        // au plus d'un jeton, puis le compte est bloqué.
+        let (balance, available) = ledger.balance(&ACCOUNT).unwrap();
+        assert_eq!(balance, 40_000 - 11 * 4000);
+        assert_eq!(available, balance);
+        assert!(ledger.hold(&ACCOUNT, 1, 1).is_err());
     }
 }
