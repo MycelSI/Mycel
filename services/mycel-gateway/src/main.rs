@@ -19,6 +19,7 @@
 //! - `POST /mycel/deposit/evm`                   réclame un dépôt (USDC Base, USDG ou ETH Ethereum)
 //! - `POST /mycel/deposit/quote`                 devis : montant à envoyer à une adresse unique
 //! - `GET  /mycel/deposit/quote/{id}`            état d'un dépôt par adresse unique
+//! - `GET  /mycel/admin/treasury`                trésorerie : historique, part Chutes due (admin)
 //!
 //! Chaque requête est débitée du compte présenté (voir [`billing`]). Sans solde, rien n'est
 //! envoyé ; si le solde s'épuise pendant la réponse, le flux est coupé. À la fin de chaque
@@ -27,6 +28,7 @@
 
 mod billing;
 mod deposits;
+mod executor;
 mod invoices;
 mod reconcile;
 mod usage;
@@ -259,6 +261,8 @@ struct AppState {
     /// Dépôts par adresse unique (USDC Ethereum, USDG Robinhood), si une fabrique est configurée.
     invoices: Option<Arc<invoices::Config>>,
     rates: invoices::RateCache,
+    /// (portefeuille chaud, trésorerie froide, simulation), si l'exécuteur tourne.
+    treasury: Option<(alloy::primitives::Address, alloy::primitives::Address, bool)>,
     limits: std::sync::Mutex<HashMap<AccountId, Arc<TokenLimits>>>,
     ledger: Arc<Ledger>,
     prices: Arc<Prices>,
@@ -604,6 +608,23 @@ async fn deposit_quote_status(
     Ok(Json(serde_json::json!({
         "status": status,
         "balance_usd": billing::nano_to_usd(balance),
+    }))
+    .into_response())
+}
+
+/// Trésorerie : adresses, part Chutes à convertir, historique des opérations.
+async fn admin_treasury(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    authorize_admin(&state, &headers)?;
+    Ok(Json(serde_json::json!({
+        "hot_wallet": state.treasury.as_ref().map(|t| t.0.to_string()),
+        "cold_treasury": state.treasury.as_ref().map(|t| t.1.to_string()),
+        "dry_run": state.treasury.as_ref().map(|t| t.2),
+        "to_convert_usd": billing::nano_to_usd(state.ledger.counter(billing::TO_CONVERT)),
+        "user_balances_usd": billing::nano_to_usd(state.ledger.total_balances()),
+        "log": state.ledger.treasury_log(200),
     }))
     .into_response())
 }
@@ -1062,6 +1083,7 @@ fn app(state: Shared) -> Router {
         .route("/mycel/admin/reconciliation", get(admin_reconciliation))
         .route("/mycel/admin/credit", post(admin_credit))
         .route("/mycel/admin/epochs", get(admin_epochs))
+        .route("/mycel/admin/treasury", get(admin_treasury))
         .route("/mycel/deposit/info", get(deposit_info))
         .route("/mycel/deposit/evm", post(deposit_evm))
         .route("/mycel/deposit/quote", post(deposit_quote))
@@ -1145,6 +1167,28 @@ async fn main() {
     if let Some(c) = &invoices_cfg {
         tokio::spawn(invoices::watch(http.clone(), c.clone(), ledger.clone()));
     }
+    let treasury = match executor::Config::from_env(&cfg.chutes_api_key) {
+        Ok(Some(ex_cfg)) => {
+            let info = (ex_cfg.hot, ex_cfg.cold, ex_cfg.dry_run);
+            let ex = Arc::new(executor::Executor {
+                cfg: ex_cfg,
+                deposits: invoices_cfg.clone(),
+                ledger: ledger.clone(),
+                http: http.clone(),
+            });
+            if let Err(e) = ex.check().await {
+                eprintln!("exécuteur : {e}");
+                std::process::exit(1);
+            }
+            tokio::spawn(executor::run(ex));
+            Some(info)
+        }
+        Ok(None) => None,
+        Err(e) => {
+            eprintln!("exécuteur : {e}");
+            std::process::exit(1);
+        }
+    };
     let meter = usage::Meter::new();
     let prices = Arc::new(Prices::default());
     tokio::spawn(refresh_prices(prices.clone(), http.clone()));
@@ -1157,6 +1201,7 @@ async fn main() {
         cfg,
         invoices: invoices_cfg,
         rates: invoices::RateCache::default(),
+        treasury,
         limits: std::sync::Mutex::new(HashMap::new()),
         ledger,
         prices,

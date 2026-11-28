@@ -23,6 +23,11 @@ services:
       MYCEL_DEPOSIT_FACTORY_ETHEREUM: ${MYCEL_DEPOSIT_FACTORY_ETHEREUM:-}
       MYCEL_DEPOSIT_FACTORY_ROBINHOOD: ${MYCEL_DEPOSIT_FACTORY_ROBINHOOD:-}
       MYCEL_RPC_ROBINHOOD: ${MYCEL_RPC_ROBINHOOD:-https://rpc.mainnet.chain.robinhood.com}
+      # Facultatif : exécuteur de trésorerie.
+      MYCEL_HOT_WALLET_KEY: ${MYCEL_HOT_WALLET_KEY:-}
+      MYCEL_COLD_TREASURY: ${MYCEL_COLD_TREASURY:-}
+      MYCEL_EXECUTOR_DRY_RUN: ${MYCEL_EXECUTOR_DRY_RUN:-1}
+      MYCEL_RPC_SUBTENSOR: ${MYCEL_RPC_SUBTENSOR:-https://lite.chain.opentensor.ai}
     # Aucun port publié : seul Caddy peut joindre la passerelle.
     expose: ["8080"]
     # Soldes et cumuls par jour (SQLite). Le reste du système de fichiers est en lecture seule.

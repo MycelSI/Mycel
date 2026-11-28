@@ -19,6 +19,24 @@ l'adresse avant qu'elle n'existe sur la blockchain.
 Déploiement prévu : Ethereum (USDC) et Robinhood Chain (USDG). Les adresses de fabrique vont dans
 `MYCEL_DEPOSIT_FACTORY_ETHEREUM` et `MYCEL_DEPOSIT_FACTORY_ROBINHOOD`.
 
+## Déployer (toi, depuis ton PC)
+
+Le collecteur est le **portefeuille chaud** (`0x47Fb…0370`). Le déploiement coûte quelques centimes de
+gas ; il faut un peu d'ETH sur l'adresse qui déploie. `--interactive` demande la clé privée sans
+l'afficher ni l'écrire nulle part.
+
+```sh
+cd contracts
+# Ethereum (USDC)
+forge create src/MycelDeposit.sol:MycelDepositFactory --broadcast --interactive   --rpc-url https://ethereum-rpc.publicnode.com   --constructor-args 0x47Fb2cb81c3090D3A08414da3086558ad1750370
+# Robinhood Chain (USDG)
+forge create src/MycelDeposit.sol:MycelDepositFactory --broadcast --interactive   --rpc-url https://rpc.mainnet.chain.robinhood.com   --constructor-args 0x47Fb2cb81c3090D3A08414da3086558ad1750370
+```
+
+Chaque commande affiche « Deployed to: 0x… » : ce sont `MYCEL_DEPOSIT_FACTORY_ETHEREUM` et
+`MYCEL_DEPOSIT_FACTORY_ROBINHOOD`. Au démarrage, la passerelle vérifie que chaque fabrique envoie bien
+au portefeuille chaud, et refuse de démarrer sinon.
+
 ## Compiler et tester
 
 Avec [Foundry](https://book.getfoundry.sh) :

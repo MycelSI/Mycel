@@ -258,6 +258,15 @@ impl Ledger {
                  name  TEXT PRIMARY KEY,
                  value INTEGER NOT NULL
              );
+             -- Historique des opérations de trésorerie (aucune donnée d'utilisateur).
+             CREATE TABLE IF NOT EXISTS treasury_log (
+                 at      INTEGER NOT NULL,
+                 kind    TEXT NOT NULL,
+                 chain   TEXT NOT NULL,
+                 amount  TEXT NOT NULL,
+                 tx      TEXT,
+                 note    TEXT
+             );
              CREATE TABLE IF NOT EXISTS epochs (
                  epoch    INTEGER PRIMARY KEY,
                  requests INTEGER NOT NULL,
@@ -507,6 +516,102 @@ impl Ledger {
             0 => None,
             _ => Some(InvoiceStatus::Credited),
         }
+    }
+
+    /// Dépôts crédités dont l'adresse n'a pas encore été balayée : (identifiant, sel).
+    pub fn credited_invoices(&self, method: &str) -> Vec<([u8; 16], [u8; 32])> {
+        let Ok(db) = self.db.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) =
+            db.prepare("SELECT id, salt FROM invoices WHERE method = ?1 AND status = 1 LIMIT 50")
+        else {
+            return Vec::new();
+        };
+        stmt.query_map(params![method], |r| {
+            Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })
+        .map(|rows| {
+            rows.filter_map(Result::ok)
+                .filter_map(|(i, s)| Some((i.try_into().ok()?, s.try_into().ok()?)))
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// Adresse balayée : la ligne disparaît.
+    pub fn forget_swept(&self, id: &[u8; 16]) {
+        if let Ok(db) = self.db.lock() {
+            let _ = db.execute(
+                "DELETE FROM invoices WHERE id = ?1 AND status = 1",
+                params![id.as_slice()],
+            );
+        }
+    }
+
+    /// Ajoute `delta` (positif ou négatif) à un compteur.
+    pub fn counter_add(&self, name: &str, delta: i64) -> rusqlite::Result<()> {
+        self.db.lock().map_err(|_| poisoned())?.execute(
+            "INSERT INTO counters (name, value) VALUES (?1, ?2)
+             ON CONFLICT(name) DO UPDATE SET value = value + excluded.value",
+            params![name, delta],
+        )?;
+        Ok(())
+    }
+
+    /// Somme des soldes positifs : l'argent que les utilisateurs peuvent encore dépenser.
+    pub fn total_balances(&self) -> i64 {
+        self.accounts
+            .lock()
+            .map(|a| a.values().map(|x| x.balance.max(0)).sum())
+            .unwrap_or(0)
+    }
+
+    /// Ajoute une ligne à l'historique de trésorerie.
+    pub fn log_treasury(
+        &self,
+        kind: &str,
+        chain: &str,
+        amount: &str,
+        tx: Option<&str>,
+        note: &str,
+    ) {
+        if let Ok(db) = self.db.lock() {
+            let at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let _ = db.execute(
+                "INSERT INTO treasury_log (at, kind, chain, amount, tx, note)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![at, kind, chain, amount, tx, note],
+            );
+        }
+    }
+
+    /// Dernières lignes de l'historique de trésorerie.
+    pub fn treasury_log(&self, limit: usize) -> Vec<serde_json::Value> {
+        let Ok(db) = self.db.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) = db.prepare(
+            "SELECT at, kind, chain, amount, tx, note FROM treasury_log
+             ORDER BY rowid DESC LIMIT ?1",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![limit as i64], |r| {
+            Ok(serde_json::json!({
+                "at": r.get::<_, i64>(0)?,
+                "kind": r.get::<_, String>(1)?,
+                "chain": r.get::<_, String>(2)?,
+                "amount": r.get::<_, String>(3)?,
+                "tx": r.get::<_, Option<String>>(4)?,
+                "note": r.get::<_, Option<String>>(5)?,
+            }))
+        })
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
     }
 
     /// Valeur d'un compteur, en nano-dollars.

@@ -1279,6 +1279,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "blake2"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5b5d4d889834ee8ecfc0f8426ad30faf7cdcb10f741a8e6d7224d95325479f6f"
+dependencies = [
+ "digest 0.11.3",
+]
+
+[[package]]
 name = "block-buffer"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3604,7 +3613,10 @@ dependencies = [
 name = "mycel-gateway"
 version = "0.1.0"
 dependencies = [
+ "alloy",
  "axum",
+ "blake2",
+ "bs58",
  "futures-util",
  "getrandom 0.4.3",
  "hex",
