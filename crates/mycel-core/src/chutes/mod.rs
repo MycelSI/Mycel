@@ -20,7 +20,7 @@ pub const LLM_BASE: &str = "https://llm.chutes.ai";
 pub enum Error {
     #[error("requête HTTP : {0}")]
     Http(#[from] reqwest::Error),
-    #[error("Chutes a répondu {status} sur {endpoint} : {body}")]
+    #[error("réponse {status} de {endpoint} : {body}")]
     Api {
         endpoint: String,
         status: u16,
@@ -165,6 +165,10 @@ impl Client {
         let http = reqwest::Client::builder()
             .user_agent(concat!("mycel/", env!("CARGO_PKG_VERSION")))
             .timeout(std::time::Duration::from_secs(180))
+            // Les serveurs HTTP ferment une connexion inactive au bout de 30 s environ. Entre la
+            // preuve et l'envoi, la vérification de l'attestation peut prendre presque autant :
+            // réutiliser cette connexion ferait échouer l'envoi (« error sending request »).
+            .pool_idle_timeout(std::time::Duration::from_secs(10))
             .build()?;
         Ok(Self {
             http,
@@ -434,14 +438,13 @@ impl Client {
         let mut parser = StreamParser::new(req.response_key);
         let mut bytes = resp.bytes_stream();
         let mut buf = Vec::new();
-        'read: while let Some(chunk) = bytes.next().await {
+        // Après `[DONE]`, on lit jusqu'à la fin : la passerelle y ajoute le solde restant.
+        while let Some(chunk) = bytes.next().await {
             buf.extend_from_slice(&chunk?);
             while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
                 let line: Vec<u8> = buf.drain(..=pos).collect();
                 let line = String::from_utf8_lossy(&line);
-                if parser.feed(line.trim_end(), &mut on_text)? {
-                    break 'read;
-                }
+                parser.feed(line.trim_end(), &mut on_text)?;
             }
         }
 
@@ -453,8 +456,81 @@ impl Client {
             instances_total: sel.total,
             text: parser.text,
             usage: parser.usage,
+            balance: parser.balance,
         })
     }
+
+    /// Empreinte du jeton d'accès, qui identifie le compte auprès de la passerelle.
+    pub fn account_id(&self) -> [u8; 32] {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(self.token.as_bytes()).into()
+    }
+
+    /// Solde du compte (passerelle seulement).
+    pub async fn balance(&self) -> Result<BalanceNotice, Error> {
+        let v: serde_json::Value = self
+            .get_json(format!("{}/mycel/usage", self.api_base))
+            .await?;
+        Ok(BalanceNotice {
+            balance_usd: v["balance_usd"].as_f64().unwrap_or(0.0),
+            low: v["low"].as_bool().unwrap_or(false),
+        })
+    }
+
+    /// Adresse de trésorerie et moyens de paiement acceptés par la passerelle.
+    pub async fn deposit_info(&self) -> Result<serde_json::Value, Error> {
+        self.get_json(format!("{}/mycel/deposit/info", self.api_base))
+            .await
+    }
+
+    /// Réclame un dépôt déjà envoyé. Attend les confirmations demandées par la passerelle
+    /// (jusqu'à `max_wait`), puis renvoie le nouveau solde en dollars.
+    pub async fn claim_deposit(
+        &self,
+        chain: &str,
+        tx_hash: &str,
+        signature: &str,
+        max_wait: std::time::Duration,
+    ) -> Result<f64, Error> {
+        let url = format!("{}/mycel/deposit/evm", self.api_base);
+        let started = std::time::Instant::now();
+        loop {
+            let resp = self
+                .http
+                .post(&url)
+                .bearer_auth(&self.token)
+                .json(&serde_json::json!({
+                    "chain": chain,
+                    "tx_hash": tx_hash,
+                    "signature": signature,
+                }))
+                .send()
+                .await?;
+            let status = resp.status();
+            let body = resp.bytes().await?;
+            if status == reqwest::StatusCode::ACCEPTED && started.elapsed() < max_wait {
+                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                continue;
+            }
+            if !status.is_success() || status == reqwest::StatusCode::ACCEPTED {
+                return Err(Error::Api {
+                    endpoint: url,
+                    status: status.as_u16(),
+                    body: String::from_utf8_lossy(&body).into_owned(),
+                });
+            }
+            let v: serde_json::Value = serde_json::from_slice(&body)?;
+            return Ok(v["balance_usd"].as_f64().unwrap_or(0.0));
+        }
+    }
+}
+
+/// Solde annoncé par la passerelle à la fin d'une réponse.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BalanceNotice {
+    pub balance_usd: f64,
+    /// Sous le seuil d'alerte de la passerelle : c'est le moment de recharger.
+    pub low: bool,
 }
 
 /// Résultat d'un chat en streaming.
@@ -468,6 +544,8 @@ pub struct StreamReply {
     pub text: String,
     /// Jetons consommés (`prompt_tokens`, `completion_tokens`, …), lus dans le flux déchiffré.
     pub usage: Option<serde_json::Value>,
+    /// Solde restant, annoncé par la passerelle (absent en direct).
+    pub balance: Option<BalanceNotice>,
 }
 
 /// Instance retenue pour un envoi : attestée à l'instant et munie d'un nonce d'invocation.
@@ -522,6 +600,8 @@ struct StreamParser {
     stream_key: Option<e2ee::StreamKey>,
     text: String,
     usage: Option<serde_json::Value>,
+    balance: Option<BalanceNotice>,
+    done: bool,
 }
 
 impl StreamParser {
@@ -531,6 +611,8 @@ impl StreamParser {
             stream_key: None,
             text: String::new(),
             usage: None,
+            balance: None,
+            done: false,
         }
     }
 
@@ -540,11 +622,24 @@ impl StreamParser {
             return Ok(false);
         };
         if raw == "[DONE]" {
+            self.done = true;
             return Ok(true);
         }
         let Ok(event) = serde_json::from_str::<serde_json::Value>(raw) else {
             return Ok(false);
         };
+        if let Some(b) = event.get("mycel_balance") {
+            // Annonce en clair de la passerelle, après la réponse.
+            self.balance = Some(BalanceNotice {
+                balance_usd: b["balance_usd"].as_f64().unwrap_or(0.0),
+                low: b["low"].as_bool().unwrap_or(false),
+            });
+            return Ok(false);
+        }
+        if self.done {
+            // Rien d'autre n'est accepté après la fin de la réponse chiffrée.
+            return Ok(false);
+        }
         if let Some(ct) = event["e2e_init"].as_str() {
             self.stream_key = Some(self.response_key.stream_key(ct)?);
         } else if let Some(chunk) = event["e2e"].as_str() {

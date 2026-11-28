@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use mycel_core::chutes::{AttestationReport, Client, Freshness};
+use mycel_core::chutes::{AttestationReport, BalanceNotice, Client, Error, Freshness};
+use mycel_core::wallet::{self, AutoTopUp, Method, Wallet};
 
 /// Outil en ligne de commande de Mycel.
 #[derive(Parser)]
@@ -44,6 +45,99 @@ enum Command {
         #[arg(long)]
         no_stream: bool,
     },
+    /// Affiche le solde du compte Mycel.
+    Balance,
+    /// Recharge le compte depuis le portefeuille (MYCEL_WALLET_KEY).
+    Topup {
+        /// `base:usdc`, `ethereum:usdg` ou `ethereum:eth`.
+        method: String,
+        /// Montant en dollars.
+        amount_usd: f64,
+    },
+}
+
+/// Seuil de recharge automatique par défaut, en dollars.
+const DEFAULT_AUTO_TOPUP_BELOW: f64 = 1.0;
+
+fn rpc_url(method: Method) -> String {
+    let var = match method.chain() {
+        "base" => "MYCEL_RPC_BASE",
+        _ => "MYCEL_RPC_ETHEREUM",
+    };
+    std::env::var(var).unwrap_or_else(|_| method.default_rpc().into())
+}
+
+fn wallet_from_env() -> Result<Wallet> {
+    let key = std::env::var("MYCEL_WALLET_KEY")
+        .context("MYCEL_WALLET_KEY absent : clé privée du portefeuille qui paie")?;
+    Ok(Wallet::from_hex(&key)?)
+}
+
+/// Recharge automatique, si `MYCEL_AUTO_TOPUP` est défini (`base:usdc:10`, par exemple).
+fn auto_top_up_from_env() -> Result<Option<AutoTopUp>> {
+    let Ok(spec) = std::env::var("MYCEL_AUTO_TOPUP") else {
+        return Ok(None);
+    };
+    let below = match std::env::var("MYCEL_AUTO_TOPUP_BELOW") {
+        Ok(b) => b
+            .parse()
+            .context("MYCEL_AUTO_TOPUP_BELOW : montant en dollars attendu")?,
+        Err(_) => DEFAULT_AUTO_TOPUP_BELOW,
+    };
+    let auto = AutoTopUp::parse(&spec, below).with_context(|| {
+        format!(
+            "MYCEL_AUTO_TOPUP invalide : « moyen:montant », par exemple base:usdc:10 \
+             (moyens : base:usdc, ethereum:usdg, ethereum:eth ; {} $ au plus)",
+            wallet::MAX_TOPUP_USD
+        )
+    })?;
+    Ok(Some(auto))
+}
+
+async fn do_top_up(client: &Client, method: Method, usd: f64) -> Result<f64> {
+    let w = wallet_from_env()?;
+    eprintln!(
+        "Recharge de {usd} $ en {} depuis {} : paiement, puis attente des confirmations…",
+        method_label(method),
+        w.address()
+    );
+    let balance = wallet::top_up(client, &w, method, usd, &rpc_url(method)).await?;
+    eprintln!("Recharge créditée. Nouveau solde : {balance:.4} $");
+    Ok(balance)
+}
+
+fn method_label(m: Method) -> &'static str {
+    match m {
+        Method::BaseUsdc => "USDC sur Base",
+        Method::EthereumUsdg => "USDG sur Ethereum",
+        Method::EthereumEth => "ETH sur Ethereum",
+    }
+}
+
+/// Alerte de solde bas, puis recharge automatique si elle est configurée.
+async fn after_reply(client: &Client, notice: Option<BalanceNotice>) -> Result<()> {
+    let Some(n) = notice else {
+        return Ok(());
+    };
+    println!("    Solde restant         : {:.4} $", n.balance_usd);
+    let auto = auto_top_up_from_env()?;
+    match auto {
+        Some(a) if a.should_top_up(n.balance_usd) => {
+            do_top_up(client, a.method, a.amount_usd).await?;
+        }
+        Some(_) => {}
+        None if n.low => eprintln!(
+            "\nAttention : ton solde est bas ({:.4} $). Recharge avec `mycel topup base:usdc 10`, \
+             ou active la recharge automatique (MYCEL_AUTO_TOPUP=base:usdc:10).",
+            n.balance_usd
+        ),
+        None => {}
+    }
+    Ok(())
+}
+
+fn is_payment_required(e: &Error) -> bool {
+    matches!(e, Error::Api { status: 402, .. })
 }
 
 /// Adresse de la passerelle si `MYCEL_GATEWAY_URL` n'est pas défini.
@@ -167,12 +261,27 @@ async fn run(cli: Cli) -> Result<()> {
             if !no_stream && !raw {
                 use std::io::Write;
                 println!("Réponse déchiffrée (en direct) :\n");
-                let reply = client
-                    .secure_chat_stream(&model, messages, max_tokens, |t| {
+                let send = || {
+                    client.secure_chat_stream(&model, messages.clone(), max_tokens, |t| {
                         print!("{t}");
                         let _ = std::io::stdout().flush();
                     })
-                    .await?;
+                };
+                let reply = match send().await {
+                    // Sans solde : recharge automatique si elle est configurée, puis un essai de plus.
+                    Err(e) if is_payment_required(&e) => match auto_top_up_from_env()? {
+                        Some(a) => {
+                            eprintln!("Solde insuffisant.");
+                            do_top_up(&client, a.method, a.amount_usd).await?;
+                            send().await?
+                        }
+                        None => bail!(
+                            "solde insuffisant. Recharge avec `mycel topup base:usdc 10`, ou active \
+                             la recharge automatique (MYCEL_AUTO_TOPUP=base:usdc:10)."
+                        ),
+                    },
+                    other => other?,
+                };
                 println!(
                     "\n\nModèle : {}\nInstances attestées : {}/{}\nInstance utilisée : {}",
                     reply.model.id,
@@ -189,9 +298,11 @@ async fn run(cli: Cli) -> Result<()> {
                     ),
                     None => println!("    Usage                 : non reçu"),
                 }
+                after_reply(&client, reply.balance).await?;
                 return Ok(());
             }
             let reply = client.secure_chat(&model, messages, max_tokens).await?;
+
             println!(
                 "Modèle : {}\nInstances attestées : {}/{}\nInstance utilisée : {}",
                 reply.model.id,
@@ -211,6 +322,30 @@ async fn run(cli: Cli) -> Result<()> {
                     None => println!("{}", serde_json::to_string_pretty(&reply.response)?),
                 }
             }
+        }
+        Command::Balance => {
+            let client = client(false)?;
+            let b = client.balance().await?;
+            println!("Solde : {:.4} $", b.balance_usd);
+            if b.low {
+                println!("Solde bas : pense à recharger (mycel topup base:usdc 10).");
+            }
+            match auto_top_up_from_env()? {
+                Some(a) => println!(
+                    "Recharge automatique : {} $ en {} sous {} $",
+                    a.amount_usd,
+                    method_label(a.method),
+                    a.below_usd
+                ),
+                None => println!("Recharge automatique : désactivée (MYCEL_AUTO_TOPUP)"),
+            }
+        }
+
+        Command::Topup { method, amount_usd } => {
+            let client = client(false)?;
+            let m = Method::parse(&method)
+                .context("moyen inconnu : base:usdc, ethereum:usdg ou ethereum:eth")?;
+            do_top_up(&client, m, amount_usd).await?;
         }
     }
     Ok(())

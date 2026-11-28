@@ -218,6 +218,9 @@ impl Ledger {
                  id      BLOB PRIMARY KEY,
                  balance INTEGER NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS deposits (
+                 id BLOB PRIMARY KEY
+             );
              CREATE TABLE IF NOT EXISTS epochs (
                  epoch    INTEGER PRIMARY KEY,
                  requests INTEGER NOT NULL,
@@ -281,6 +284,36 @@ impl Ledger {
         )?;
         acc.balance = balance;
         Ok(balance)
+    }
+
+    /// Crédite un dépôt vérifié, une seule fois par `deposit_id`. Renvoie le nouveau solde, ou
+    /// `None` si ce dépôt a déjà été crédité. Le dépôt n'est pas relié au compte dans la base.
+    pub fn credit_deposit(
+        &self,
+        deposit_id: &[u8; 32],
+        id: &AccountId,
+        amount: i64,
+    ) -> rusqlite::Result<Option<i64>> {
+        let mut accounts = self.accounts.lock().map_err(|_| poisoned())?;
+        let acc = accounts.entry(*id).or_default();
+        let balance = acc.balance.saturating_add(amount);
+        let mut db = self.db.lock().map_err(|_| poisoned())?;
+        let tx = db.transaction()?;
+        if tx.execute(
+            "INSERT OR IGNORE INTO deposits (id) VALUES (?1)",
+            params![deposit_id.as_slice()],
+        )? == 0
+        {
+            return Ok(None);
+        }
+        tx.execute(
+            "INSERT INTO accounts (id, balance) VALUES (?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET balance = excluded.balance",
+            params![id.as_slice(), balance],
+        )?;
+        tx.commit()?;
+        acc.balance = balance;
+        Ok(Some(balance))
     }
 
     /// Réserve `want` (au plus le disponible), à condition qu'au moins `min` soit disponible.
@@ -491,6 +524,19 @@ mod tests {
         assert_eq!(l.balance(&id), Some((300, 300)));
         let e = l.epoch(7).unwrap();
         assert_eq!((e.requests, e.revenue, e.miners), (2, 700, 140));
+    }
+
+    #[test]
+    fn a_deposit_is_credited_once() {
+        let l = Ledger::in_memory();
+        let id = account_id("jeton");
+        let dep = [9u8; 32];
+        assert_eq!(
+            l.credit_deposit(&dep, &id, 5 * NANO).unwrap(),
+            Some(5 * NANO)
+        );
+        assert_eq!(l.credit_deposit(&dep, &id, 5 * NANO).unwrap(), None);
+        assert_eq!(l.balance(&id), Some((5 * NANO, 5 * NANO)));
     }
 
     #[test]

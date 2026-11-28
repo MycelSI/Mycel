@@ -15,11 +15,16 @@
 //! - `GET  /mycel/admin/reconciliation`          rapprochement avec Chutes (MYCEL_ADMIN_TOKEN)
 //! - `POST /mycel/admin/credit`                  crédite un compte (MYCEL_ADMIN_TOKEN)
 //! - `GET  /mycel/admin/epochs`                  cumuls par jour : chiffre, Chutes, Mycel, mineurs
+//! - `GET  /mycel/deposit/info`                  adresse de trésorerie et moyens de paiement
+//! - `POST /mycel/deposit/evm`                   réclame un dépôt (USDC Base, USDG ou ETH Ethereum)
 //!
 //! Chaque requête est débitée du compte présenté (voir [`billing`]). Sans solde, rien n'est
-//! envoyé ; si le solde s'épuise pendant la réponse, le flux est coupé.
+//! envoyé ; si le solde s'épuise pendant la réponse, le flux est coupé. À la fin de chaque
+//! réponse, la passerelle ajoute en clair le solde restant (`mycel_balance`), avec un drapeau
+//! `low` sous le seuil : c'est l'alerte de solde bas, et le signal de la recharge automatique.
 
 mod billing;
+mod deposits;
 mod reconcile;
 mod usage;
 
@@ -63,6 +68,8 @@ const PER_TOKEN_INSTANCES_PER_MINUTE: usize = 20;
 const PER_TOKEN_CONCURRENT_STREAMS: usize = 4;
 /// Marge avant l'expiration des nonces annoncée par Chutes.
 const NONCE_SAFETY_MARGIN: Duration = Duration::from_secs(10);
+/// Durée de vie minimale d'un nonce distribué : le temps de vérifier l'attestation et d'envoyer.
+const MIN_NONCE_LIFETIME: Duration = Duration::from_secs(25);
 const MODELS_CACHE_TTL: Duration = Duration::from_secs(60);
 /// Durée de vie d'une preuve partagée. Le client refuse un tour drand de plus de 10 min.
 const SHARED_EVIDENCE_TTL: Duration = Duration::from_secs(5 * 60);
@@ -86,6 +93,10 @@ struct Config {
     tokens: Vec<String>,
     /// Dossier de la base des soldes.
     data_dir: PathBuf,
+    /// Seuil de l'alerte de solde bas, en nano-dollars.
+    low_balance: i64,
+    /// Dépôts EVM, si une adresse de trésorerie est configurée.
+    deposits: Option<deposits::Config>,
     /// Jeton d'administration, facultatif. Sans lui, les points d'entrée d'admin sont fermés.
     admin_token: Option<String>,
     addr: SocketAddr,
@@ -107,6 +118,15 @@ impl Config {
         let data_dir = std::env::var("MYCEL_DATA_DIR")
             .unwrap_or_else(|_| "mycel-data".into())
             .into();
+        let low_balance_usd: f64 = std::env::var("MYCEL_LOW_BALANCE_USD")
+            .unwrap_or_else(|_| "1".into())
+            .parse()
+            .map_err(|_| "MYCEL_LOW_BALANCE_USD : nombre attendu".to_string())?;
+        if !low_balance_usd.is_finite() || low_balance_usd < 0.0 {
+            return Err("MYCEL_LOW_BALANCE_USD : nombre positif attendu".into());
+        }
+        let low_balance = (low_balance_usd * billing::NANO as f64) as i64;
+        let deposits = deposits::Config::from_env()?;
         let addr = std::env::var("MYCEL_GATEWAY_ADDR")
             .unwrap_or_else(|_| "0.0.0.0:8080".into())
             .parse()
@@ -122,6 +142,8 @@ impl Config {
             chutes_api_key,
             tokens,
             data_dir,
+            low_balance,
+            deposits,
             admin_token,
             addr,
         })
@@ -149,8 +171,11 @@ struct NoncePool {
 }
 
 impl NoncePool {
+    /// Le client vérifie l'attestation avant d'envoyer (une vingtaine de secondes) : on ne
+    /// distribue que des nonces qui ont encore assez de temps devant eux.
     fn usable(&self) -> bool {
-        Instant::now() < self.expires_at && self.instances.iter().any(|i| !i.nonces.is_empty())
+        Instant::now() + MIN_NONCE_LIFETIME < self.expires_at
+            && self.instances.iter().any(|i| !i.nonces.is_empty())
     }
 }
 
@@ -372,6 +397,7 @@ async fn my_usage(State(state): State<Shared>, headers: HeaderMap) -> Result<Res
     Ok(Json(serde_json::json!({
         "balance_usd": billing::nano_to_usd(balance),
         "available_usd": billing::nano_to_usd(available),
+        "low": balance < state.cfg.low_balance,
         "since_restart": state.meter.totals(&account),
     }))
     .into_response())
@@ -417,6 +443,78 @@ async fn admin_credit(
         .credit(&account, amount)
         .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "base des soldes"))?;
     Ok(Json(serde_json::json!({ "balance_usd": billing::nano_to_usd(balance) })).into_response())
+}
+
+fn deposits_cfg(state: &AppState) -> Result<&deposits::Config, ApiError> {
+    state.cfg.deposits.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "dépôts désactivés (MYCEL_TREASURY_EVM absent)",
+        )
+    })
+}
+
+/// Adresse de trésorerie et moyens de paiement acceptés. Public : rien de personnel.
+async fn deposit_info(State(state): State<Shared>) -> Result<Response, ApiError> {
+    Ok(Json(deposits::info(deposits_cfg(&state)?)).into_response())
+}
+
+#[derive(Deserialize)]
+struct EvmClaim {
+    chain: deposits::Chain,
+    tx_hash: String,
+    /// `personal_sign` de [`deposits::claim_message`] par l'adresse qui a payé.
+    signature: String,
+}
+
+/// Réclame un dépôt : la transaction est relue sur la blockchain avant tout crédit.
+async fn deposit_evm(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(claim): Json<EvmClaim>,
+) -> Result<Response, ApiError> {
+    let account = authorize(&state, &headers)?;
+    let cfg = deposits_cfg(&state)?;
+    let amount = deposits::verify_claim(
+        &state.http,
+        cfg,
+        claim.chain,
+        &claim.tx_hash,
+        &claim.signature,
+        &account,
+    )
+    .await
+    .map_err(|e| match e {
+        deposits::ClaimError::Invalid(m) => ApiError::new(StatusCode::BAD_REQUEST, m),
+        deposits::ClaimError::Rejected(m) => ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, m),
+        deposits::ClaimError::TooSmall => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "dépôt inférieur au minimum ({} $)",
+                deposits::MIN_DEPOSIT_USD
+            ),
+        ),
+        deposits::ClaimError::Pending {
+            confirmations,
+            required,
+        } => ApiError {
+            status: StatusCode::ACCEPTED,
+            message: format!("en attente de confirmations ({confirmations}/{required})"),
+            retry_after: Some(Duration::from_secs(15)),
+        },
+        deposits::ClaimError::Rpc => ApiError::new(StatusCode::BAD_GATEWAY, "nœud injoignable"),
+    })?;
+    let id = deposits::deposit_id(claim.chain, &claim.tx_hash);
+    let balance = state
+        .ledger
+        .credit_deposit(&id, &account, amount)
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "base des soldes"))?
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "dépôt déjà crédité"))?;
+    Ok(Json(serde_json::json!({
+        "credited_usd": billing::nano_to_usd(amount),
+        "balance_usd": billing::nano_to_usd(balance),
+    }))
+    .into_response())
 }
 
 /// Cumuls par jour, tous utilisateurs confondus : la base du partage avec les mineurs.
@@ -792,7 +890,13 @@ async fn invoke(
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let content_type = resp.headers().get(header::CONTENT_TYPE).cloned();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(64);
-    tokio::spawn(relay_stream(resp, tap, tx, stream_permit));
+    tokio::spawn(relay_stream(
+        resp,
+        tap,
+        tx,
+        stream_permit,
+        state.cfg.low_balance,
+    ));
     let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|item| (item, rx))
     }));
@@ -804,13 +908,23 @@ async fn invoke(
     Ok(out)
 }
 
-/// Relaie la réponse de Chutes vers le client, en la comptant. Le débit est fait quand `tap`
-/// est détruit, à la fin de cette fonction.
+/// Événement en clair qui annonce le solde restant à la fin d'une réponse.
+fn balance_event(balance: i64, low_threshold: i64) -> Bytes {
+    let event = serde_json::json!({"mycel_balance": {
+        "balance_usd": billing::nano_to_usd(balance),
+        "low": balance < low_threshold,
+    }});
+    Bytes::from(format!("\n\ndata: {event}\n\n"))
+}
+
+/// Relaie la réponse de Chutes vers le client, en la comptant, puis débite le compte et
+/// annonce le solde restant.
 async fn relay_stream(
     resp: reqwest::Response,
     mut tap: usage::Tap,
     tx: tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
     _permit: tokio::sync::OwnedSemaphorePermit,
+    low_threshold: i64,
 ) {
     let mut upstream = resp.bytes_stream();
     let mut client_gone = false;
@@ -836,6 +950,11 @@ async fn relay_stream(
             break;
         }
     }
+    if let Some(balance) = tap.finish()
+        && !client_gone
+    {
+        let _ = tx.send(Ok(balance_event(balance, low_threshold))).await;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -852,6 +971,8 @@ fn app(state: Shared) -> Router {
         .route("/mycel/admin/reconciliation", get(admin_reconciliation))
         .route("/mycel/admin/credit", post(admin_credit))
         .route("/mycel/admin/epochs", get(admin_epochs))
+        .route("/mycel/deposit/info", get(deposit_info))
+        .route("/mycel/deposit/evm", post(deposit_evm))
         .route("/e2e/invoke", post(invoke))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
@@ -1008,9 +1129,15 @@ mod tests {
         };
         let fresh = NoncePool {
             instances: vec![inst.clone()],
-            expires_at: Instant::now() + Duration::from_secs(30),
+            expires_at: Instant::now() + Duration::from_secs(40),
         };
         assert!(fresh.usable());
+        // Encore valable, mais trop court pour que le client ait le temps de vérifier.
+        let short = NoncePool {
+            instances: vec![inst.clone()],
+            expires_at: Instant::now() + Duration::from_secs(10),
+        };
+        assert!(!short.usable());
         let expired = NoncePool {
             instances: vec![inst],
             expires_at: Instant::now() - Duration::from_secs(1),

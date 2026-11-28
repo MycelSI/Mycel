@@ -253,6 +253,7 @@ pub struct Tap {
     bill: Bill,
     exhausted: bool,
     cancelled: bool,
+    settled: bool,
     chute_id: String,
     hour: u64,
     request_bytes: u64,
@@ -271,6 +272,7 @@ impl Tap {
             bill,
             exhausted: false,
             cancelled: false,
+            settled: false,
             chute_id: chute_id.to_string(),
             hour: current_hour(),
             request_bytes: request_bytes as u64,
@@ -367,6 +369,13 @@ impl Tap {
         self.cancelled = true;
     }
 
+    /// Fin normale du flux : débite tout de suite et renvoie le solde restant (nano-dollars),
+    /// pour l'annoncer au client avant de fermer la réponse.
+    pub fn finish(mut self) -> Option<i64> {
+        self.settle();
+        self.bill.ledger.balance(&self.bill.account).map(|(b, _)| b)
+    }
+
     /// Vrai quand le solde ne couvre plus la réponse : la passerelle doit couper le flux.
     pub fn exhausted(&self) -> bool {
         self.exhausted
@@ -387,6 +396,16 @@ impl Drop for Tap {
     fn drop(&mut self) {
         if self.cancelled {
             self.bill.ledger.release(&self.bill.account, self.bill.held);
+            return;
+        }
+        self.settle();
+    }
+}
+
+impl Tap {
+    /// Ajoute l'usage aux compteurs et débite le compte. Une seule fois.
+    fn settle(&mut self) {
+        if std::mem::replace(&mut self.settled, true) {
             return;
         }
         let r = match self.usage {

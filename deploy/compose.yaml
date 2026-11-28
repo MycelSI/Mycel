@@ -14,6 +14,11 @@ services:
       MYCEL_TEST_TOKENS: ${MYCEL_TEST_TOKENS:-}
       # Facultatif : ouvre /mycel/admin/reconciliation (32 caractères minimum).
       MYCEL_ADMIN_TOKEN: ${MYCEL_ADMIN_TOKEN:-}
+      # Facultatif : dépôts USDC (Base), USDG et ETH (Ethereum), et alerte de solde bas.
+      MYCEL_TREASURY_EVM: ${MYCEL_TREASURY_EVM:-}
+      MYCEL_RPC_BASE: ${MYCEL_RPC_BASE:-https://base-rpc.publicnode.com}
+      MYCEL_RPC_ETHEREUM: ${MYCEL_RPC_ETHEREUM:-https://ethereum-rpc.publicnode.com}
+      MYCEL_LOW_BALANCE_USD: ${MYCEL_LOW_BALANCE_USD:-1}
     # Aucun port publié : seul Caddy peut joindre la passerelle.
     expose: ["8080"]
     # Soldes et cumuls par jour (SQLite). Le reste du système de fichiers est en lecture seule.
