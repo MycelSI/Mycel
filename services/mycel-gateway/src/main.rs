@@ -644,6 +644,8 @@ async fn admin_treasury(
 struct ConvertRequest {
     /// Montant en dollars ; par défaut, la part Chutes due.
     usd: Option<f64>,
+    /// Coût de conversion accepté, en points de base (300 par défaut, 1000 au plus).
+    max_bps: Option<i64>,
 }
 
 /// Balayage forcé des dépôts dont le devis a expiré, sans attendre la fin du délai de grâce.
@@ -681,7 +683,7 @@ async fn admin_treasury_convert(
         .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "exécuteur arrêté"))?;
     let req = body.map(|b| b.0).unwrap_or_default();
     let amount = ex
-        .convert_now(req.usd)
+        .convert_now(req.usd, req.max_bps)
         .await
         .map_err(|m| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, m))?;
     Ok(Json(serde_json::json!({

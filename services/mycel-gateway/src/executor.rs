@@ -126,6 +126,9 @@ pub const URGENT_MIN_USD: i64 = 20;
 pub const FORCE_MIN_USD: i64 = 11;
 /// Coût de conversion maximal accepté, en points de base.
 pub const MAX_CONVERSION_BPS: i64 = 300;
+/// Plafond qu'une conversion forcée (admin) peut demander, pour les petits montants où les
+/// frais fixes du solveur pèsent lourd.
+pub const MAX_FORCED_CONVERSION_BPS: i64 = 1000;
 pub const MAX_PROTOCOL_FEE_BPS: u16 = 50;
 /// Fonds de roulement gardés sur le portefeuille chaud, en dollars.
 pub const FLOAT_USD: i64 = 10;
@@ -486,13 +489,16 @@ impl Executor {
                 usd_str(nano(usdg))
             ));
         }
-        self.open_tao_intent(batch).await
+        self.open_tao_intent(batch, MAX_CONVERSION_BPS).await
     }
 
     /// Conversion forcée (admin) : convertit tout de suite `usd` dollars d'USDC Ethereum en TAO,
     /// sans attendre un lot. Par défaut, la part Chutes due, et au moins le minimum de TAO
     /// Intents. Sert aux tests et au pilotage à la main.
-    pub async fn convert_now(&self, usd: Option<f64>) -> R<String> {
+    pub async fn convert_now(&self, usd: Option<f64>, max_bps: Option<i64>) -> R<String> {
+        let max_bps = max_bps
+            .unwrap_or(MAX_CONVERSION_BPS)
+            .clamp(0, MAX_FORCED_CONVERSION_BPS);
         let _busy = self.busy.lock().await;
         let due = self.ledger.counter(TO_CONVERT);
         let want = match usd {
@@ -523,7 +529,7 @@ impl Executor {
                 usd_str(bridge)
             ));
         }
-        self.open_tao_intent(want).await?;
+        self.open_tao_intent(want, max_bps).await?;
         Ok(format!("{} convertis en TAO", usd_str(want)))
     }
 
@@ -640,7 +646,7 @@ impl Executor {
         Ok(())
     }
 
-    async fn open_tao_intent(&self, amount: i64) -> R<()> {
+    async fn open_tao_intent(&self, amount: i64, max_bps: i64) -> R<()> {
         let input = units(amount);
         let fill_deadline = (invoices::unix_now() + 300) as u32;
         let body = serde_json::json!({
@@ -676,7 +682,7 @@ impl Executor {
             ));
         }
         let rate = q["fees"]["effectiveRateBps"].as_i64().unwrap_or(i64::MAX);
-        if rate > MAX_CONVERSION_BPS {
+        if rate > max_bps {
             return Err(format!("TAO Intents : coût trop élevé ({rate} pb)"));
         }
         let output: U256 = q["quote"]["preview"]["outputs"][0]["amount"]
