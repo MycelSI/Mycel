@@ -134,10 +134,12 @@ pub const MAX_PROTOCOL_FEE_BPS: u16 = 50;
 pub const FLOAT_USD: i64 = 10;
 /// Envoi minimal vers la trésorerie froide, en dollars.
 pub const MIN_FORWARD_USD: i64 = 10;
-/// TAO gardé sur Bittensor EVM pour le gas (0,02 TAO, en wei).
-pub const TAO_GAS_RESERVE_WEI: u128 = 20_000_000_000_000_000;
-/// Envoi minimal vers Chutes (0,01 TAO).
-pub const MIN_TAO_FORWARD_WEI: u128 = 10_000_000_000_000_000;
+/// TAO gardé sur Bittensor EVM pour le gas (0,0005 TAO, en wei, environ 0,10 $). Un envoi à
+/// Chutes coûte environ 28 700 de gas à 5 gwei, soit 0,00014 TAO (mesuré le 29 nov. 2026) : la
+/// réserve en couvre trois. Tout le reste part chez Chutes.
+pub const TAO_GAS_RESERVE_WEI: u128 = 500_000_000_000_000;
+/// Envoi minimal vers Chutes (0,002 TAO, environ 0,40 $ : le gas en coûte moins de 10 %).
+pub const MIN_TAO_FORWARD_WEI: u128 = 2_000_000_000_000_000;
 
 pub struct Config {
     signer: PrivateKeySigner,
