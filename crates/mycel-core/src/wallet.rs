@@ -256,7 +256,7 @@ pub async fn top_up(
             "montant de recharge invalide (entre 0 et {MAX_TOPUP_USD} $)"
         )));
     }
-    let v = client.deposit_quote(method.id(), credit_usd).await?;
+    let v = client.deposit_quote(method.id(), credit_usd, None).await?;
     let quote = check_quote(&v, method, credit_usd)?;
     on_progress(Progress::Quoted(&quote));
     let tx = wallet.pay(method, &quote, rpc_url).await?;

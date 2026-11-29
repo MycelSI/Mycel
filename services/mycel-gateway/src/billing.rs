@@ -456,7 +456,7 @@ impl Ledger {
         let tx = db.transaction()?;
         // Limites contre l'inondation de devis (chaque devis ouvert est surveillé sur la
         // blockchain) : quelques devis encore valables par compte, et un plafond global.
-        let now = expires_at.saturating_sub(crate::invoices::QUOTE_TTL_SECS) as i64;
+        let now = crate::invoices::unix_now() as i64;
         let mine: i64 = tx.query_row(
             "SELECT COUNT(*) FROM invoices WHERE account = ?1 AND status = 0 AND expires_at >= ?2",
             params![account.as_slice(), now],

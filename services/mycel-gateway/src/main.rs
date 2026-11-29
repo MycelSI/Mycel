@@ -33,6 +33,7 @@ mod deposits;
 mod executor;
 mod invoices;
 mod reconcile;
+mod swaps;
 mod usage;
 
 use std::collections::{HashMap, VecDeque};
@@ -263,6 +264,8 @@ struct AppState {
     /// Dépôts par adresse unique (USDC Ethereum, USDG Robinhood), si une fabrique est configurée.
     invoices: Option<Arc<invoices::Config>>,
     rates: invoices::RateCache,
+    /// Paiement en ZEC ou XMR par service d'échange.
+    swaps: swaps::Config,
     /// L'exécuteur de trésorerie, s'il tourne.
     treasury: Option<Arc<executor::Executor>>,
     limits: std::sync::Mutex<HashMap<AccountId, Arc<TokenLimits>>>,
@@ -536,6 +539,9 @@ async fn deposit_evm(
 struct QuoteRequest {
     method: String,
     credit_usd: f64,
+    /// Adresse ZEC ou XMR où le service d'échange rembourse en cas d'échec (ZEC : requise par
+    /// NEAR Intents).
+    refund_address: Option<String>,
 }
 
 /// Devis de dépôt : combien envoyer, et à quelle adresse (neuve, pour ce seul dépôt).
@@ -551,12 +557,26 @@ async fn deposit_quote(
             "dépôts par adresse désactivés (MYCEL_DEPOSIT_FACTORY_* absent)",
         )
     })?;
-    let method = invoices::Method::parse(&req.method).ok_or_else(|| {
-        ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "moyen inconnu : ethereum:usdc ou robinhood:usdg",
-        )
-    })?;
+    // ZEC et XMR : un devis USDC Ethereum ordinaire, payé par un service d'échange.
+    let swap = swaps::Asset::parse(&req.method);
+    let (method, ttl) = match (invoices::Method::parse(&req.method), swap) {
+        (Some(m), _) => (m, invoices::QUOTE_TTL_SECS),
+        (None, Some(a)) if state.swaps.available(a) => {
+            (invoices::Method::EthereumUsdc, swaps::SWAP_QUOTE_TTL_SECS)
+        }
+        (None, Some(_)) => {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "ce moyen de paiement n'est pas activé (CHANGENOW_API_KEY absent)",
+            ));
+        }
+        (None, None) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "moyen inconnu : ethereum:usdc, robinhood:usdg, zcash:zec ou monero:xmr",
+            ));
+        }
+    };
     let q = invoices::quote(
         &state.http,
         cfg,
@@ -565,6 +585,7 @@ async fn deposit_quote(
         &account,
         method,
         req.credit_usd,
+        ttl,
     )
     .await
     .map_err(|e| match e {
@@ -596,7 +617,45 @@ async fn deposit_quote(
             retry_after: Some(Duration::from_secs(invoices::QUOTE_TTL_SECS)),
         },
     })?;
-    Ok(Json(q).into_response())
+    let Some(asset) = swap else {
+        return Ok(Json(q).into_response());
+    };
+    let units: u128 = q.send_units.parse().unwrap_or(0);
+    let pay_with = swaps::create(
+        &state.http,
+        &state.swaps,
+        asset,
+        &q.address,
+        units,
+        req.refund_address.as_deref(),
+        q.expires_at,
+    )
+    .await;
+    match pay_with {
+        Ok(p) => {
+            let mut v = serde_json::to_value(&q)
+                .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "devis"))?;
+            v["pay_with"] = serde_json::to_value(&p)
+                .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "devis"))?;
+            Ok(Json(v).into_response())
+        }
+        Err(e) => {
+            // Le devis USDC ne servira pas : on le retire pour ne pas bloquer le compte.
+            if let Some(id) = hex::decode(&q.invoice)
+                .ok()
+                .and_then(|b| <[u8; 16]>::try_from(b).ok())
+            {
+                state.ledger.forget_invoice(&id);
+            }
+            Err(match e {
+                swaps::SwapError::Invalid(m) => ApiError::new(StatusCode::BAD_REQUEST, m),
+                swaps::SwapError::Unavailable(m) => ApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    format!("échange {} indisponible : {m}", asset.symbol()),
+                ),
+            })
+        }
+    }
 }
 
 /// État d'un dépôt par adresse unique.
@@ -1268,6 +1327,7 @@ async fn main() {
         cfg,
         invoices: invoices_cfg,
         rates: invoices::RateCache::default(),
+        swaps: swaps::Config::from_env(),
         treasury,
         limits: std::sync::Mutex::new(HashMap::new()),
         ledger,

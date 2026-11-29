@@ -483,13 +483,18 @@ impl Client {
         &self,
         method: &str,
         credit_usd: f64,
+        refund_address: Option<&str>,
     ) -> Result<serde_json::Value, Error> {
         let url = format!("{}/mycel/deposit/quote", self.api_base);
         let resp = self
             .http
             .post(&url)
             .bearer_auth(&self.token)
-            .json(&serde_json::json!({ "method": method, "credit_usd": credit_usd }))
+            .json(&serde_json::json!({
+                "method": method,
+                "credit_usd": credit_usd,
+                "refund_address": refund_address,
+            }))
             .send()
             .await?;
         let status = resp.status();

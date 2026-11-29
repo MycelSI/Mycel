@@ -49,10 +49,14 @@ enum Command {
     Balance,
     /// Recharge le compte depuis le portefeuille (MYCEL_WALLET_KEY).
     Topup {
-        /// `ethereum:usdc` ou `robinhood:usdg`.
+        /// `ethereum:usdc` ou `robinhood:usdg` (payé depuis MYCEL_WALLET_KEY), ou `zcash:zec` ou
+        /// `monero:xmr` (à payer depuis ton propre portefeuille).
         method: String,
         /// Crédit voulu, en dollars (les frais de conversion et de réseau s'ajoutent).
         amount_usd: f64,
+        /// ZEC ou XMR : ton adresse de remboursement si l'échange échoue (requise pour ZEC).
+        #[arg(long)]
+        refund: Option<String>,
     },
 }
 
@@ -109,6 +113,62 @@ async fn do_top_up(client: &Client, method: Method, usd: f64) -> Result<f64> {
     .await?;
     eprintln!("Recharge créditée. Nouveau solde : {balance:.4} $");
     Ok(balance)
+}
+
+/// Recharge en ZEC ou en XMR : affiche quoi envoyer et où, puis attend le crédit. Le paiement se
+/// fait depuis ton propre portefeuille ; un service d'échange le convertit en USDC pour Mycel.
+async fn swap_top_up(client: &Client, method: &str, usd: f64, refund: Option<&str>) -> Result<()> {
+    let q = client.deposit_quote(method, usd, refund).await?;
+    let p = &q["pay_with"];
+    let invoice = q["invoice"].as_str().context("devis sans identifiant")?;
+    println!(
+        "Envoie exactement {} {} à :
+
+    {}
+",
+        p["amount"].as_str().unwrap_or("?"),
+        p["asset"].as_str().unwrap_or(method),
+        p["deposit_address"].as_str().unwrap_or("?")
+    );
+    if let Some(memo) = p["deposit_memo"].as_str() {
+        println!("Avec le mémo / l'identifiant : {memo}
+");
+    }
+    println!(
+        "Crédit : {:.2} $ ; frais Mycel : {:.2} $ ; frais d'échange ({}) : {}",
+        q["credit_usd"].as_f64().unwrap_or(0.0),
+        q["total_fee_usd"].as_f64().unwrap_or(0.0),
+        p["provider"].as_str().unwrap_or("?"),
+        p["swap_fee_usd"]
+            .as_f64()
+            .map_or("inconnus".to_string(), |f| format!("{f:.2} $")),
+    );
+    let deadline = p["pay_before"].as_u64().unwrap_or(0);
+    println!(
+        "À payer dans les {} min. Attente du crédit (Ctrl+C pour arrêter, le crédit se fera quand même)…",
+        deadline.saturating_sub(now_secs()) / 60
+    );
+    loop {
+        let s = client.deposit_quote_status(invoice).await?;
+        if s["status"].as_str() == Some("credited") {
+            println!(
+                "Recharge créditée. Nouveau solde : {:.4} $",
+                s["balance_usd"].as_f64().unwrap_or(0.0)
+            );
+            return Ok(());
+        }
+        if now_secs() > deadline + 2 * 3600 {
+            bail!("toujours pas crédité, 2 h après la limite : vérifie l'échange chez le service");
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+    }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// Alerte de solde bas, puis recharge automatique si elle est configurée.
@@ -338,11 +398,23 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
 
-        Command::Topup { method, amount_usd } => {
+        Command::Topup {
+            method,
+            amount_usd,
+            refund,
+        } => {
             let client = client(false)?;
-            let m = Method::parse(&method)
-                .context("moyen inconnu : ethereum:usdc ou robinhood:usdg")?;
-            do_top_up(&client, m, amount_usd).await?;
+            match method.as_str() {
+                "zcash:zec" | "monero:xmr" => {
+                    swap_top_up(&client, &method, amount_usd, refund.as_deref()).await?
+                }
+                _ => {
+                    let m = Method::parse(&method).context(
+                        "moyen inconnu : ethereum:usdc, robinhood:usdg, zcash:zec ou monero:xmr",
+                    )?;
+                    do_top_up(&client, m, amount_usd).await?;
+                }
+            }
         }
     }
     Ok(())
