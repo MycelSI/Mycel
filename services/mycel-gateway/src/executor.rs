@@ -128,9 +128,9 @@ pub const FORCE_MIN_USD: i64 = 11;
 pub const MAX_CONVERSION_BPS: i64 = 300;
 pub const MAX_PROTOCOL_FEE_BPS: u16 = 50;
 /// Fonds de roulement gardés sur le portefeuille chaud, en dollars.
-pub const FLOAT_USD: i64 = 50;
+pub const FLOAT_USD: i64 = 10;
 /// Envoi minimal vers la trésorerie froide, en dollars.
-pub const MIN_FORWARD_USD: i64 = 20;
+pub const MIN_FORWARD_USD: i64 = 10;
 /// TAO gardé sur Bittensor EVM pour le gas (0,02 TAO, en wei).
 pub const TAO_GAS_RESERVE_WEI: u128 = 20_000_000_000_000_000;
 /// Envoi minimal vers Chutes (0,01 TAO).
@@ -999,8 +999,8 @@ mod tests {
 
     #[test]
     fn keeps_what_is_still_owed() {
-        // 200 $ dus à Chutes, 600 $ de soldes non dépensés (100 $ de réserve), 50 $ de roulement.
-        assert_eq!(keep_on_hot(200 * NANO, 600 * NANO), 350 * NANO);
+        // 200 $ dus à Chutes, 600 $ de soldes non dépensés (100 $ de réserve), 10 $ de roulement.
+        assert_eq!(keep_on_hot(200 * NANO, 600 * NANO), 310 * NANO);
     }
 
     #[test]

@@ -224,6 +224,16 @@ pub enum InvoiceStatus {
     Credited,
 }
 
+/// Part des frais de conversion d'un devis qui revient à un crédit passé de `before` à `after`
+/// (au prorata du crédit du devis, sans dépasser les frais prévus).
+fn conversion_fee_share(conv_fee: i64, before: i64, after: i64, quoted: i64) -> i64 {
+    if quoted <= 0 || conv_fee <= 0 {
+        return 0;
+    }
+    let part = |c: i64| (i128::from(c.min(quoted)) * i128::from(conv_fee) / i128::from(quoted)) as i64;
+    part(after) - part(before)
+}
+
 /// Devis encore valables en même temps, par compte.
 pub const MAX_OPEN_QUOTES_PER_ACCOUNT: i64 = 3;
 /// Dépôts surveillés en même temps, tous comptes confondus.
@@ -301,6 +311,16 @@ impl Ledger {
         if !has_credited {
             conn.execute_batch(
                 "ALTER TABLE invoices ADD COLUMN credited INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        // Frais de conversion payés par le client en plus du crédit : ils restent sur le
+        // portefeuille chaud pour payer la conversion, au lieu de partir dans la marge.
+        let has_conv_fee: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('invoices') WHERE name = 'conv_fee'")?
+            .exists([])?;
+        if !has_conv_fee {
+            conn.execute_batch(
+                "ALTER TABLE invoices ADD COLUMN conv_fee INTEGER NOT NULL DEFAULT 0;",
             )?;
         }
         conn.execute_batch(
@@ -429,6 +449,7 @@ impl Ledger {
         account: &AccountId,
         send_units: u128,
         credit: i64,
+        conv_fee: i64,
         expires_at: u64,
     ) -> rusqlite::Result<bool> {
         let mut db = self.db.lock().map_err(|_| poisoned())?;
@@ -450,8 +471,9 @@ impl Ledger {
             return Ok(false);
         }
         tx.execute(
-            "INSERT INTO invoices (id, salt, method, account, send_units, credit, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO invoices (id, salt, method, account, send_units, credit, expires_at,
+                                   conv_fee)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 id.as_slice(),
                 salt.as_slice(),
@@ -459,7 +481,8 @@ impl Ledger {
                 account.as_slice(),
                 send_units.to_string(),
                 credit,
-                expires_at as i64
+                expires_at as i64,
+                conv_fee
             ],
         )?;
         tx.commit()?;
@@ -509,22 +532,25 @@ impl Ledger {
 
     /// Porte le crédit total d'un dépôt à `total` : seul l'écart avec ce qui a déjà été crédité
     /// est ajouté au compte (paiement en plusieurs fois, complément envoyé à la même adresse).
-    /// Le dépôt reste relié à son compte jusqu'à [`Self::unlink_invoice`]. La moitié de l'écart
-    /// s'ajoute au montant à convertir pour Chutes (la part Chutes minimale ; le complément suit
-    /// l'usage réel, voir [`Self::settle`]). Renvoie le nouveau solde, ou `None` si rien n'a
+    /// Le dépôt reste relié à son compte jusqu'à [`Self::unlink_invoice`]. S'ajoutent au montant
+    /// à convertir pour Chutes : la moitié de l'écart (la part Chutes minimale ; le complément
+    /// suit l'usage réel, voir [`Self::settle`]) et la part correspondante des frais de
+    /// conversion payés par le client, pour que la conversion ne soit pas prise sur la part
+    /// Chutes. Renvoie le nouveau solde, ou `None` si rien n'a
     /// changé (déjà crédité de ce montant, ou dépôt plus relié à un compte).
     pub fn credit_invoice(&self, id: &[u8; 16], total: i64) -> rusqlite::Result<Option<i64>> {
         let mut accounts = self.accounts.lock().map_err(|_| poisoned())?;
         let mut db = self.db.lock().map_err(|_| poisoned())?;
         let tx = db.transaction()?;
-        let row: Option<(Option<Vec<u8>>, i64)> = tx
+        let row: Option<(Option<Vec<u8>>, i64, i64, i64)> = tx
             .query_row(
-                "SELECT account, credited FROM invoices WHERE id = ?1 AND status IN (0, 2)",
+                "SELECT account, credited, credit, conv_fee FROM invoices
+                 WHERE id = ?1 AND status IN (0, 2)",
                 params![id.as_slice()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .ok();
-        let Some((Some(account), credited)) = row else {
+        let Some((Some(account), credited, quoted, conv_fee)) = row else {
             return Ok(None);
         };
         let Ok(account) = AccountId::try_from(account.as_slice()) else {
@@ -534,6 +560,7 @@ impl Ledger {
         if delta <= 0 {
             return Ok(None);
         }
+        let to_convert = delta / 2 + conversion_fee_share(conv_fee, credited, total, quoted);
         let acc = accounts.entry(account).or_default();
         let balance = acc.balance.saturating_add(delta);
         tx.execute(
@@ -548,7 +575,7 @@ impl Ledger {
         tx.execute(
             "INSERT INTO counters (name, value) VALUES (?1, ?2)
              ON CONFLICT(name) DO UPDATE SET value = value + excluded.value",
-            params![TO_CONVERT, delta / 2],
+            params![TO_CONVERT, to_convert],
         )?;
         tx.commit()?;
         acc.balance = balance;
@@ -927,6 +954,7 @@ mod tests {
                 &id,
                 101_190_000,
                 100 * NANO,
+                NANO,
                 crate::invoices::unix_now() + 900,
             )
             .unwrap()
@@ -963,8 +991,8 @@ mod tests {
         assert_eq!(l.credit_invoice(&inv, 200 * NANO).unwrap(), None);
         assert_eq!(l.invoice_status(&inv, &id), Some(InvoiceStatus::Credited));
         assert_eq!(l.balance(&id), Some((110 * NANO, 110 * NANO)));
-        // La moitié part à la conversion.
-        assert_eq!(l.counter(TO_CONVERT), 55 * NANO);
+        // La moitié part à la conversion, plus les frais de conversion payés par le client.
+        assert_eq!(l.counter(TO_CONVERT), 56 * NANO);
         // Usage d'un gros modèle (Chutes = 2/3 du prix) : le complément s'ajoute.
         let held = l.hold(&id, 1, 30 * NANO).unwrap();
         l.settle(
@@ -978,7 +1006,18 @@ mod tests {
             },
             1,
         );
-        assert_eq!(l.counter(TO_CONVERT), 60 * NANO);
+        assert_eq!(l.counter(TO_CONVERT), 61 * NANO);
+    }
+
+    #[test]
+    fn conversion_fees_follow_the_credit() {
+        // Devis de 100 $ avec 1,20 $ de frais de conversion.
+        let f = |b, a| conversion_fee_share(1_200_000_000, b * NANO, a * NANO, 100 * NANO);
+        assert_eq!(f(0, 100), 1_200_000_000);
+        assert_eq!(f(0, 50) + f(50, 100), 1_200_000_000);
+        // Au-delà du devis (trop payé), pas de frais en plus.
+        assert_eq!(f(100, 150), 0);
+        assert_eq!(conversion_fee_share(0, 0, NANO, NANO), 0);
     }
 
     #[test]
@@ -988,15 +1027,15 @@ mod tests {
         let exp = crate::invoices::unix_now() + 900;
         for i in 0..MAX_OPEN_QUOTES_PER_ACCOUNT {
             let inv = [i as u8; 16];
-            assert!(l.create_invoice(&inv, &[0; 32], "ethereum:usdc", &id, 1, 1, exp).unwrap());
+            assert!(l.create_invoice(&inv, &[0; 32], "ethereum:usdc", &id, 1, 1, 0, exp).unwrap());
         }
-        assert!(!l.create_invoice(&[9; 16], &[0; 32], "ethereum:usdc", &id, 1, 1, exp).unwrap());
+        assert!(!l.create_invoice(&[9; 16], &[0; 32], "ethereum:usdc", &id, 1, 1, 0, exp).unwrap());
         // Un autre compte n'est pas gêné.
         let other = account_id("autre");
-        assert!(l.create_invoice(&[8; 16], &[0; 32], "ethereum:usdc", &other, 1, 1, exp).unwrap());
+        assert!(l.create_invoice(&[8; 16], &[0; 32], "ethereum:usdc", &other, 1, 1, 0, exp).unwrap());
         // Un devis payé ne compte plus.
         l.credit_invoice(&[0; 16], NANO).unwrap();
-        assert!(l.create_invoice(&[7; 16], &[0; 32], "ethereum:usdc", &id, 1, 1, exp).unwrap());
+        assert!(l.create_invoice(&[7; 16], &[0; 32], "ethereum:usdc", &id, 1, 1, 0, exp).unwrap());
     }
 
     #[test]

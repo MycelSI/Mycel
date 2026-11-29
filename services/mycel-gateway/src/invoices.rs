@@ -39,7 +39,7 @@ pub const MIN_CREDIT_USD: f64 = 5.0;
 pub const MAX_CREDIT_USD: f64 = 1_000.0;
 /// Taux de conversion acceptés d'une source externe (TAO Intents, Across), en points de base :
 /// hors de cette plage, la réponse est jugée fausse et aucun devis n'est fait.
-pub const MAX_RATE_BPS: i64 = 500;
+pub const MAX_RATE_BPS: i64 = crate::executor::MAX_CONVERSION_BPS;
 /// Part du crédit convertie en TAO pour Chutes, dans le pire cas (modèles ×1,5).
 pub const CONVERTED_SHARE_NUM: i64 = 2;
 pub const CONVERTED_SHARE_DEN: i64 = 3;
@@ -576,7 +576,16 @@ pub async fn quote(
     getrandom::fill(&mut id).map_err(|_| QuoteError::Storage)?;
     let expires_at = unix_now() + QUOTE_TTL_SECS;
     let created = ledger
-        .create_invoice(&id, &salt, method.id(), account, send, credit, expires_at)
+        .create_invoice(
+            &id,
+            &salt,
+            method.id(),
+            account,
+            send,
+            credit,
+            fees.conversion,
+            expires_at,
+        )
         .map_err(|_| QuoteError::Storage)?;
     if !created {
         return Err(QuoteError::TooMany);
