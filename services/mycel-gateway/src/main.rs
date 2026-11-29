@@ -20,6 +20,7 @@
 //! - `POST /mycel/deposit/quote`                 devis : montant à envoyer à une adresse unique
 //! - `GET  /mycel/deposit/quote/{id}`            état d'un dépôt par adresse unique
 //! - `GET  /mycel/admin/treasury`                trésorerie : historique, part Chutes due (admin)
+//! - `POST /mycel/admin/treasury/convert`        convertit tout de suite en TAO (admin, `{"usd": 11}`)
 //!
 //! Chaque requête est débitée du compte présenté (voir [`billing`]). Sans solde, rien n'est
 //! envoyé ; si le solde s'épuise pendant la réponse, le flux est coupé. À la fin de chaque
@@ -261,8 +262,8 @@ struct AppState {
     /// Dépôts par adresse unique (USDC Ethereum, USDG Robinhood), si une fabrique est configurée.
     invoices: Option<Arc<invoices::Config>>,
     rates: invoices::RateCache,
-    /// (portefeuille chaud, trésorerie froide, simulation), si l'exécuteur tourne.
-    treasury: Option<(alloy::primitives::Address, alloy::primitives::Address, bool)>,
+    /// L'exécuteur de trésorerie, s'il tourne.
+    treasury: Option<Arc<executor::Executor>>,
     limits: std::sync::Mutex<HashMap<AccountId, Arc<TokenLimits>>>,
     ledger: Arc<Ledger>,
     prices: Arc<Prices>,
@@ -585,6 +586,14 @@ async fn deposit_quote(
         invoices::QuoteError::Storage => {
             ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "base des soldes")
         }
+        invoices::QuoteError::TooMany => ApiError {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            message: format!(
+                "trop de devis ouverts ({} au plus par compte) : paie ou attends l'expiration",
+                billing::MAX_OPEN_QUOTES_PER_ACCOUNT
+            ),
+            retry_after: Some(Duration::from_secs(invoices::QUOTE_TTL_SECS)),
+        },
     })?;
     Ok(Json(q).into_response())
 }
@@ -619,12 +628,43 @@ async fn admin_treasury(
 ) -> Result<Response, ApiError> {
     authorize_admin(&state, &headers)?;
     Ok(Json(serde_json::json!({
-        "hot_wallet": state.treasury.as_ref().map(|t| t.0.to_string()),
-        "cold_treasury": state.treasury.as_ref().map(|t| t.1.to_string()),
-        "dry_run": state.treasury.as_ref().map(|t| t.2),
+        "hot_wallet": state.treasury.as_ref().map(|t| t.cfg.hot.to_string()),
+        "cold_treasury": state.treasury.as_ref().map(|t| t.cfg.cold.to_string()),
+        "tao_wallet": state.treasury.as_ref().and_then(|t| t.cfg.tao_wallet.clone()),
+        "dry_run": state.treasury.as_ref().map(|t| t.cfg.dry_run),
         "to_convert_usd": billing::nano_to_usd(state.ledger.counter(billing::TO_CONVERT)),
         "user_balances_usd": billing::nano_to_usd(state.ledger.total_balances()),
         "log": state.ledger.treasury_log(200),
+    }))
+    .into_response())
+}
+
+#[derive(Deserialize, Default)]
+struct ConvertRequest {
+    /// Montant en dollars ; par défaut, la part Chutes due.
+    usd: Option<f64>,
+}
+
+/// Conversion forcée d'USDC en TAO, sans attendre un lot (admin).
+async fn admin_treasury_convert(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    body: Option<Json<ConvertRequest>>,
+) -> Result<Response, ApiError> {
+    authorize_admin(&state, &headers)?;
+    let ex = state
+        .treasury
+        .as_ref()
+        .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "exécuteur arrêté"))?;
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let amount = ex
+        .convert_now(req.usd)
+        .await
+        .map_err(|m| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, m))?;
+    Ok(Json(serde_json::json!({
+        "converted": amount,
+        "dry_run": ex.cfg.dry_run,
+        "log": state.ledger.treasury_log(5),
     }))
     .into_response())
 }
@@ -1084,6 +1124,7 @@ fn app(state: Shared) -> Router {
         .route("/mycel/admin/credit", post(admin_credit))
         .route("/mycel/admin/epochs", get(admin_epochs))
         .route("/mycel/admin/treasury", get(admin_treasury))
+        .route("/mycel/admin/treasury/convert", post(admin_treasury_convert))
         .route("/mycel/deposit/info", get(deposit_info))
         .route("/mycel/deposit/evm", post(deposit_evm))
         .route("/mycel/deposit/quote", post(deposit_quote))
@@ -1169,19 +1210,19 @@ async fn main() {
     }
     let treasury = match executor::Config::from_env(&cfg.chutes_api_key) {
         Ok(Some(ex_cfg)) => {
-            let info = (ex_cfg.hot, ex_cfg.cold, ex_cfg.dry_run);
             let ex = Arc::new(executor::Executor {
                 cfg: ex_cfg,
                 deposits: invoices_cfg.clone(),
                 ledger: ledger.clone(),
                 http: http.clone(),
+                busy: tokio::sync::Mutex::new(()),
             });
             if let Err(e) = ex.check().await {
                 eprintln!("exécuteur : {e}");
                 std::process::exit(1);
             }
-            tokio::spawn(executor::run(ex));
-            Some(info)
+            tokio::spawn(executor::run(ex.clone()));
+            Some(ex)
         }
         Ok(None) => None,
         Err(e) => {

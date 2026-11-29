@@ -49,9 +49,9 @@ enum Command {
     Balance,
     /// Recharge le compte depuis le portefeuille (MYCEL_WALLET_KEY).
     Topup {
-        /// `base:usdc`, `ethereum:usdg` ou `ethereum:eth`.
+        /// `ethereum:usdc` ou `robinhood:usdg`.
         method: String,
-        /// Montant en dollars.
+        /// Crédit voulu, en dollars (les frais de conversion et de réseau s'ajoutent).
         amount_usd: f64,
     },
 }
@@ -60,11 +60,7 @@ enum Command {
 const DEFAULT_AUTO_TOPUP_BELOW: f64 = 1.0;
 
 fn rpc_url(method: Method) -> String {
-    let var = match method.chain() {
-        "base" => "MYCEL_RPC_BASE",
-        _ => "MYCEL_RPC_ETHEREUM",
-    };
-    std::env::var(var).unwrap_or_else(|_| method.default_rpc().into())
+    std::env::var(method.rpc_env()).unwrap_or_else(|_| method.default_rpc().into())
 }
 
 fn wallet_from_env() -> Result<Wallet> {
@@ -73,7 +69,7 @@ fn wallet_from_env() -> Result<Wallet> {
     Ok(Wallet::from_hex(&key)?)
 }
 
-/// Recharge automatique, si `MYCEL_AUTO_TOPUP` est défini (`base:usdc:10`, par exemple).
+/// Recharge automatique, si `MYCEL_AUTO_TOPUP` est défini (`ethereum:usdc:10`, par exemple).
 fn auto_top_up_from_env() -> Result<Option<AutoTopUp>> {
     let Ok(spec) = std::env::var("MYCEL_AUTO_TOPUP") else {
         return Ok(None);
@@ -86,8 +82,8 @@ fn auto_top_up_from_env() -> Result<Option<AutoTopUp>> {
     };
     let auto = AutoTopUp::parse(&spec, below).with_context(|| {
         format!(
-            "MYCEL_AUTO_TOPUP invalide : « moyen:montant », par exemple base:usdc:10 \
-             (moyens : base:usdc, ethereum:usdg, ethereum:eth ; {} $ au plus)",
+            "MYCEL_AUTO_TOPUP invalide : « moyen:montant », par exemple ethereum:usdc:10 \
+             (moyens : ethereum:usdc, robinhood:usdg ; {} $ au plus)",
             wallet::MAX_TOPUP_USD
         )
     })?;
@@ -97,21 +93,22 @@ fn auto_top_up_from_env() -> Result<Option<AutoTopUp>> {
 async fn do_top_up(client: &Client, method: Method, usd: f64) -> Result<f64> {
     let w = wallet_from_env()?;
     eprintln!(
-        "Recharge de {usd} $ en {} depuis {} : paiement, puis attente des confirmations…",
-        method_label(method),
+        "Recharge de {usd} $ en {} depuis {} : devis…",
+        method.label(),
         w.address()
     );
-    let balance = wallet::top_up(client, &w, method, usd, &rpc_url(method)).await?;
+    let balance = wallet::top_up(client, &w, method, usd, &rpc_url(method), |p| match p {
+        wallet::Progress::Quoted(q) => eprintln!(
+            "Devis : envoi de {} pour {:.2} $ de crédit (frais {:.2} $), adresse à usage unique {}",
+            q.send_amount, q.credit_usd, q.total_fee_usd, q.address
+        ),
+        wallet::Progress::Paid(tx) => {
+            eprintln!("Payé ({tx}). Attente des confirmations et du crédit…")
+        }
+    })
+    .await?;
     eprintln!("Recharge créditée. Nouveau solde : {balance:.4} $");
     Ok(balance)
-}
-
-fn method_label(m: Method) -> &'static str {
-    match m {
-        Method::BaseUsdc => "USDC sur Base",
-        Method::EthereumUsdg => "USDG sur Ethereum",
-        Method::EthereumEth => "ETH sur Ethereum",
-    }
 }
 
 /// Alerte de solde bas, puis recharge automatique si elle est configurée.
@@ -127,8 +124,8 @@ async fn after_reply(client: &Client, notice: Option<BalanceNotice>) -> Result<(
         }
         Some(_) => {}
         None if n.low => eprintln!(
-            "\nAttention : ton solde est bas ({:.4} $). Recharge avec `mycel topup base:usdc 10`, \
-             ou active la recharge automatique (MYCEL_AUTO_TOPUP=base:usdc:10).",
+            "\nAttention : ton solde est bas ({:.4} $). Recharge avec `mycel topup ethereum:usdc 10`, \
+             ou active la recharge automatique (MYCEL_AUTO_TOPUP=ethereum:usdc:10).",
             n.balance_usd
         ),
         None => {}
@@ -276,8 +273,8 @@ async fn run(cli: Cli) -> Result<()> {
                             send().await?
                         }
                         None => bail!(
-                            "solde insuffisant. Recharge avec `mycel topup base:usdc 10`, ou active \
-                             la recharge automatique (MYCEL_AUTO_TOPUP=base:usdc:10)."
+                            "solde insuffisant. Recharge avec `mycel topup ethereum:usdc 10`, ou active \
+                             la recharge automatique (MYCEL_AUTO_TOPUP=ethereum:usdc:10)."
                         ),
                     },
                     other => other?,
@@ -328,13 +325,13 @@ async fn run(cli: Cli) -> Result<()> {
             let b = client.balance().await?;
             println!("Solde : {:.4} $", b.balance_usd);
             if b.low {
-                println!("Solde bas : pense à recharger (mycel topup base:usdc 10).");
+                println!("Solde bas : pense à recharger (mycel topup ethereum:usdc 10).");
             }
             match auto_top_up_from_env()? {
                 Some(a) => println!(
                     "Recharge automatique : {} $ en {} sous {} $",
                     a.amount_usd,
-                    method_label(a.method),
+                    a.method.label(),
                     a.below_usd
                 ),
                 None => println!("Recharge automatique : désactivée (MYCEL_AUTO_TOPUP)"),
@@ -344,7 +341,7 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Topup { method, amount_usd } => {
             let client = client(false)?;
             let m = Method::parse(&method)
-                .context("moyen inconnu : base:usdc, ethereum:usdg ou ethereum:eth")?;
+                .context("moyen inconnu : ethereum:usdc ou robinhood:usdg")?;
             do_top_up(&client, m, amount_usd).await?;
         }
     }

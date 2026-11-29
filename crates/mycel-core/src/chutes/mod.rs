@@ -477,51 +477,40 @@ impl Client {
         })
     }
 
-    /// Adresse de trésorerie et moyens de paiement acceptés par la passerelle.
-    pub async fn deposit_info(&self) -> Result<serde_json::Value, Error> {
-        self.get_json(format!("{}/mycel/deposit/info", self.api_base))
-            .await
+    /// Demande un devis de dépôt : montant exact et adresse neuve pour ce seul dépôt. À vérifier
+    /// avec [`crate::wallet::check_quote`] avant de payer.
+    pub async fn deposit_quote(
+        &self,
+        method: &str,
+        credit_usd: f64,
+    ) -> Result<serde_json::Value, Error> {
+        let url = format!("{}/mycel/deposit/quote", self.api_base);
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.token)
+            .json(&serde_json::json!({ "method": method, "credit_usd": credit_usd }))
+            .send()
+            .await?;
+        let status = resp.status();
+        let body = resp.bytes().await?;
+        if !status.is_success() {
+            return Err(Error::Api {
+                endpoint: url,
+                status: status.as_u16(),
+                body: String::from_utf8_lossy(&body).into_owned(),
+            });
+        }
+        Ok(serde_json::from_slice(&body)?)
     }
 
-    /// Réclame un dépôt déjà envoyé. Attend les confirmations demandées par la passerelle
-    /// (jusqu'à `max_wait`), puis renvoie le nouveau solde en dollars.
-    pub async fn claim_deposit(
-        &self,
-        chain: &str,
-        tx_hash: &str,
-        signature: &str,
-        max_wait: std::time::Duration,
-    ) -> Result<f64, Error> {
-        let url = format!("{}/mycel/deposit/evm", self.api_base);
-        let started = std::time::Instant::now();
-        loop {
-            let resp = self
-                .http
-                .post(&url)
-                .bearer_auth(&self.token)
-                .json(&serde_json::json!({
-                    "chain": chain,
-                    "tx_hash": tx_hash,
-                    "signature": signature,
-                }))
-                .send()
-                .await?;
-            let status = resp.status();
-            let body = resp.bytes().await?;
-            if status == reqwest::StatusCode::ACCEPTED && started.elapsed() < max_wait {
-                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-                continue;
-            }
-            if !status.is_success() || status == reqwest::StatusCode::ACCEPTED {
-                return Err(Error::Api {
-                    endpoint: url,
-                    status: status.as_u16(),
-                    body: String::from_utf8_lossy(&body).into_owned(),
-                });
-            }
-            let v: serde_json::Value = serde_json::from_slice(&body)?;
-            return Ok(v["balance_usd"].as_f64().unwrap_or(0.0));
+    /// État d'un dépôt (`pending` ou `credited`) et solde du compte.
+    pub async fn deposit_quote_status(&self, invoice: &str) -> Result<serde_json::Value, Error> {
+        if !(invoice.len() == 32 && invoice.bytes().all(|b| b.is_ascii_hexdigit())) {
+            return Err(Error::Other("identifiant de dépôt invalide".into()));
         }
+        self.get_json(format!("{}/mycel/deposit/quote/{invoice}", self.api_base))
+            .await
     }
 }
 

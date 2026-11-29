@@ -6,6 +6,9 @@
 //! 2. **TAO → Chutes** : le TAO reçu sur le portefeuille chaud, côté Bittensor EVM, est envoyé à
 //!    l'adresse de paiement du compte Chutes (lue dans l'API Chutes à chaque fois), par le
 //!    transfert officiel de Bittensor (précompilé `0x800`). On garde ainsi notre propre historique.
+//!    Avec `MYCEL_TAO_WALLET` (adresse SS58 d'un portefeuille Bittensor à soi), le TAO part là à
+//!    la place, et Chutes est payé à la main depuis ce portefeuille : les fonds restent sous
+//!    contrôle si quelque chose cloche chez Chutes.
 //! 3. **Conversion** : quand assez de part Chutes est due (compteur `to_convert`), ou que le solde
 //!    Chutes baisse, un lot d'USDC Ethereum est converti en TAO par TAO Intents, livré au
 //!    portefeuille chaud sur Bittensor EVM. S'il manque de l'USDC, l'USDG de Robinhood Chain est
@@ -119,6 +122,8 @@ pub const BATCH_MAX_USD: i64 = 2000;
 pub const CHUTES_LOW_USD: f64 = 25.0;
 /// Plus petit lot possible (minimum TAO Intents : 10 $).
 pub const URGENT_MIN_USD: i64 = 20;
+/// Plus petite conversion forcée à la main (minimum TAO Intents, avec une marge).
+pub const FORCE_MIN_USD: i64 = 11;
 /// Coût de conversion maximal accepté, en points de base.
 pub const MAX_CONVERSION_BPS: i64 = 300;
 pub const MAX_PROTOCOL_FEE_BPS: u16 = 50;
@@ -136,6 +141,8 @@ pub struct Config {
     pub hot: Address,
     pub cold: Address,
     pub dry_run: bool,
+    /// Portefeuille TAO à soi (SS58) : s'il est donné, le TAO y va au lieu d'aller à Chutes.
+    pub tao_wallet: Option<String>,
     chutes_api_key: String,
     rpc_ethereum: String,
     rpc_robinhood: String,
@@ -164,12 +171,23 @@ impl Config {
         if cold == hot || cold == Address::ZERO {
             return Err("MYCEL_COLD_TREASURY doit être une autre adresse".into());
         }
+        let tao_wallet = match std::env::var("MYCEL_TAO_WALLET") {
+            Ok(a) if !a.trim().is_empty() => {
+                let a = a.trim().to_string();
+                if ss58_pubkey(&a).is_none() {
+                    return Err("MYCEL_TAO_WALLET : adresse SS58 (5…) attendue".into());
+                }
+                Some(a)
+            }
+            _ => None,
+        };
         let var = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.into());
         Ok(Some(Self {
             signer,
             hot,
             cold,
             dry_run: std::env::var("MYCEL_EXECUTOR_DRY_RUN").is_ok_and(|v| v == "1"),
+            tao_wallet,
             chutes_api_key: chutes_api_key.to_string(),
             rpc_ethereum: var("MYCEL_RPC_ETHEREUM", "https://ethereum-rpc.publicnode.com"),
             rpc_robinhood: var(
@@ -284,6 +302,9 @@ pub struct Executor {
     pub deposits: Option<Arc<invoices::Config>>,
     pub ledger: Arc<Ledger>,
     pub http: reqwest::Client,
+    /// Une seule opération à la fois (tour automatique ou conversion forcée) : deux envois
+    /// simultanés du même portefeuille se disputeraient le nonce et les fonds.
+    pub busy: tokio::sync::Mutex<()>,
 }
 
 impl Executor {
@@ -317,13 +338,15 @@ impl Executor {
     }
 
     pub async fn tick(&self) {
+        let _busy = self.busy.lock().await;
         if let Err(m) = self.sweep().await {
             self.log("error", "-", "-", None, &m);
         }
         let chutes = chutes_me(&self.http, &self.cfg.chutes_api_key).await;
         match &chutes {
             Ok(c) => {
-                if let Err(m) = self.forward_tao(&c.payment_ss58).await {
+                let to = self.cfg.tao_wallet.as_deref().unwrap_or(&c.payment_ss58);
+                if let Err(m) = self.forward_tao(to).await {
                     self.log("error", "bittensor", "-", None, &m);
                 }
                 if let Err(m) = self.convert(c.balance_usd).await {
@@ -386,8 +409,13 @@ impl Executor {
     }
 
     /// 2. TAO du portefeuille chaud (Bittensor EVM) → adresse de paiement Chutes.
-    async fn forward_tao(&self, chutes_ss58: &str) -> R<()> {
-        let pubkey = ss58_pubkey(chutes_ss58).ok_or("adresse de paiement Chutes illisible")?;
+    async fn forward_tao(&self, to_ss58: &str) -> R<()> {
+        let pubkey = ss58_pubkey(to_ss58).ok_or("adresse SS58 de destination illisible")?;
+        let (kind, what) = if self.cfg.tao_wallet.is_some() {
+            ("tao_to_wallet", "envoi au portefeuille TAO")
+        } else {
+            ("tao_to_chutes", "envoi à Chutes")
+        };
         let p = ProviderBuilder::new()
             .wallet(self.cfg.wallet())
             .connect_http(self.cfg.rpc_subtensor.parse().map_err(s)?);
@@ -398,7 +426,7 @@ impl Executor {
         }
         let shown = format!("{:.4} TAO", amount.saturating_to::<u128>() as f64 / 1e18);
         if self.cfg.dry_run {
-            self.log("tao_to_chutes", "bittensor", &shown, None, chutes_ss58);
+            self.log(kind, "bittensor", &shown, None, to_ss58);
             return Ok(());
         }
         let bt = IBalanceTransfer::new(BALANCE_TRANSFER, &p);
@@ -408,20 +436,20 @@ impl Executor {
             .send()
             .await
             .map_err(s)
-            .map_err(e("envoi à Chutes"))?
+            .map_err(e(what))?
             .with_timeout(Some(Duration::from_secs(300)))
             .get_receipt()
             .await
             .map_err(s)?;
         if !receipt.status() {
-            return Err("envoi à Chutes : transaction échouée".into());
+            return Err(format!("{what} : transaction échouée"));
         }
         self.log(
-            "tao_to_chutes",
+            kind,
             "bittensor",
             &shown,
             Some(&format!("{:#x}", receipt.transaction_hash)),
-            chutes_ss58,
+            to_ss58,
         );
         Ok(())
     }
@@ -459,6 +487,30 @@ impl Executor {
             ));
         }
         self.open_tao_intent(batch).await
+    }
+
+    /// Conversion forcée (admin) : convertit tout de suite `usd` dollars d'USDC Ethereum en TAO,
+    /// sans attendre un lot. Par défaut, la part Chutes due, et au moins le minimum de TAO
+    /// Intents. Sert aux tests et au pilotage à la main.
+    pub async fn convert_now(&self, usd: Option<f64>) -> R<String> {
+        let _busy = self.busy.lock().await;
+        let due = self.ledger.counter(TO_CONVERT);
+        let want = match usd {
+            Some(u) if u.is_finite() && u > 0.0 => (u * 100.0).round() as i64 * (NANO / 100),
+            Some(_) => return Err("montant invalide".into()),
+            None => due,
+        }
+        .clamp(FORCE_MIN_USD * NANO, BATCH_MAX_USD * NANO);
+        let usdc = nano(self.stable_balance(Method::EthereumUsdc).await?);
+        if usdc < want {
+            return Err(format!(
+                "pas assez d'USDC sur le portefeuille chaud : {} pour {}",
+                usd_str(usdc),
+                usd_str(want)
+            ));
+        }
+        self.open_tao_intent(want).await?;
+        Ok(usd_str(want))
     }
 
     async fn bridge_usdg(&self, amount: i64) -> R<()> {

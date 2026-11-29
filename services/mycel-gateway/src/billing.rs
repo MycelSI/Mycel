@@ -194,7 +194,8 @@ pub struct Epoch {
     pub miners: i64,
 }
 
-/// Dépôt par adresse unique en attente de paiement.
+/// Dépôt par adresse unique encore relié à son compte : pas encore payé, ou crédité et dans son
+/// délai de grâce (un complément envoyé à la même adresse est encore crédité).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingInvoice {
     pub id: [u8; 16],
@@ -202,7 +203,18 @@ pub struct PendingInvoice {
     pub send_units: u128,
     pub credit: i64,
     pub expires_at: u64,
+    /// Déjà crédité sur ce dépôt, en nano-dollars (0 s'il n'a pas encore été payé).
+    pub credited: i64,
+    /// Crédité au moins une fois (statut 2).
+    pub paid: bool,
 }
+
+/// États d'un dépôt dans la base.
+const INVOICE_OPEN: i64 = 0;
+/// Prêt à balayer, lien avec le compte effacé.
+const INVOICE_SWEEPABLE: i64 = 1;
+/// Crédité, encore relié au compte pendant le délai de grâce, pas encore balayé.
+const INVOICE_GRACE: i64 = 2;
 
 /// État d'un dépôt, vu par le client.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -211,6 +223,11 @@ pub enum InvoiceStatus {
     Pending,
     Credited,
 }
+
+/// Devis encore valables en même temps, par compte.
+pub const MAX_OPEN_QUOTES_PER_ACCOUNT: i64 = 3;
+/// Dépôts surveillés en même temps, tous comptes confondus.
+pub const MAX_OPEN_INVOICES: i64 = 5_000;
 
 /// Compteur : part Chutes des dépôts et de l'usage, pas encore convertie en TAO.
 pub const TO_CONVERT: &str = "to_convert";
@@ -275,6 +292,20 @@ impl Ledger {
                  mycel    INTEGER NOT NULL,
                  miners   INTEGER NOT NULL
              );",
+        )?;
+        // Ajout du 29 nov. 2026 : montant déjà crédité par dépôt (compléments, paiements en
+        // plusieurs fois). Sans effet si la colonne existe déjà.
+        let has_credited: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('invoices') WHERE name = 'credited'")?
+            .exists([])?;
+        if !has_credited {
+            conn.execute_batch(
+                "ALTER TABLE invoices ADD COLUMN credited INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS invoices_by_status ON invoices (method, status);
+             CREATE INDEX IF NOT EXISTS invoices_by_account ON invoices (account, status);",
         )?;
         let mut accounts = HashMap::new();
         {
@@ -399,8 +430,26 @@ impl Ledger {
         send_units: u128,
         credit: i64,
         expires_at: u64,
-    ) -> rusqlite::Result<()> {
-        self.db.lock().map_err(|_| poisoned())?.execute(
+    ) -> rusqlite::Result<bool> {
+        let mut db = self.db.lock().map_err(|_| poisoned())?;
+        let tx = db.transaction()?;
+        // Limites contre l'inondation de devis (chaque devis ouvert est surveillé sur la
+        // blockchain) : quelques devis encore valables par compte, et un plafond global.
+        let now = expires_at.saturating_sub(crate::invoices::QUOTE_TTL_SECS) as i64;
+        let mine: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM invoices WHERE account = ?1 AND status = 0 AND expires_at >= ?2",
+            params![account.as_slice(), now],
+            |r| r.get(0),
+        )?;
+        let open: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM invoices WHERE status IN (0, 2)",
+            [],
+            |r| r.get(0),
+        )?;
+        if mine >= MAX_OPEN_QUOTES_PER_ACCOUNT || open >= MAX_OPEN_INVOICES {
+            return Ok(false);
+        }
+        tx.execute(
             "INSERT INTO invoices (id, salt, method, account, send_units, credit, expires_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
@@ -413,17 +462,19 @@ impl Ledger {
                 expires_at as i64
             ],
         )?;
-        Ok(())
+        tx.commit()?;
+        Ok(true)
     }
 
-    /// Dépôts en attente de paiement pour un moyen donné.
+    /// Dépôts encore reliés à leur compte pour un moyen donné : en attente de paiement, ou
+    /// crédités et dans leur délai de grâce.
     pub fn pending_invoices(&self, method: &str) -> Vec<PendingInvoice> {
         let Ok(db) = self.db.lock() else {
             return Vec::new();
         };
         let Ok(mut stmt) = db.prepare(
-            "SELECT id, salt, send_units, credit, expires_at FROM invoices
-             WHERE method = ?1 AND status = 0",
+            "SELECT id, salt, send_units, credit, expires_at, credited, status FROM invoices
+             WHERE method = ?1 AND status IN (0, 2)",
         ) else {
             return Vec::new();
         };
@@ -434,17 +485,21 @@ impl Ledger {
                 r.get::<_, String>(2)?,
                 r.get::<_, i64>(3)?,
                 r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
             ))
         })
         .map(|rows| {
             rows.filter_map(Result::ok)
-                .filter_map(|(id, salt, send, credit, exp)| {
+                .filter_map(|(id, salt, send, credit, exp, credited, status)| {
                     Some(PendingInvoice {
                         id: id.try_into().ok()?,
                         salt: salt.try_into().ok()?,
                         send_units: send.parse().ok()?,
                         credit,
                         expires_at: exp as u64,
+                        credited,
+                        paid: status == INVOICE_GRACE,
                     })
                 })
                 .collect()
@@ -452,29 +507,38 @@ impl Ledger {
         .unwrap_or_default()
     }
 
-    /// Crédite un dépôt payé, une seule fois : crédit du compte, effacement du lien avec le
-    /// compte, et la moitié du crédit ajoutée au montant à convertir pour Chutes (la part Chutes
-    /// minimale ; le complément suit l'usage réel, voir [`Self::settle`]).
-    pub fn credit_invoice(&self, id: &[u8; 16], credit: i64) -> rusqlite::Result<Option<i64>> {
+    /// Porte le crédit total d'un dépôt à `total` : seul l'écart avec ce qui a déjà été crédité
+    /// est ajouté au compte (paiement en plusieurs fois, complément envoyé à la même adresse).
+    /// Le dépôt reste relié à son compte jusqu'à [`Self::unlink_invoice`]. La moitié de l'écart
+    /// s'ajoute au montant à convertir pour Chutes (la part Chutes minimale ; le complément suit
+    /// l'usage réel, voir [`Self::settle`]). Renvoie le nouveau solde, ou `None` si rien n'a
+    /// changé (déjà crédité de ce montant, ou dépôt plus relié à un compte).
+    pub fn credit_invoice(&self, id: &[u8; 16], total: i64) -> rusqlite::Result<Option<i64>> {
         let mut accounts = self.accounts.lock().map_err(|_| poisoned())?;
         let mut db = self.db.lock().map_err(|_| poisoned())?;
         let tx = db.transaction()?;
-        let account: Option<Vec<u8>> = tx
+        let row: Option<(Option<Vec<u8>>, i64)> = tx
             .query_row(
-                "SELECT account FROM invoices WHERE id = ?1 AND status = 0",
+                "SELECT account, credited FROM invoices WHERE id = ?1 AND status IN (0, 2)",
                 params![id.as_slice()],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .ok()
-            .flatten();
-        let Some(account) = account.and_then(|a| AccountId::try_from(a.as_slice()).ok()) else {
+            .ok();
+        let Some((Some(account), credited)) = row else {
             return Ok(None);
         };
+        let Ok(account) = AccountId::try_from(account.as_slice()) else {
+            return Ok(None);
+        };
+        let delta = total - credited;
+        if delta <= 0 {
+            return Ok(None);
+        }
         let acc = accounts.entry(account).or_default();
-        let balance = acc.balance.saturating_add(credit);
+        let balance = acc.balance.saturating_add(delta);
         tx.execute(
-            "UPDATE invoices SET status = 1, account = NULL WHERE id = ?1",
-            params![id.as_slice()],
+            "UPDATE invoices SET status = ?2, credited = ?3 WHERE id = ?1",
+            params![id.as_slice(), INVOICE_GRACE, total],
         )?;
         tx.execute(
             "INSERT INTO accounts (id, balance) VALUES (?1, ?2)
@@ -484,24 +548,34 @@ impl Ledger {
         tx.execute(
             "INSERT INTO counters (name, value) VALUES (?1, ?2)
              ON CONFLICT(name) DO UPDATE SET value = value + excluded.value",
-            params![TO_CONVERT, credit / 2],
+            params![TO_CONVERT, delta / 2],
         )?;
         tx.commit()?;
         acc.balance = balance;
         Ok(Some(balance))
     }
 
-    /// Oublie un devis jamais payé.
-    pub fn forget_invoice(&self, id: &[u8; 16]) {
+    /// Fin du délai de grâce : le lien avec le compte est effacé et l'adresse peut être balayée.
+    pub fn unlink_invoice(&self, id: &[u8; 16]) {
         if let Ok(db) = self.db.lock() {
             let _ = db.execute(
-                "DELETE FROM invoices WHERE id = ?1 AND status = 0",
-                params![id.as_slice()],
+                "UPDATE invoices SET status = ?2, account = NULL WHERE id = ?1 AND status = ?3",
+                params![id.as_slice(), INVOICE_SWEEPABLE, INVOICE_GRACE],
             );
         }
     }
 
-    /// État d'un dépôt. Un dépôt en attente n'est visible que par son compte.
+    /// Oublie un devis jamais payé.
+    pub fn forget_invoice(&self, id: &[u8; 16]) {
+        if let Ok(db) = self.db.lock() {
+            let _ = db.execute(
+                "DELETE FROM invoices WHERE id = ?1 AND status = ?2",
+                params![id.as_slice(), INVOICE_OPEN],
+            );
+        }
+    }
+
+    /// État d'un dépôt. Un dépôt encore relié à un compte n'est visible que par ce compte.
     pub fn invoice_status(&self, id: &[u8; 16], account: &AccountId) -> Option<InvoiceStatus> {
         let db = self.db.lock().ok()?;
         let (status, owner): (i64, Option<Vec<u8>>) = db
@@ -511,10 +585,12 @@ impl Ledger {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .ok()?;
+        let mine = owner.as_deref() == Some(account.as_slice());
         match status {
-            0 if owner.as_deref() == Some(account.as_slice()) => Some(InvoiceStatus::Pending),
-            0 => None,
-            _ => Some(InvoiceStatus::Credited),
+            INVOICE_OPEN if mine => Some(InvoiceStatus::Pending),
+            INVOICE_GRACE if mine => Some(InvoiceStatus::Credited),
+            INVOICE_SWEEPABLE => Some(InvoiceStatus::Credited),
+            _ => None,
         }
     }
 
@@ -843,16 +919,18 @@ mod tests {
         let l = Ledger::in_memory();
         let id = account_id("jeton");
         let inv = [1u8; 16];
-        l.create_invoice(
-            &inv,
-            &[2; 32],
-            "ethereum:usdc",
-            &id,
-            101_190_000,
-            100 * NANO,
-            99,
-        )
-        .unwrap();
+        assert!(
+            l.create_invoice(
+                &inv,
+                &[2; 32],
+                "ethereum:usdc",
+                &id,
+                101_190_000,
+                100 * NANO,
+                crate::invoices::unix_now() + 900,
+            )
+            .unwrap()
+        );
         assert_eq!(l.pending_invoices("ethereum:usdc").len(), 1);
         assert!(l.pending_invoices("robinhood:usdg").is_empty());
         assert_eq!(l.invoice_status(&inv, &id), Some(InvoiceStatus::Pending));
@@ -862,12 +940,31 @@ mod tests {
             l.credit_invoice(&inv, 100 * NANO).unwrap(),
             Some(100 * NANO)
         );
+        // Même total : rien de plus.
         assert_eq!(l.credit_invoice(&inv, 100 * NANO).unwrap(), None);
         assert_eq!(l.balance(&id), Some((100 * NANO, 100 * NANO)));
-        assert!(l.pending_invoices("ethereum:usdc").is_empty());
+        // Délai de grâce : toujours surveillé, toujours relié, pas encore à balayer.
+        let p = l.pending_invoices("ethereum:usdc");
+        assert_eq!(p.len(), 1);
+        assert!(p[0].paid);
+        assert_eq!(p[0].credited, 100 * NANO);
+        assert!(l.credited_invoices("ethereum:usdc").is_empty());
         assert_eq!(l.invoice_status(&inv, &id), Some(InvoiceStatus::Credited));
+        assert_eq!(l.invoice_status(&inv, &account_id("autre")), None);
+        // Un complément de 10 $ : seul l'écart est crédité.
+        assert_eq!(
+            l.credit_invoice(&inv, 110 * NANO).unwrap(),
+            Some(110 * NANO)
+        );
+        // Fin du délai : lien effacé, adresse à balayer, plus de crédit possible.
+        l.unlink_invoice(&inv);
+        assert!(l.pending_invoices("ethereum:usdc").is_empty());
+        assert_eq!(l.credited_invoices("ethereum:usdc").len(), 1);
+        assert_eq!(l.credit_invoice(&inv, 200 * NANO).unwrap(), None);
+        assert_eq!(l.invoice_status(&inv, &id), Some(InvoiceStatus::Credited));
+        assert_eq!(l.balance(&id), Some((110 * NANO, 110 * NANO)));
         // La moitié part à la conversion.
-        assert_eq!(l.counter(TO_CONVERT), 50 * NANO);
+        assert_eq!(l.counter(TO_CONVERT), 55 * NANO);
         // Usage d'un gros modèle (Chutes = 2/3 du prix) : le complément s'ajoute.
         let held = l.hold(&id, 1, 30 * NANO).unwrap();
         l.settle(
@@ -881,7 +978,25 @@ mod tests {
             },
             1,
         );
-        assert_eq!(l.counter(TO_CONVERT), 55 * NANO);
+        assert_eq!(l.counter(TO_CONVERT), 60 * NANO);
+    }
+
+    #[test]
+    fn open_quotes_are_capped_per_account() {
+        let l = Ledger::in_memory();
+        let id = account_id("jeton");
+        let exp = crate::invoices::unix_now() + 900;
+        for i in 0..MAX_OPEN_QUOTES_PER_ACCOUNT {
+            let inv = [i as u8; 16];
+            assert!(l.create_invoice(&inv, &[0; 32], "ethereum:usdc", &id, 1, 1, exp).unwrap());
+        }
+        assert!(!l.create_invoice(&[9; 16], &[0; 32], "ethereum:usdc", &id, 1, 1, exp).unwrap());
+        // Un autre compte n'est pas gêné.
+        let other = account_id("autre");
+        assert!(l.create_invoice(&[8; 16], &[0; 32], "ethereum:usdc", &other, 1, 1, exp).unwrap());
+        // Un devis payé ne compte plus.
+        l.credit_invoice(&[0; 16], NANO).unwrap();
+        assert!(l.create_invoice(&[7; 16], &[0; 32], "ethereum:usdc", &id, 1, 1, exp).unwrap());
     }
 
     #[test]

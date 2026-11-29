@@ -8,8 +8,11 @@
 //! blockchain, mais peut déjà recevoir des fonds, qui ne pourront aller qu'au collecteur.
 //!
 //! **Crédit.** Une tâche de fond lit le solde des adresses en attente, après assez de
-//! confirmations, et crédite le compte. Le lien entre le compte et l'adresse est effacé dès le
-//! crédit : il ne reste que de quoi balayer l'adresse vers le collecteur.
+//! confirmations, et crédite le compte. Un paiement en plusieurs fois, ou un complément envoyé
+//! à la même adresse, est encore crédité pendant [`GRACE_SECS`] après l'expiration du devis.
+//! Ensuite, le lien entre le compte et l'adresse est effacé, et l'adresse est balayée vers le
+//! collecteur. Ce qui arrive après le balayage n'est plus crédité (l'adresse ne sert qu'une
+//! fois) : les fonds restent récupérables par le collecteur seulement.
 //!
 //! **Pas de signature.** Comme chaque adresse ne sert qu'une fois, le paiement peut venir d'une
 //! plateforme d'échange ou de n'importe quel portefeuille.
@@ -21,15 +24,22 @@ use serde::{Deserialize, Serialize};
 use sha3::{Digest, Keccak256};
 use tokio::sync::Mutex;
 
-use crate::billing::{Ledger, NANO};
+use crate::billing::{Ledger, NANO, PendingInvoice};
 
 /// Durée de validité d'un devis.
 pub const QUOTE_TTL_SECS: u64 = 15 * 60;
-/// Une adresse sans paiement est oubliée après ce délai.
-pub const FORGET_AFTER_SECS: u64 = 30 * 24 * 3600;
-/// Crédit minimal et maximal par dépôt, en dollars.
+/// Une adresse sans paiement est oubliée ce délai après l'expiration du devis.
+pub const FORGET_AFTER_SECS: u64 = 7 * 24 * 3600;
+/// Après l'expiration du devis, un dépôt crédité reste relié à son compte pendant ce délai :
+/// un complément envoyé à la même adresse est encore crédité. L'adresse est balayée ensuite.
+pub const GRACE_SECS: u64 = 24 * 3600;
+/// Crédit minimal et maximal par dépôt, en dollars. Plafond bas tant que le contrat n'a pas
+/// été audité.
 pub const MIN_CREDIT_USD: f64 = 5.0;
-pub const MAX_CREDIT_USD: f64 = 10_000.0;
+pub const MAX_CREDIT_USD: f64 = 1_000.0;
+/// Taux de conversion acceptés d'une source externe (TAO Intents, Across), en points de base :
+/// hors de cette plage, la réponse est jugée fausse et aucun devis n'est fait.
+pub const MAX_RATE_BPS: i64 = 500;
 /// Part du crédit convertie en TAO pour Chutes, dans le pire cas (modèles ×1,5).
 pub const CONVERTED_SHARE_NUM: i64 = 2;
 pub const CONVERTED_SHARE_DEN: i64 = 3;
@@ -42,6 +52,8 @@ pub const SAFETY_BPS: i64 = 25;
 pub const SWEEP_GAS: u64 = 150_000;
 /// Fréquence de lecture des adresses en attente.
 pub const WATCH_EVERY: Duration = Duration::from_secs(20);
+/// Les adresses dont le devis a expiré sont relues un tour sur ce nombre (environ 5 min).
+pub const SLOW_EVERY: u64 = 15;
 
 const TAO_INTENTS_QUOTER: &str = "https://www.tao.com/api/v1/intents/quotes";
 const ACROSS_FEES: &str = "https://app.across.to/api/suggested-fees";
@@ -380,7 +392,12 @@ async fn tao_intents_bps(http: &reqwest::Client) -> Result<i64, ()> {
         .json()
         .await
         .map_err(|_| ())?;
-    v["fees"]["effectiveRateBps"].as_i64().ok_or(())
+    sane_bps(v["fees"]["effectiveRateBps"].as_i64().ok_or(())?)
+}
+
+/// Refuse un taux négatif ou démesuré : un devis trop bas ferait perdre de l'argent à Mycel.
+fn sane_bps(bps: i64) -> Result<i64, ()> {
+    (0..=MAX_RATE_BPS).contains(&bps).then_some(bps).ok_or(())
 }
 
 async fn across_bps(http: &reqwest::Client) -> Result<i64, ()> {
@@ -404,7 +421,8 @@ async fn across_bps(http: &reqwest::Client) -> Result<i64, ()> {
         .as_str()
         .and_then(|s| s.parse().ok())
         .ok_or(())?;
-    Ok(((fee * 10_000).div_ceil(u128::from(amount))) as i64)
+    let bps = i64::try_from((fee * 10_000).div_ceil(u128::from(amount))).map_err(|_| ())?;
+    sane_bps(bps)
 }
 
 impl RateCache {
@@ -506,6 +524,8 @@ pub enum QuoteError {
     Invalid(&'static str),
     Rates,
     Storage,
+    /// Trop de devis ouverts (par compte ou au total).
+    TooMany,
 }
 
 #[derive(Serialize)]
@@ -555,9 +575,12 @@ pub async fn quote(
     getrandom::fill(&mut salt).map_err(|_| QuoteError::Storage)?;
     getrandom::fill(&mut id).map_err(|_| QuoteError::Storage)?;
     let expires_at = unix_now() + QUOTE_TTL_SECS;
-    ledger
+    let created = ledger
         .create_invoice(&id, &salt, method.id(), account, send, credit, expires_at)
         .map_err(|_| QuoteError::Storage)?;
+    if !created {
+        return Err(QuoteError::TooMany);
+    }
     let address = deposit_address(&chain.factory, &chain.implementation, &salt);
     Ok(Quote {
         invoice: hex::encode(id),
@@ -581,8 +604,43 @@ pub async fn quote(
 // Surveillance des adresses en attente
 // ---------------------------------------------------------------------------
 
-/// Un tour : pour chaque chaîne, lit le solde des adresses en attente au dernier bloc confirmé.
-pub async fn watch_once(http: &reqwest::Client, cfg: &Config, ledger: &Ledger) {
+/// Que faire d'un dépôt après lecture du solde de son adresse.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Action {
+    Wait,
+    /// Porter le crédit total du dépôt à ce montant (seul l'écart est ajouté).
+    Credit(i64),
+    /// Délai de grâce écoulé : effacer le lien avec le compte, balayer l'adresse.
+    Unlink,
+    /// Jamais payé (ou moins que les frais) : oublier le devis.
+    Forget,
+}
+
+/// Décision pour un dépôt, d'après le solde `received` de son adresse au dernier bloc confirmé.
+pub fn decide(inv: &PendingInvoice, received: u128, now: u64) -> Action {
+    let expired = now > inv.expires_at;
+    let total = if received >= inv.send_units || (received > 0 && expired) {
+        credit_for(received, inv.send_units, inv.credit)
+    } else {
+        0
+    };
+    if total > inv.credited {
+        return Action::Credit(total);
+    }
+    if inv.paid && now > inv.expires_at + GRACE_SECS {
+        return Action::Unlink;
+    }
+    if !inv.paid && now > inv.expires_at + FORGET_AFTER_SECS {
+        // Rien, ou moins que les frais : l'adresse n'est pas balayée (le gas coûterait plus
+        // que ce qu'elle contient).
+        return Action::Forget;
+    }
+    Action::Wait
+}
+
+/// Un tour : pour chaque chaîne, lit le solde des adresses encore reliées à un compte au dernier
+/// bloc confirmé. Les devis expirés ne sont relus qu'un tour sur [`SLOW_EVERY`].
+pub async fn watch_once(http: &reqwest::Client, cfg: &Config, ledger: &Ledger, round: u64) {
     let now = unix_now();
     for chain in &cfg.chains {
         let Ok(head) = rpc(http, &chain.rpc, "eth_blockNumber", serde_json::json!([])).await else {
@@ -593,18 +651,22 @@ pub async fn watch_once(http: &reqwest::Client, cfg: &Config, ledger: &Ledger) {
         };
         let confirmed = (head as u64).saturating_sub(chain.method.confirmations() - 1);
         for inv in ledger.pending_invoices(chain.method.id()) {
+            if now > inv.expires_at && !round.is_multiple_of(SLOW_EVERY) {
+                continue;
+            }
             let address = deposit_address(&chain.factory, &chain.implementation, &inv.salt);
             let Ok(received) =
                 balance_of(http, &chain.rpc, chain.method.token(), &address, confirmed).await
             else {
                 continue;
             };
-            let expired = now > inv.expires_at;
-            if received >= inv.send_units || (received > 0 && expired) {
-                let credit = credit_for(received, inv.send_units, inv.credit);
-                let _ = ledger.credit_invoice(&inv.id, credit);
-            } else if received == 0 && now > inv.expires_at + FORGET_AFTER_SECS {
-                ledger.forget_invoice(&inv.id);
+            match decide(&inv, received, now) {
+                Action::Wait => {}
+                Action::Credit(total) => {
+                    let _ = ledger.credit_invoice(&inv.id, total);
+                }
+                Action::Unlink => ledger.unlink_invoice(&inv.id),
+                Action::Forget => ledger.forget_invoice(&inv.id),
             }
         }
     }
@@ -612,8 +674,10 @@ pub async fn watch_once(http: &reqwest::Client, cfg: &Config, ledger: &Ledger) {
 
 /// Tâche de fond.
 pub async fn watch(http: reqwest::Client, cfg: Arc<Config>, ledger: Arc<Ledger>) {
+    let mut round = 0u64;
     loop {
-        watch_once(&http, &cfg, &ledger).await;
+        watch_once(&http, &cfg, &ledger, round).await;
+        round = round.wrapping_add(1);
         tokio::time::sleep(WATCH_EVERY).await;
     }
 }
@@ -721,5 +785,57 @@ mod tests {
             assert_eq!(Method::parse(m.id()), Some(m));
         }
         assert_eq!(Method::parse("base:usdc"), None);
+    }
+
+    fn inv(credited: i64, paid: bool) -> PendingInvoice {
+        PendingInvoice {
+            id: [0; 16],
+            salt: [0; 32],
+            send_units: 101_000_000,
+            credit: 100 * NANO,
+            expires_at: 1_000,
+            credited,
+            paid,
+        }
+    }
+
+    #[test]
+    fn decisions_over_the_life_of_a_deposit() {
+        // Rien reçu, devis valable : attendre.
+        assert_eq!(decide(&inv(0, false), 0, 500), Action::Wait);
+        // Paiement partiel avant l'expiration : attendre le reste.
+        assert_eq!(decide(&inv(0, false), 50_000_000, 500), Action::Wait);
+        // Paiement complet : crédit.
+        assert_eq!(
+            decide(&inv(0, false), 101_000_000, 500),
+            Action::Credit(100 * NANO)
+        );
+        // Déjà crédité, rien de nouveau : attendre la fin du délai de grâce.
+        assert_eq!(decide(&inv(100 * NANO, true), 101_000_000, 2_000), Action::Wait);
+        // Complément pendant le délai de grâce : nouveau total, au prorata.
+        assert_eq!(
+            decide(&inv(100 * NANO, true), 202_000_000, 2_000),
+            Action::Credit(200 * NANO)
+        );
+        // Délai écoulé : effacer le lien, balayer.
+        let late = 1_000 + GRACE_SECS + 1;
+        assert_eq!(decide(&inv(100 * NANO, true), 101_000_000, late), Action::Unlink);
+        // Partiel puis expiré : crédit de ce qui est arrivé moins les frais.
+        assert_eq!(
+            decide(&inv(0, false), 51_000_000, 1_001),
+            Action::Credit(50 * NANO)
+        );
+        // Moins que les frais : rien à créditer, oublié plus tard, jamais balayé.
+        assert_eq!(decide(&inv(0, false), 500_000, 1_001), Action::Wait);
+        let forget = 1_000 + FORGET_AFTER_SECS + 1;
+        assert_eq!(decide(&inv(0, false), 500_000, forget), Action::Forget);
+        assert_eq!(decide(&inv(0, false), 0, forget), Action::Forget);
+    }
+
+    #[test]
+    fn absurd_rates_are_refused() {
+        assert_eq!(sane_bps(40), Ok(40));
+        assert!(sane_bps(-5).is_err());
+        assert!(sane_bps(MAX_RATE_BPS + 1).is_err());
     }
 }
