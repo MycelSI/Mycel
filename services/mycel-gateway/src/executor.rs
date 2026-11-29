@@ -503,14 +503,37 @@ impl Executor {
         .clamp(FORCE_MIN_USD * NANO, BATCH_MAX_USD * NANO);
         let usdc = nano(self.stable_balance(Method::EthereumUsdc).await?);
         if usdc < want {
-            return Err(format!(
-                "pas assez d'USDC sur le portefeuille chaud : {} pour {}",
-                usd_str(usdc),
-                usd_str(want)
+            // Pas assez d'USDC : on ramène d'abord l'USDG de Robinhood Chain par Across (2 %
+            // de plus pour couvrir les frais du pont), puis il faudra relancer la conversion.
+            let usdg = nano(self.stable_balance(Method::RobinhoodUsdg).await?);
+            let missing = (want - usdc) * 102 / 100;
+            let bridge = missing.min(usdg);
+            if usdc + bridge < want {
+                return Err(format!(
+                    "pas assez de fonds sur le portefeuille chaud pour {} (USDC {}, USDG {})",
+                    usd_str(want),
+                    usd_str(usdc),
+                    usd_str(usdg)
+                ));
+            }
+            self.bridge_usdg(bridge).await?;
+            return Ok(format!(
+                "pont lancé : {} d'USDG vers l'USDC Ethereum (Across, quelques minutes) ; \
+                 relancer ensuite la conversion",
+                usd_str(bridge)
             ));
         }
         self.open_tao_intent(want).await?;
-        Ok(usd_str(want))
+        Ok(format!("{} convertis en TAO", usd_str(want)))
+    }
+
+    /// Balayage forcé (admin) : termine le délai de grâce des dépôts dont le devis a expiré,
+    /// puis balaie tout de suite au lieu d'attendre 24 h.
+    pub async fn sweep_now(&self) -> R<usize> {
+        let _busy = self.busy.lock().await;
+        let n = self.ledger.end_grace(invoices::unix_now());
+        self.sweep().await?;
+        Ok(n)
     }
 
     async fn bridge_usdg(&self, amount: i64) -> R<()> {

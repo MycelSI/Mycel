@@ -592,6 +592,20 @@ impl Ledger {
         }
     }
 
+    /// Termine tout de suite le délai de grâce des dépôts crédités dont le devis a expiré avant
+    /// `now` (balayage forcé par l'admin). Un complément envoyé plus tard à ces adresses ne sera
+    /// plus crédité. Renvoie le nombre de dépôts concernés.
+    pub fn end_grace(&self, now: u64) -> usize {
+        self.db.lock().ok().map_or(0, |db| {
+            db.execute(
+                "UPDATE invoices SET status = ?1, account = NULL
+                 WHERE status = ?2 AND expires_at < ?3",
+                params![INVOICE_SWEEPABLE, INVOICE_GRACE, now as i64],
+            )
+            .unwrap_or(0)
+        })
+    }
+
     /// Oublie un devis jamais payé.
     pub fn forget_invoice(&self, id: &[u8; 16]) {
         if let Ok(db) = self.db.lock() {
@@ -1007,6 +1021,22 @@ mod tests {
             1,
         );
         assert_eq!(l.counter(TO_CONVERT), 61 * NANO);
+    }
+
+    #[test]
+    fn grace_can_be_ended_early_for_expired_quotes() {
+        let l = Ledger::in_memory();
+        let id = account_id("jeton");
+        l.create_invoice(&[1; 16], &[0; 32], "ethereum:usdc", &id, 1, NANO, 0, 100)
+            .unwrap();
+        l.create_invoice(&[2; 16], &[0; 32], "ethereum:usdc", &id, 1, NANO, 0, 900)
+            .unwrap();
+        l.credit_invoice(&[1; 16], NANO).unwrap();
+        l.credit_invoice(&[2; 16], NANO).unwrap();
+        // Seul le devis expiré (100 < 500) sort du délai de grâce.
+        assert_eq!(l.end_grace(500), 1);
+        assert_eq!(l.credited_invoices("ethereum:usdc").len(), 1);
+        assert_eq!(l.pending_invoices("ethereum:usdc").len(), 1);
     }
 
     #[test]

@@ -21,6 +21,7 @@
 //! - `GET  /mycel/deposit/quote/{id}`            état d'un dépôt par adresse unique
 //! - `GET  /mycel/admin/treasury`                trésorerie : historique, part Chutes due (admin)
 //! - `POST /mycel/admin/treasury/convert`        convertit tout de suite en TAO (admin, `{"usd": 11}`)
+//! - `POST /mycel/admin/treasury/sweep`          balaie les dépôts expirés sans attendre 24 h (admin)
 //!
 //! Chaque requête est débitée du compte présenté (voir [`billing`]). Sans solde, rien n'est
 //! envoyé ; si le solde s'épuise pendant la réponse, le flux est coupé. À la fin de chaque
@@ -645,6 +646,28 @@ struct ConvertRequest {
     usd: Option<f64>,
 }
 
+/// Balayage forcé des dépôts dont le devis a expiré, sans attendre la fin du délai de grâce.
+async fn admin_treasury_sweep(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    authorize_admin(&state, &headers)?;
+    let ex = state
+        .treasury
+        .as_ref()
+        .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "exécuteur arrêté"))?;
+    let n = ex
+        .sweep_now()
+        .await
+        .map_err(|m| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, m))?;
+    Ok(Json(serde_json::json!({
+        "grace_ended": n,
+        "dry_run": ex.cfg.dry_run,
+        "log": state.ledger.treasury_log(5),
+    }))
+    .into_response())
+}
+
 /// Conversion forcée d'USDC en TAO, sans attendre un lot (admin).
 async fn admin_treasury_convert(
     State(state): State<Shared>,
@@ -1125,6 +1148,7 @@ fn app(state: Shared) -> Router {
         .route("/mycel/admin/epochs", get(admin_epochs))
         .route("/mycel/admin/treasury", get(admin_treasury))
         .route("/mycel/admin/treasury/convert", post(admin_treasury_convert))
+        .route("/mycel/admin/treasury/sweep", post(admin_treasury_sweep))
         .route("/mycel/deposit/info", get(deposit_info))
         .route("/mycel/deposit/evm", post(deposit_evm))
         .route("/mycel/deposit/quote", post(deposit_quote))
