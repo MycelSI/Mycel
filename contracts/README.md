@@ -19,6 +19,29 @@ l'adresse avant qu'elle n'existe sur la blockchain.
 Déploiement prévu : Ethereum (USDC) et Robinhood Chain (USDG). Les adresses de fabrique vont dans
 `MYCEL_DEPOSIT_FACTORY_ETHEREUM` et `MYCEL_DEPOSIT_FACTORY_ROBINHOOD`.
 
+## `MycelAutoRefill.sol` : recharge automatique (option)
+
+Pour qui veut que son solde se recharge seul, sans signer à chaque fois. L'utilisateur fixe ses
+règles (`setRule` : jeton, montant par recharge, plafond par période, délai minimal) et autorise le
+contrat à dépenser son USDC. Sous son seuil, l'opérateur de Mycel déclenche `pull`.
+
+- **Les fonds ne vont qu'à une adresse de dépôt de la fabrique** (`factory.addressOf(salt)`),
+  jamais ailleurs : la recharge suit ensuite le parcours habituel (crédit, puis balayage).
+- **Les limites tiennent même si la clé de l'opérateur est volée** : jamais plus que `maxPerPull`
+  par recharge, `periodCap` par période (au moins un jour), ni plus d'une recharge par
+  `minInterval` (au moins une heure). Baisser ses limites ne rouvre pas de crédit.
+- **L'utilisateur arrête tout quand il veut** : `revoke`, ou en retirant l'autorisation du jeton.
+- Pas de propriétaire, pas de mise à jour, pas de pause.
+- **Vie privée** : la règle est publique sur la blockchain (on voit que ce wallet utilise la
+  recharge automatique de Mycel). C'est pourquoi l'option est facultative ; par défaut, l'app
+  propose une recharge en un clic.
+
+Déploiement (Ethereum), avec l'opérateur = portefeuille chaud et la fabrique Ethereum :
+
+```sh
+forge create src/MycelAutoRefill.sol:MycelAutoRefill --broadcast --interactive   --rpc-url https://ethereum-rpc.publicnode.com   --constructor-args 0x47Fb2cb81c3090D3A08414da3086558ad1750370 0x3cE605EA8eabE89df55113A040A7Dd1A779a115A
+```
+
 ## Déployer (toi, depuis ton PC)
 
 Le collecteur est le **portefeuille chaud** (`0x47Fb…0370`). Le déploiement coûte quelques centimes de

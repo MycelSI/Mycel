@@ -111,13 +111,11 @@ contract MycelDepositTest is Test {
     function test_addressVector() public pure {
         address factoryAddr = 0x1111111111111111111111111111111111111111;
         address impl = 0x2222222222222222222222222222222222222222;
-        bytes memory code = abi.encodePacked(
-            hex"3d602d80600a3d3981f3363d3d373d3d3d363d73", impl, hex"5af43d82803e903d91602b57fd5bf3"
-        );
+        bytes memory code =
+            abi.encodePacked(hex"3d602d80600a3d3981f3363d3d373d3d3d363d73", impl, hex"5af43d82803e903d91602b57fd5bf3");
         bytes32 salt = bytes32(uint256(0xabc));
-        address got = address(
-            uint160(uint256(keccak256(abi.encodePacked(bytes1(0xff), factoryAddr, salt, keccak256(code)))))
-        );
+        address got =
+            address(uint160(uint256(keccak256(abi.encodePacked(bytes1(0xff), factoryAddr, salt, keccak256(code))))));
         // Même valeur que la passerelle, vérifiée aussi avec le keccak d'un nœud Ethereum.
         assertEq(got, 0xd4e5293552fa161181afe657C9F3d3597938F2D2);
     }

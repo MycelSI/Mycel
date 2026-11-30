@@ -32,8 +32,7 @@ contract MycelDepositWallet {
         amount = IERC20(token).balanceOf(address(this));
         if (amount != 0) {
             // Appel bas niveau : accepte les jetons qui ne renvoient rien, refuse un `false`.
-            (bool ok, bytes memory ret) =
-                token.call(abi.encodeCall(IERC20.transfer, (collector, amount)));
+            (bool ok, bytes memory ret) = token.call(abi.encodeCall(IERC20.transfer, (collector, amount)));
             if (!ok || (ret.length != 0 && !abi.decode(ret, (bool)))) revert TransferFailed();
         }
         emit Flushed(token, amount);
@@ -69,9 +68,7 @@ contract MycelDepositFactory {
     /// @notice Code de création d'un clone EIP-1167 de l'implémentation (55 octets).
     function cloneCode() public view returns (bytes memory) {
         return abi.encodePacked(
-            hex"3d602d80600a3d3981f3363d3d373d3d3d363d73",
-            implementation,
-            hex"5af43d82803e903d91602b57fd5bf3"
+            hex"3d602d80600a3d3981f3363d3d373d3d3d363d73", implementation, hex"5af43d82803e903d91602b57fd5bf3"
         );
     }
 
