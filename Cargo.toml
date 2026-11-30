@@ -10,7 +10,7 @@ publish = false
 repository = "https://github.com/MycelSI/Mycel"
 
 [workspace.dependencies]
-mycel-core = { path = "crates/mycel-core" }
+mycel-core = { path = "crates/mycel-core", default-features = false }
 mycel-credits = { path = "crates/mycel-credits" }
 clap = { version = "4", features = ["derive"] }
 

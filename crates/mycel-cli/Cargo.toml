@@ -12,7 +12,7 @@ name = "mycel"
 path = "src/main.rs"
 
 [dependencies]
-mycel-core.workspace = true
+mycel-core = { workspace = true, features = ["wallet"] }
 clap.workspace = true
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
 anyhow = "1.0.105"
