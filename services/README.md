@@ -19,11 +19,11 @@ ni corps de requête.
 - À la fin de chaque réponse, le solde restant est annoncé en clair (`mycel_balance`),
   avec un drapeau `low` sous `MYCEL_LOW_BALANCE_USD` : c'est l'alerte de solde bas,
   affichée par l'application (pas d'email, puisqu'il n'y a pas de compte).
-- Dépôts en USDC (Base), USDG et ETH (Ethereum) : le client paie la trésorerie, puis
-  réclame le dépôt (`POST /mycel/deposit/evm`) avec le hash de la transaction, signé par
-  l'adresse qui a payé. La passerelle relit tout sur la blockchain (confirmations,
-  destinataire, montant, signataire) avant de créditer, une seule fois par transaction.
-  L'ETH est converti au prix Chainlink, moins 1 %.
+- Dépôts par adresse unique : USDC (Ethereum), USDG (Robinhood Chain), et ZEC ou XMR par
+  un échange qui livre de l'USDC. Le client demande un devis (`POST /mycel/deposit/quote`),
+  paie le montant exact à l'adresse neuve, et le crédit arrive après les confirmations.
+  Pas de signature : le paiement peut venir de n'importe quel portefeuille ou plateforme.
+  `GET /mycel/deposit/info` liste les moyens disponibles et les limites.
 - Stock de nonces partagé entre clients, limites de débit Chutes respectées.
 - Chemins et en-têtes en liste blanche : ce n'est pas un proxy ouvert.
 
@@ -36,8 +36,7 @@ Variables d'environnement (dans `.env` à la racine) :
 | `MYCEL_ADMIN_TOKEN` | facultatif : ouvre les points d'entrée d'admin, 32 caractères minimum |
 | `MYCEL_DATA_DIR` | dossier de la base des soldes (SQLite), `/data` dans Docker |
 | `MYCEL_LOW_BALANCE_USD` | seuil de l'alerte de solde bas, 1 $ par défaut |
-| `MYCEL_TREASURY_EVM` | facultatif : adresse qui reçoit les dépôts (sans elle, dépôts désactivés) |
-| `MYCEL_RPC_BASE`, `MYCEL_RPC_ETHEREUM` | nœuds RPC, publicnode par défaut |
+| `MYCEL_RPC_ETHEREUM` | nœud RPC Ethereum, publicnode par défaut |
 | `MYCEL_GATEWAY_ADDR` | adresse d'écoute, `0.0.0.0:8080` par défaut |
 
 Créditer un compte de test (en attendant les dépôts) :

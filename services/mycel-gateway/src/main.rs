@@ -15,8 +15,7 @@
 //! - `GET  /mycel/admin/reconciliation`          rapprochement avec Chutes (MYCEL_ADMIN_TOKEN)
 //! - `POST /mycel/admin/credit`                  crédite un compte (MYCEL_ADMIN_TOKEN)
 //! - `GET  /mycel/admin/epochs`                  cumuls par jour : chiffre, Chutes, Mycel, mineurs
-//! - `GET  /mycel/deposit/info`                  adresse de trésorerie et moyens de paiement
-//! - `POST /mycel/deposit/evm`                   réclame un dépôt (USDC Base, USDG ou ETH Ethereum)
+//! - `GET  /mycel/deposit/info`                  moyens de paiement acceptés et limites (public)
 //! - `POST /mycel/deposit/quote`                 devis : montant à envoyer à une adresse unique
 //! - `GET  /mycel/deposit/quote/{id}`            état d'un dépôt par adresse unique
 //! - `GET  /mycel/admin/treasury`                trésorerie : historique, part Chutes due (admin)
@@ -29,7 +28,6 @@
 //! `low` sous le seuil : c'est l'alerte de solde bas, et le signal de la recharge automatique.
 
 mod billing;
-mod deposits;
 mod executor;
 mod invoices;
 mod reconcile;
@@ -103,8 +101,6 @@ struct Config {
     data_dir: PathBuf,
     /// Seuil de l'alerte de solde bas, en nano-dollars.
     low_balance: i64,
-    /// Dépôts EVM, si une adresse de trésorerie est configurée.
-    deposits: Option<deposits::Config>,
     /// Jeton d'administration, facultatif. Sans lui, les points d'entrée d'admin sont fermés.
     admin_token: Option<String>,
     addr: SocketAddr,
@@ -134,7 +130,6 @@ impl Config {
             return Err("MYCEL_LOW_BALANCE_USD : nombre positif attendu".into());
         }
         let low_balance = (low_balance_usd * billing::NANO as f64) as i64;
-        let deposits = deposits::Config::from_env()?;
         let addr = crate::env_set("MYCEL_GATEWAY_ADDR")
             .unwrap_or_else(|| "0.0.0.0:8080".into())
             .parse()
@@ -151,7 +146,6 @@ impl Config {
             tokens,
             data_dir,
             low_balance,
-            deposits,
             admin_token,
             addr,
         })
@@ -463,74 +457,46 @@ async fn admin_credit(
     Ok(Json(serde_json::json!({ "balance_usd": billing::nano_to_usd(balance) })).into_response())
 }
 
-fn deposits_cfg(state: &AppState) -> Result<&deposits::Config, ApiError> {
-    state.cfg.deposits.as_ref().ok_or_else(|| {
+/// Moyens de paiement acceptés et limites. Public : rien de personnel. Les adresses de dépôt
+/// sont créées à la demande, une par devis (`POST /mycel/deposit/quote`).
+async fn deposit_info(State(state): State<Shared>) -> Result<Response, ApiError> {
+    let cfg = state.invoices.as_ref().ok_or_else(|| {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
-            "dépôts désactivés (MYCEL_TREASURY_EVM absent)",
+            "dépôts désactivés (MYCEL_DEPOSIT_FACTORY_* absent)",
         )
-    })
-}
-
-/// Adresse de trésorerie et moyens de paiement acceptés. Public : rien de personnel.
-async fn deposit_info(State(state): State<Shared>) -> Result<Response, ApiError> {
-    Ok(Json(deposits::info(deposits_cfg(&state)?)).into_response())
-}
-
-#[derive(Deserialize)]
-struct EvmClaim {
-    chain: deposits::Chain,
-    tx_hash: String,
-    /// `personal_sign` de [`deposits::claim_message`] par l'adresse qui a payé.
-    signature: String,
-}
-
-/// Réclame un dépôt : la transaction est relue sur la blockchain avant tout crédit.
-async fn deposit_evm(
-    State(state): State<Shared>,
-    headers: HeaderMap,
-    Json(claim): Json<EvmClaim>,
-) -> Result<Response, ApiError> {
-    let account = authorize(&state, &headers)?;
-    let cfg = deposits_cfg(&state)?;
-    let amount = deposits::verify_claim(
-        &state.http,
-        cfg,
-        claim.chain,
-        &claim.tx_hash,
-        &claim.signature,
-        &account,
-    )
-    .await
-    .map_err(|e| match e {
-        deposits::ClaimError::Invalid(m) => ApiError::new(StatusCode::BAD_REQUEST, m),
-        deposits::ClaimError::Rejected(m) => ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, m),
-        deposits::ClaimError::TooSmall => ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            format!(
-                "dépôt inférieur au minimum ({} $)",
-                deposits::MIN_DEPOSIT_USD
-            ),
-        ),
-        deposits::ClaimError::Pending {
-            confirmations,
-            required,
-        } => ApiError {
-            status: StatusCode::ACCEPTED,
-            message: format!("en attente de confirmations ({confirmations}/{required})"),
-            retry_after: Some(Duration::from_secs(15)),
-        },
-        deposits::ClaimError::Rpc => ApiError::new(StatusCode::BAD_GATEWAY, "nœud injoignable"),
     })?;
-    let id = deposits::deposit_id(claim.chain, &claim.tx_hash);
-    let balance = state
-        .ledger
-        .credit_deposit(&id, &account, amount)
-        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "base des soldes"))?
-        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "dépôt déjà crédité"))?;
+    let mut methods: Vec<serde_json::Value> = cfg
+        .chains
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "method": c.method.id(),
+                "chain_id": c.method.chain_id(),
+                "token": c.method.token(),
+                "symbol": c.method.symbol(),
+                "quote_ttl_secs": invoices::QUOTE_TTL_SECS,
+            })
+        })
+        .collect();
+    // ZEC et XMR passent par un échange qui livre de l'USDC Ethereum à l'adresse du devis.
+    if cfg.chain(invoices::Method::EthereumUsdc).is_some() {
+        for a in [swaps::Asset::Zec, swaps::Asset::Xmr] {
+            if state.swaps.available(a) {
+                methods.push(serde_json::json!({
+                    "method": a,
+                    "symbol": a.symbol(),
+                    "via": "échange vers USDC Ethereum",
+                    "max_swap_fee_share": swaps::MAX_SWAP_FEE_SHARE,
+                    "quote_ttl_secs": swaps::SWAP_QUOTE_TTL_SECS,
+                }));
+            }
+        }
+    }
     Ok(Json(serde_json::json!({
-        "credited_usd": billing::nano_to_usd(amount),
-        "balance_usd": billing::nano_to_usd(balance),
+        "methods": methods,
+        "min_credit_usd": invoices::MIN_CREDIT_USD,
+        "max_credit_usd": invoices::MAX_CREDIT_USD,
     }))
     .into_response())
 }
@@ -1214,7 +1180,6 @@ fn app(state: Shared) -> Router {
         )
         .route("/mycel/admin/treasury/sweep", post(admin_treasury_sweep))
         .route("/mycel/deposit/info", get(deposit_info))
-        .route("/mycel/deposit/evm", post(deposit_evm))
         .route("/mycel/deposit/quote", post(deposit_quote))
         .route("/mycel/deposit/quote/{id}", get(deposit_quote_status))
         .route("/e2e/invoke", post(invoke))
