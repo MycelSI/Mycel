@@ -1,5 +1,5 @@
 import Thread from '../components/Thread'
-import { APP_URL } from '../components/Nav'
+import { APP_URL, GitHubMark, GITHUB_URL } from '../components/Nav'
 import { SeenTable, splitId, tags, usd, useModels } from '../components/parts'
 import { ModelLogo, modelHref } from '../lib/models'
 import { Link, useTitle } from '../router'
@@ -40,14 +40,17 @@ function Hero() {
           >
             Open the app
           </a>
-          <Link
-            href="/#follow"
-            className="rounded-full border border-rule px-6 py-3 text-[15px] text-mute transition hover:border-slate hover:text-ink"
+          <a
+            href={GITHUB_URL}
+            rel="noreferrer"
+            className="flex items-center gap-2.5 rounded-full border border-rule px-6 py-3 text-[15px] text-mute transition hover:border-slate hover:text-ink"
           >
-            Follow a message
-          </Link>
+            <GitHubMark /> View the code
+          </a>
         </div>
-        <p className="mt-5 text-[13px] text-faint">No email. No password. Pay in USDC, Zcash or Monero.</p>
+        <p className="mt-5 text-[13px] text-faint">
+          Open source: every line that touches your messages is verifiable on GitHub.
+        </p>
       </div>
     </section>
   )
