@@ -59,6 +59,8 @@ services:
       - "443:443/udp"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # Landing et application web, construites sur le PC (voir README).
+      - ./www:/srv:ro
       - caddy_data:/data
       - caddy_config:/config
     read_only: true

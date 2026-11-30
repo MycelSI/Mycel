@@ -55,6 +55,21 @@ cargo run -p mycel-cli -- chat Qwen/Qwen3.6-27B-TEE "Bonjour"
 
 Caddy obtient le certificat tout seul au premier démarrage.
 
+## Sites statiques (landing et application)
+Caddy sert trois adresses : `mycels.xyz` (landing), `app.mycels.xyz` (application) et
+`api.mycels.xyz` (passerelle). Les deux sites sont construits sur le PC puis copiés dans
+`/opt/mycel/www/landing` et `/opt/mycel/www/app` :
+```sh
+cd apps/landing && npm ci && npm run build
+tar czf - -C dist . | ssh mycel-vps "rm -rf /tmp/landing && mkdir /tmp/landing && tar xzf - -C /tmp/landing"
+ssh -t mycel-vps "sudo sh -c 'rm -rf /opt/mycel/www/landing && mv /tmp/landing /opt/mycel/www/landing && chmod -R a+rX /opt/mycel/www'"
+```
+Lancement de tout (Caddy + passerelle, qui garde aussi son port local 127.0.0.1:8080 pour
+l'admin) :
+```sh
+ssh -t mycel-vps "sudo sh -c 'cd /opt/mycel && docker compose -f compose.yaml -f compose.tunnel.yaml up -d'"
+```
+
 ## Mettre à jour
 Refais l'étape 2, puis relance la même commande qu'à l'étape 4a ou 4b.
 
