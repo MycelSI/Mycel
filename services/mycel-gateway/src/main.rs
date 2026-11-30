@@ -959,16 +959,49 @@ async fn admin_epochs(
 }
 
 /// Relaie une réponse amont telle quelle (statut + type de contenu + corps).
+/// Erreur de Chutes, renvoyée au client **sans son contenu** : le message de Chutes parle du
+/// compte Chutes de Mycel (solde, identifiants, état interne), pas de l'utilisateur. Un problème
+/// de ce compte (402, 401, 403) devient « service indisponible » : jamais un faux « solde
+/// insuffisant » qui ferait croire à l'utilisateur que c'est le sien.
 async fn passthrough(resp: reqwest::Response) -> Result<Response, ApiError> {
-    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    let content_type = resp.headers().get(header::CONTENT_TYPE).cloned();
-    let body = resp.bytes().await?;
-    let mut out = Response::new(Body::from(body));
-    *out.status_mut() = status;
-    if let Some(ct) = content_type {
-        out.headers_mut().insert(header::CONTENT_TYPE, ct);
+    let code = resp.status().as_u16();
+    let retry_after = resp
+        .headers()
+        .get(header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|s| Duration::from_secs(s.min(600)));
+    let (status, message) = upstream_error(code);
+    Err(ApiError {
+        status,
+        message: message.into(),
+        retry_after,
+    })
+}
+
+fn upstream_error(code: u16) -> (StatusCode, &'static str) {
+    match code {
+        401..=403 => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service momentanément indisponible",
+        ),
+        404 => (
+            StatusCode::NOT_FOUND,
+            "introuvable chez le fournisseur de calcul",
+        ),
+        429 => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "fournisseur de calcul saturé, réessayer",
+        ),
+        400..=499 => (
+            StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
+            "requête refusée par le fournisseur de calcul",
+        ),
+        _ => (
+            StatusCode::BAD_GATEWAY,
+            "fournisseur de calcul indisponible",
+        ),
     }
-    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1754,6 +1787,17 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upstream_errors_never_look_like_the_users_balance() {
+        // Le compte Chutes de Mycel à sec (402) ne doit pas déclencher la recharge du client.
+        assert_eq!(upstream_error(402).0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(upstream_error(401).0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(upstream_error(429).0, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(upstream_error(409).0, StatusCode::CONFLICT);
+        assert_eq!(upstream_error(500).0, StatusCode::BAD_GATEWAY);
+        assert_eq!(upstream_error(503).0, StatusCode::BAD_GATEWAY);
+    }
 
     #[test]
     fn uuid_validation() {

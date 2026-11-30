@@ -32,6 +32,8 @@
 		Referrer-Policy no-referrer
 		Permissions-Policy "camera=(), microphone=(), geolocation=(), interest-cohort=()"
 		-Server
+		-Via
+		defer
 	}
 }
 
@@ -75,12 +77,18 @@ api.{$MYCEL_DOMAIN} {
 	import security
 	encode zstd gzip
 
-	reverse_proxy gateway:8080 {
-		# On ne transmet pas l'IP du client à la passerelle : elle n'en a pas besoin.
-		header_up -X-Forwarded-For
-		header_up -X-Real-IP
-		header_up -Forwarded
-		# Réponses en streaming envoyées immédiatement.
-		flush_interval -1
+	# Pages d'admin : jamais depuis Internet. On y accède par le tunnel SSH (127.0.0.1:8080).
+	handle /mycel/admin/* {
+		respond 404
+	}
+	handle {
+		reverse_proxy gateway:8080 {
+			# On ne transmet pas l'IP du client à la passerelle : elle n'en a pas besoin.
+			header_up -X-Forwarded-For
+			header_up -X-Real-IP
+			header_up -Forwarded
+			# Réponses en streaming envoyées immédiatement.
+			flush_interval -1
+		}
 	}
 }

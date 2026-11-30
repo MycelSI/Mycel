@@ -1,8 +1,18 @@
 import { useEffect, useState } from 'react'
 import { Link } from '../router'
-import { groups, Logo } from './Nav'
+import { GitHubMark, GITHUB_URL, groups, Logo } from './Nav'
 
 export const API_URL = 'https://api.mycels.xyz'
+export const X_URL = 'https://x.com/Mycelsi'
+
+/** Logo X, dessiné ici : aucune ressource n'est chargée depuis X. */
+export function XMark({ size = 14 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true" fill="currentColor">
+      <path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z" />
+    </svg>
+  )
+}
 
 export type Model = {
   id: string
@@ -132,8 +142,30 @@ export function Footer() {
           </div>
         ))}
       </div>
-      <div className="mx-auto max-w-[1400px] px-6 pb-10 font-mono text-[12px] text-faint lg:px-10">
-        © 2026 Mycel · No analytics, no cookies, no third-party scripts on this site.
+      <div className="mx-auto flex max-w-[1400px] flex-wrap items-center justify-between gap-4 px-6 pb-10 lg:px-10">
+        <span className="font-mono text-[12px] text-faint">
+          © 2026 Mycel · No analytics, no cookies, no third-party scripts on this site.
+        </span>
+        <span className="flex items-center gap-2">
+          <a
+            href={X_URL}
+            rel="noreferrer"
+            aria-label="Mycel on X"
+            title="Mycel on X"
+            className="flex items-center gap-2 rounded-full border border-rule px-4 py-2 text-[13px] text-mute transition hover:border-slate hover:text-ink"
+          >
+            <XMark /> @Mycelsi
+          </a>
+          <a
+            href={GITHUB_URL}
+            rel="noreferrer"
+            aria-label="Source code on GitHub"
+            title="Source code on GitHub"
+            className="flex items-center gap-2 rounded-full border border-rule px-4 py-2 text-[13px] text-mute transition hover:border-slate hover:text-ink"
+          >
+            <GitHubMark size={15} /> GitHub
+          </a>
+        </span>
       </div>
     </footer>
   )
