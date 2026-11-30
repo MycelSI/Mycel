@@ -244,6 +244,28 @@ pub const MAX_EXPIRED_WATCHED: i64 = 20_000;
 
 /// Compteur : part Chutes des dépôts et de l'usage, pas encore convertie en TAO.
 pub const TO_CONVERT: &str = "to_convert";
+/// Compteur : crédits anonymes retirés et pas encore déposés (dus aux utilisateurs).
+pub const CREDITS_OUTSTANDING: &str = "credits_outstanding";
+/// Durée pendant laquelle un retrait de crédits peut être rejoué (réponse perdue).
+pub const ISSUE_REPLAY_SECS: u64 = 24 * 3600;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum IssueError {
+    UnknownAccount,
+    InsufficientBalance,
+    /// Identifiant de retrait déjà utilisé par un autre compte, ou montant nul.
+    Invalid,
+    Signing(String),
+    Internal,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RedeemError {
+    /// Le jeton à cette position a déjà été dépensé.
+    AlreadySpent(usize),
+    Internal,
+}
+
 /// Compteur : TAO arrivé (en gwei) pas encore rapproché d'une conversion en cours.
 pub const TAO_ARRIVED: &str = "tao_arrived_gwei";
 
@@ -299,6 +321,17 @@ impl Ledger {
                  amount  TEXT NOT NULL,
                  tx      TEXT,
                  note    TEXT
+             );
+             -- Crédits anonymes : empreintes des jetons dépensés (jamais le jeton lui-même), et
+             -- réponses des retraits récents (pour rejouer une réponse perdue).
+             CREATE TABLE IF NOT EXISTS credit_spent (
+                 id BLOB PRIMARY KEY
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS credit_issues (
+                 request_id BLOB PRIMARY KEY,
+                 account    BLOB NOT NULL,
+                 response   TEXT NOT NULL,
+                 at         INTEGER NOT NULL
              );
              -- Conversions en TAO envoyées mais pas encore livrées (TAO Intents, ChangeNOW).
              CREATE TABLE IF NOT EXISTS conversions (
@@ -683,10 +716,145 @@ impl Ledger {
 
     /// Somme des soldes positifs : l'argent que les utilisateurs peuvent encore dépenser.
     pub fn total_balances(&self) -> i64 {
-        self.accounts
+        let on_accounts: i64 = self
+            .accounts
             .lock()
             .map(|a| a.values().map(|x| x.balance.max(0)).sum())
-            .unwrap_or(0)
+            .unwrap_or(0);
+        // Les crédits anonymes en circulation sont encore dus : ils reviendront sur un compte.
+        on_accounts + self.counter(CREDITS_OUTSTANDING).max(0)
+    }
+
+    /// Crédits anonymes, retrait : débite `amount` du compte et enregistre la réponse signée
+    /// sous `request_id`. Le même `request_id` rejoué par le même compte renvoie la même réponse
+    /// sans débiter de nouveau (réponse perdue en route). `sign` n'est appelé qu'une fois les
+    /// fonds vérifiés ; il produit la réponse (signatures aveugles).
+    pub fn issue_credits(
+        &self,
+        id: &AccountId,
+        request_id: &[u8; 16],
+        amount: i64,
+        now: u64,
+        sign: impl FnOnce() -> Result<String, String>,
+    ) -> Result<String, IssueError> {
+        if amount <= 0 {
+            return Err(IssueError::Invalid);
+        }
+        if let Some((owner, response)) =
+            self.issued(request_id).map_err(|_| IssueError::Internal)?
+        {
+            return if owner.as_slice() == id.as_slice() {
+                Ok(response)
+            } else {
+                Err(IssueError::Invalid)
+            };
+        }
+        // Vérification rapide avant de signer (la signature coûte du calcul).
+        match self.balance(id) {
+            Some((_, available)) if available >= amount => {}
+            Some(_) => return Err(IssueError::InsufficientBalance),
+            None => return Err(IssueError::UnknownAccount),
+        }
+        let response = sign().map_err(IssueError::Signing)?;
+        let mut accounts = self.accounts.lock().map_err(|_| IssueError::Internal)?;
+        let acc = accounts.get_mut(id).ok_or(IssueError::UnknownAccount)?;
+        // Re-vérifié sous le verrou : un flux a pu réserver entre-temps.
+        if acc.balance - acc.held < amount {
+            return Err(IssueError::InsufficientBalance);
+        }
+        let balance = acc.balance - amount;
+        let mut db = self.db.lock().map_err(|_| IssueError::Internal)?;
+        let tx = db.transaction().map_err(|_| IssueError::Internal)?;
+        let done = (|| -> rusqlite::Result<bool> {
+            // Les réponses gardées ne servent qu'à rejouer un retrait récent.
+            tx.execute(
+                "DELETE FROM credit_issues WHERE at < ?1",
+                params![now.saturating_sub(ISSUE_REPLAY_SECS) as i64],
+            )?;
+            let fresh = tx.execute(
+                "INSERT OR IGNORE INTO credit_issues (request_id, account, response, at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![request_id.as_slice(), id.as_slice(), response, now as i64],
+            )? == 1;
+            if !fresh {
+                return Ok(false);
+            }
+            tx.execute(
+                "UPDATE accounts SET balance = ?2 WHERE id = ?1",
+                params![id.as_slice(), balance],
+            )?;
+            tx.execute(
+                "INSERT INTO counters (name, value) VALUES (?1, ?2)
+                 ON CONFLICT(name) DO UPDATE SET value = value + excluded.value",
+                params![CREDITS_OUTSTANDING, amount],
+            )?;
+            Ok(true)
+        })()
+        .map_err(|_| IssueError::Internal)?;
+        if !done {
+            // Même identifiant arrivé deux fois en même temps : on laisse la première passer.
+            return Err(IssueError::Invalid);
+        }
+        tx.commit().map_err(|_| IssueError::Internal)?;
+        acc.balance = balance;
+        Ok(response)
+    }
+
+    fn issued(&self, request_id: &[u8; 16]) -> rusqlite::Result<Option<(Vec<u8>, String)>> {
+        let db = self.db.lock().map_err(|_| poisoned())?;
+        match db.query_row(
+            "SELECT account, response FROM credit_issues WHERE request_id = ?1",
+            params![request_id.as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ) {
+            Ok(v) => Ok(Some(v)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Crédits anonymes, dépôt : note chaque jeton comme dépensé et crédite le compte (créé au
+    /// besoin), en une seule transaction. Un jeton déjà dépensé annule tout et renvoie sa
+    /// position. Renvoie le nouveau solde.
+    pub fn redeem_credits(
+        &self,
+        id: &AccountId,
+        spent: &[[u8; 32]],
+        amount: i64,
+    ) -> Result<i64, RedeemError> {
+        let mut accounts = self.accounts.lock().map_err(|_| RedeemError::Internal)?;
+        let current = accounts.get(id).map_or(0, |a| a.balance);
+        let balance = current.saturating_add(amount);
+        let mut db = self.db.lock().map_err(|_| RedeemError::Internal)?;
+        let tx = db.transaction().map_err(|_| RedeemError::Internal)?;
+        for (i, s) in spent.iter().enumerate() {
+            let fresh = tx
+                .execute(
+                    "INSERT OR IGNORE INTO credit_spent (id) VALUES (?1)",
+                    params![s.as_slice()],
+                )
+                .map_err(|_| RedeemError::Internal)?
+                == 1;
+            if !fresh {
+                // La transaction est annulée en sortant : aucun jeton n'est consommé.
+                return Err(RedeemError::AlreadySpent(i));
+            }
+        }
+        tx.execute(
+            "INSERT INTO accounts (id, balance) VALUES (?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET balance = excluded.balance",
+            params![id.as_slice(), balance],
+        )
+        .map_err(|_| RedeemError::Internal)?;
+        tx.execute(
+            "INSERT INTO counters (name, value) VALUES (?1, ?2)
+             ON CONFLICT(name) DO UPDATE SET value = value + excluded.value",
+            params![CREDITS_OUTSTANDING, -amount],
+        )
+        .map_err(|_| RedeemError::Internal)?;
+        tx.commit().map_err(|_| RedeemError::Internal)?;
+        accounts.entry(*id).or_default().balance = balance;
+        Ok(balance)
     }
 
     /// Ajoute une ligne à l'historique de trésorerie.
@@ -1156,6 +1324,56 @@ mod tests {
             l.create_invoice(&[7; 16], &[0; 32], "ethereum:usdc", &id, 1, 1, 0, exp)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn anonymous_credits_move_money_once() {
+        let l = Ledger::in_memory();
+        let payer = account_id("payeur-payeur-payeur-payeur-payeur");
+        let user = account_id("autre-compte-autre-compte-autre-co");
+        l.credit(&payer, 10 * NANO).unwrap();
+        let sign = || Ok::<_, String>("signatures".to_string());
+        // Retrait de 6 $ : le compte baisse, la somme reste due (en circulation).
+        let r = l
+            .issue_credits(&payer, &[1; 16], 6 * NANO, 1_000, sign)
+            .unwrap();
+        assert_eq!(r, "signatures");
+        assert_eq!(l.balance(&payer), Some((4 * NANO, 4 * NANO)));
+        assert_eq!(l.total_balances(), 10 * NANO);
+        // Rejoué (réponse perdue) : même réponse, pas de second débit, pas de nouvelle signature.
+        let again = l
+            .issue_credits(&payer, &[1; 16], 6 * NANO, 1_001, || {
+                panic!("signé deux fois")
+            })
+            .unwrap();
+        assert_eq!(again, "signatures");
+        assert_eq!(l.balance(&payer), Some((4 * NANO, 4 * NANO)));
+        // Le même identifiant présenté par un autre compte est refusé.
+        l.credit(&user, NANO).unwrap();
+        assert_eq!(
+            l.issue_credits(&user, &[1; 16], NANO, 1_002, sign),
+            Err(IssueError::Invalid)
+        );
+        // Pas assez de fonds.
+        assert_eq!(
+            l.issue_credits(&payer, &[2; 16], 5 * NANO, 1_003, sign),
+            Err(IssueError::InsufficientBalance)
+        );
+        // Dépôt sur un compte neuf : créé et crédité.
+        let fresh = account_id("compte-neuf-compte-neuf-compte-neu");
+        assert_eq!(
+            l.redeem_credits(&fresh, &[[7; 32], [8; 32]], 6 * NANO),
+            Ok(6 * NANO)
+        );
+        assert_eq!(l.counter(CREDITS_OUTSTANDING), 0);
+        // Un jeton déjà dépensé annule tout le dépôt.
+        assert_eq!(
+            l.redeem_credits(&fresh, &[[9; 32], [8; 32]], 2 * NANO),
+            Err(RedeemError::AlreadySpent(1))
+        );
+        assert_eq!(l.balance(&fresh), Some((6 * NANO, 6 * NANO)));
+        // [9; 32] n'a pas été consommé par le dépôt annulé.
+        assert_eq!(l.redeem_credits(&fresh, &[[9; 32]], NANO), Ok(7 * NANO));
     }
 
     #[test]

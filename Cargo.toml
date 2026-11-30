@@ -11,6 +11,7 @@ repository = "https://github.com/MycelSI/Mycel"
 
 [workspace.dependencies]
 mycel-core = { path = "crates/mycel-core" }
+mycel-credits = { path = "crates/mycel-credits" }
 clap = { version = "4", features = ["derive"] }
 
 [workspace.lints.rust]

@@ -1,6 +1,7 @@
 //! Cœur de Mycel : la logique partagée par la CLI, les services et les apps.
 
 pub mod chutes;
+pub use mycel_credits as credits;
 pub mod wallet;
 
 /// Version du cœur, tirée de `Cargo.toml`.

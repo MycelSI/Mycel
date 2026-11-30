@@ -24,6 +24,21 @@ ni corps de requête.
   paie le montant exact à l'adresse neuve, et le crédit arrive après les confirmations.
   Pas de signature : le paiement peut venir de n'importe quel portefeuille ou plateforme.
   `GET /mycel/deposit/info` liste les moyens disponibles et les limites.
+- **Crédits anonymes** (signatures aveugles RSA, RFC 9474) : le compte qui paie n'est pas
+  celui qui discute. On retire du solde en jetons (`POST /mycel/credits/issue`) : la
+  passerelle signe sans voir les jetons. On les dépose ensuite sur un compte neuf
+  (`POST /mycel/credits/redeem`), créé à ce moment-là : la passerelle vérifie les jetons et
+  note leur empreinte comme dépensée, sans pouvoir les relier au retrait. Valeurs en
+  puissances de 2 centimes, une clé par valeur. Les clés sont dans `credit-keys.txt`, à côté
+  de la base : **à sauvegarder avec elle** (perdues, les jetons en circulation ne valent plus
+  rien) et à ne jamais publier (elles permettent de fabriquer des crédits). Leur empreinte
+  (`GET /mycel/credits/keys`) est publiée, et le client refuse des clés différentes : la
+  passerelle ne peut pas donner une clé à part à quelqu'un pour reconnaître ses jetons.
+  Limites : la passerelle voit encore l'heure, le montant et l'adresse IP de chaque retrait
+  et de chaque dépôt. Pour que le lien ne se refasse pas par là, l'application devra déposer
+  plus tard et en montants ronds, et passer par Nym.
+- Un nouvel utilisateur n'a besoin que d'un jeton aléatoire qu'il tire lui-même : le compte
+  est créé par son premier crédit (dépôt payé ou jetons déposés).
 - Stock de nonces partagé entre clients, limites de débit Chutes respectées.
 - Chemins et en-têtes en liste blanche : ce n'est pas un proxy ouvert.
 

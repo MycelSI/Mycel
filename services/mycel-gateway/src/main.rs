@@ -16,6 +16,9 @@
 //! - `POST /mycel/admin/credit`                  crédite un compte (MYCEL_ADMIN_TOKEN)
 //! - `GET  /mycel/admin/epochs`                  cumuls par jour : chiffre, Chutes, Mycel, mineurs
 //! - `GET  /mycel/deposit/info`                  moyens de paiement acceptés et limites (public)
+//! - `GET  /mycel/credits/keys`                  clés des crédits anonymes et leur empreinte (public)
+//! - `POST /mycel/credits/issue`                 retire du solde en jetons signés à l'aveugle
+//! - `POST /mycel/credits/redeem`                dépose des jetons sur un compte (créé au besoin)
 //! - `POST /mycel/deposit/quote`                 devis : montant à envoyer à une adresse unique
 //! - `GET  /mycel/deposit/quote/{id}`            état d'un dépôt par adresse unique
 //! - `GET  /mycel/admin/treasury`                trésorerie : historique, part Chutes due (admin)
@@ -28,6 +31,7 @@
 //! `low` sous le seuil : c'est l'alerte de solde bas, et le signal de la recharge automatique.
 
 mod billing;
+mod credits;
 mod executor;
 mod invoices;
 mod reconcile;
@@ -262,6 +266,8 @@ struct AppState {
     swaps: swaps::Config,
     /// L'exécuteur de trésorerie, s'il tourne.
     treasury: Option<Arc<executor::Executor>>,
+    /// Clés des crédits anonymes.
+    credits: Arc<credits::Keys>,
     limits: std::sync::Mutex<HashMap<AccountId, Arc<TokenLimits>>>,
     ledger: Arc<Ledger>,
     prices: Arc<Prices>,
@@ -367,6 +373,22 @@ fn authorize(state: &AppState, headers: &HeaderMap) -> Result<AccountId, ApiErro
     if !state.ledger.exists(&account) {
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, "jeton invalide"));
     }
+    hit(&limits_of(state, &account)?.requests)?;
+    Ok(account)
+}
+
+/// Comme [`authorize`], mais le compte peut ne pas exister encore : il sera créé par son premier
+/// crédit (dépôt payé, jetons déposés). C'est ainsi qu'un nouvel utilisateur ouvre un compte,
+/// sans rien donner d'autre qu'un jeton aléatoire qu'il a tiré lui-même.
+fn authorize_any(state: &AppState, headers: &HeaderMap) -> Result<AccountId, ApiError> {
+    let presented = bearer(headers);
+    if !(32..=256).contains(&presented.len()) {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "jeton invalide (32 à 256 caractères)",
+        ));
+    }
+    let account = billing::account_id(presented);
     hit(&limits_of(state, &account)?.requests)?;
     Ok(account)
 }
@@ -501,6 +523,161 @@ async fn deposit_info(State(state): State<Shared>) -> Result<Response, ApiError>
     .into_response())
 }
 
+// ---------------------------------------------------------------------------
+// Crédits anonymes
+// ---------------------------------------------------------------------------
+
+/// Clés publiques des crédits anonymes, une par valeur, et l'empreinte du jeu. Le client
+/// compare l'empreinte à celle publiée : la même pour tout le monde.
+async fn credit_keys(State(state): State<Shared>) -> Response {
+    Json(serde_json::json!({
+        "keys": state.credits.infos,
+        "fingerprint": state.credits.fingerprint,
+        "max_tokens_per_request": mycel_credits::MAX_TOKENS_PER_REQUEST,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct IssueRequest {
+    /// 16 octets aléatoires en hex, tirés par le client : renvoyer la même demande après une
+    /// réponse perdue rend les mêmes signatures sans débiter deux fois.
+    request_id: String,
+    blinded: Vec<mycel_credits::BlindRequest>,
+}
+
+/// Retrait : débite le compte et signe à l'aveugle. La passerelle voit le montant, jamais les
+/// jetons qui en sortiront.
+async fn credit_issue(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<IssueRequest>,
+) -> Result<Response, ApiError> {
+    let account = authorize(&state, &headers)?;
+    let request_id: [u8; 16] = hex::decode(&req.request_id)
+        .ok()
+        .and_then(|v| v.try_into().ok())
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "request_id : 32 caractères hex"))?;
+    if req.blinded.is_empty() || req.blinded.len() > mycel_credits::MAX_TOKENS_PER_REQUEST {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "1 à {} jetons par retrait",
+                mycel_credits::MAX_TOKENS_PER_REQUEST
+            ),
+        ));
+    }
+    if let Some(b) = req
+        .blinded
+        .iter()
+        .find(|b| !mycel_credits::DENOMS_CENTS.contains(&b.d))
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("valeur inconnue : {}", b.d),
+        ));
+    }
+    let cents: u64 = req.blinded.iter().map(|b| b.d).sum();
+    let amount = cents as i64 * mycel_credits::NANO_PER_CENT;
+    let st = state.clone();
+    let blinded = req.blinded;
+    // La signature RSA prend du calcul : hors des fils de l'exécuteur asynchrone.
+    let res = tokio::task::spawn_blocking(move || {
+        st.ledger
+            .issue_credits(&account, &request_id, amount, invoices::unix_now(), || {
+                let sigs = blinded
+                    .iter()
+                    .map(|b| st.credits.secret.sign(b))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_string(&sigs).map_err(|e| e.to_string())
+            })
+    })
+    .await
+    .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "signature"))?;
+    let response = res.map_err(|e| match e {
+        billing::IssueError::UnknownAccount => {
+            ApiError::new(StatusCode::UNAUTHORIZED, "jeton invalide")
+        }
+        billing::IssueError::InsufficientBalance => {
+            ApiError::new(StatusCode::PAYMENT_REQUIRED, "solde insuffisant")
+        }
+        billing::IssueError::Invalid => ApiError::new(
+            StatusCode::CONFLICT,
+            "request_id déjà utilisé : en tirer un autre",
+        ),
+        billing::IssueError::Signing(m) => ApiError::new(StatusCode::BAD_REQUEST, m),
+        billing::IssueError::Internal => {
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "base des soldes")
+        }
+    })?;
+    let signatures: serde_json::Value = serde_json::from_str(&response).map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "réponse gardée illisible",
+        )
+    })?;
+    let balance = state.ledger.balance(&account).map_or(0, |b| b.0);
+    Ok(Json(serde_json::json!({
+        "signatures": signatures,
+        "balance_usd": billing::nano_to_usd(balance),
+    }))
+    .into_response())
+}
+
+#[derive(Deserialize)]
+struct RedeemRequest {
+    tokens: Vec<mycel_credits::Token>,
+}
+
+/// Dépôt de jetons sur le compte présenté, créé au besoin. Tout ou rien : un seul jeton refusé
+/// annule le dépôt, et sa position est donnée pour que le client le retire.
+async fn credit_redeem(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<RedeemRequest>,
+) -> Result<Response, ApiError> {
+    let account = authorize_any(&state, &headers)?;
+    if req.tokens.is_empty() || req.tokens.len() > mycel_credits::MAX_TOKENS_PER_REQUEST {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "1 à {} jetons par dépôt",
+                mycel_credits::MAX_TOKENS_PER_REQUEST
+            ),
+        ));
+    }
+    let spent = req
+        .tokens
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            state
+                .credits
+                .public
+                .verify(t)
+                .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("jeton {i} : {e}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let amount = mycel_credits::total_cents(&req.tokens) as i64 * mycel_credits::NANO_PER_CENT;
+    let balance = state
+        .ledger
+        .redeem_credits(&account, &spent, amount)
+        .map_err(|e| match e {
+            billing::RedeemError::AlreadySpent(i) => {
+                ApiError::new(StatusCode::CONFLICT, format!("jeton {i} déjà dépensé"))
+            }
+            billing::RedeemError::Internal => {
+                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "base des soldes")
+            }
+        })?;
+    Ok(Json(serde_json::json!({
+        "credited_usd": billing::nano_to_usd(amount),
+        "balance_usd": billing::nano_to_usd(balance),
+    }))
+    .into_response())
+}
+
 #[derive(Deserialize)]
 struct QuoteRequest {
     method: String,
@@ -516,7 +693,7 @@ async fn deposit_quote(
     headers: HeaderMap,
     Json(req): Json<QuoteRequest>,
 ) -> Result<Response, ApiError> {
-    let account = authorize(&state, &headers)?;
+    let account = authorize_any(&state, &headers)?;
     let cfg = state.invoices.as_ref().ok_or_else(|| {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -630,7 +807,7 @@ async fn deposit_quote_status(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let account = authorize(&state, &headers)?;
+    let account = authorize_any(&state, &headers)?;
     let id: [u8; 16] = hex::decode(&id)
         .ok()
         .and_then(|b| b.try_into().ok())
@@ -1180,6 +1357,9 @@ fn app(state: Shared) -> Router {
         )
         .route("/mycel/admin/treasury/sweep", post(admin_treasury_sweep))
         .route("/mycel/deposit/info", get(deposit_info))
+        .route("/mycel/credits/keys", get(credit_keys))
+        .route("/mycel/credits/issue", post(credit_issue))
+        .route("/mycel/credits/redeem", post(credit_redeem))
         .route("/mycel/deposit/quote", post(deposit_quote))
         .route("/mycel/deposit/quote/{id}", get(deposit_quote_status))
         .route("/e2e/invoke", post(invoke))
@@ -1254,6 +1434,20 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    // Clés des crédits anonymes : créées au premier démarrage (quelques secondes).
+    let data_dir = cfg.data_dir.clone();
+    let credit_keys =
+        match tokio::task::spawn_blocking(move || credits::Keys::load_or_create(&data_dir)).await {
+            Ok(Ok(k)) => Arc::new(k),
+            Ok(Err(e)) => {
+                eprintln!("clés des crédits anonymes : {e}");
+                std::process::exit(1);
+            }
+            Err(e) => {
+                eprintln!("clés des crédits anonymes : {e}");
+                std::process::exit(1);
+            }
+        };
     for t in &cfg.tokens {
         if let Err(e) = ledger.ensure(&billing::account_id(t)) {
             eprintln!("base des soldes : {e}");
@@ -1306,6 +1500,7 @@ async fn main() {
         rates: invoices::RateCache::default(),
         swaps: swaps::Config::from_env(),
         treasury,
+        credits: credit_keys,
         limits: std::sync::Mutex::new(HashMap::new()),
         ledger,
         prices,

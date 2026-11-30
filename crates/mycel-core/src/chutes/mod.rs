@@ -509,6 +509,80 @@ impl Client {
         Ok(serde_json::from_slice(&body)?)
     }
 
+    async fn post_json(
+        &self,
+        url: String,
+        bearer: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, Error> {
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(bearer)
+            .json(body)
+            .send()
+            .await?;
+        let status = resp.status();
+        let bytes = resp.bytes().await?;
+        if !status.is_success() {
+            return Err(Error::Api {
+                endpoint: url,
+                status: status.as_u16(),
+                body: String::from_utf8_lossy(&bytes).into_owned(),
+            });
+        }
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    /// Clés des crédits anonymes publiées par la passerelle, et leur empreinte (recalculée ici :
+    /// celle annoncée par la passerelle n'est pas crue sur parole).
+    pub async fn credit_keys(&self) -> Result<(mycel_credits::PublicKeys, String), Error> {
+        #[derive(Deserialize)]
+        struct Doc {
+            keys: Vec<mycel_credits::KeyInfo>,
+        }
+        let doc: Doc = self
+            .get_json(format!("{}/mycel/credits/keys", self.api_base))
+            .await?;
+        let keys = mycel_credits::PublicKeys::from_infos(&doc.keys)
+            .map_err(|e| Error::Other(format!("clés des crédits : {e}")))?;
+        let fp = keys
+            .fingerprint()
+            .map_err(|e| Error::Other(format!("clés des crédits : {e}")))?;
+        Ok((keys, fp))
+    }
+
+    /// Retrait de crédits anonymes : renvoie les signatures aveugles, dans l'ordre des demandes.
+    pub async fn credits_issue(
+        &self,
+        request_id: &str,
+        blinded: &[mycel_credits::BlindRequest],
+    ) -> Result<Vec<String>, Error> {
+        let v = self
+            .post_json(
+                format!("{}/mycel/credits/issue", self.api_base),
+                &self.token,
+                &serde_json::json!({ "request_id": request_id, "blinded": blinded }),
+            )
+            .await?;
+        serde_json::from_value(v["signatures"].clone()).map_err(Error::Json)
+    }
+
+    /// Dépôt de jetons sur le compte du jeton `bearer` (pas forcément celui de ce client : en
+    /// général un compte neuf, pour que rien ne relie les deux).
+    pub async fn credits_redeem(
+        &self,
+        bearer: &str,
+        tokens: &[mycel_credits::Token],
+    ) -> Result<serde_json::Value, Error> {
+        self.post_json(
+            format!("{}/mycel/credits/redeem", self.api_base),
+            bearer,
+            &serde_json::json!({ "tokens": tokens }),
+        )
+        .await
+    }
+
     /// État d'un dépôt (`pending` ou `credited`) et solde du compte.
     pub async fn deposit_quote_status(&self, invoice: &str) -> Result<serde_json::Value, Error> {
         if !(invoice.len() == 32 && invoice.bytes().all(|b| b.is_ascii_hexdigit())) {
