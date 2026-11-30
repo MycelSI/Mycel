@@ -82,7 +82,7 @@ const soon: [status: string, title: string, text: string][] = [
   ['Planned', 'Image generation', 'Prompts and pictures sealed the same way as text.'],
   ['Planned', 'Voice', 'Speech in and out, transcribed and spoken inside the enclave.'],
   ['Planned', 'Video', 'Understanding and generation, when confidential GPUs can serve it.'],
-  ['Planned', 'Community relays', 'Anyone can run a Mycel relay, so no single operator carries the traffic.'],
+  ['Planned', 'Mycel nodes', 'Run a node on your own computer to relay encrypted traffic, and earn a share of the revenue. No single operator carries it all.'],
   ['Planned', 'Desktop app and browser extension', 'Code that doesn’t depend on our server at every visit.'],
   ['Planned', 'Public source, reproducible builds', 'Anyone can rebuild Mycel and check it matches what runs.'],
 ]

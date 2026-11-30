@@ -5,26 +5,34 @@ import { Link, useTitle } from '../router'
 
 function Hero() {
   return (
-    <section className="relative overflow-hidden">
-      {/* Le rendu du logo, et le titre posé sur son chapeau (aplat ardoise : le texte reste
-          lisible, la tige lumineuse passe en dessous). Positions en % de l'image. */}
-      <div className="relative left-1/2 -mt-[40px] w-[1100px] -translate-x-1/2 sm:-mt-[90px] sm:w-[1600px]">
+    <section
+      className="relative overflow-hidden pb-20"
+      style={{ '--w': 'clamp(1000px, 150svh, 1700px)' } as React.CSSProperties}
+    >
+      {/* Le rendu du logo, à la taille de l'écran (largeur liée à la hauteur de la fenêtre :
+          tout le haut de page tient dans un écran). Le titre est posé sur le chapeau (aplat
+          ardoise, lisible) ; le point lumineux est à 86 % de la hauteur de l'image, le reste
+          vient juste en dessous. Bords fondus dans le fond. */}
+      <div
+        className="relative left-1/2 w-[var(--w)] -translate-x-1/2 [container-type:inline-size]"
+        style={{ marginTop: 'calc(var(--w) * -0.05)' }}
+      >
         <img
           src="/hero.webp"
           srcSet="/hero-1500.webp 1500w, /hero.webp 3000w"
-          sizes="(min-width: 640px) 1600px, 1100px"
+          sizes="(min-height: 900px) 1700px, 1500px"
           alt=""
-          className="pointer-events-none w-full opacity-90"
+          className="pointer-events-none w-full opacity-90 [mask-image:radial-gradient(ellipse_50%_50%_at_50%_45%,#000_55%,transparent_100%)]"
         />
-        <h1 className="absolute left-1/2 top-[36%] w-[92vw] max-w-[1000px] -translate-x-1/2 -translate-y-1/2 text-center text-[44px] font-normal leading-[1.02] tracking-[-0.035em] [text-shadow:0_2px_40px_rgb(5_8_12/0.7)] sm:text-[84px]">
+        <h1 className="absolute left-1/2 top-[36%] w-[92vw] max-w-[1100px] -translate-x-1/2 -translate-y-1/2 text-center text-[min(5.3cqw,11vw)] font-normal leading-[1.02] tracking-[-0.035em] [text-shadow:0_2px_40px_rgb(5_8_12/0.7)]">
           The AI no one can read
         </h1>
       </div>
-      <div className="relative mx-auto -mt-[40px] max-w-6xl px-6 pb-28 text-center sm:-mt-[45px]">
+      <div className="relative mx-auto max-w-3xl px-6 text-center" style={{ marginTop: 'calc(var(--w) * -0.035)' }}>
         <p className="mx-auto max-w-2xl font-mono text-[13px] text-mute sm:text-[14px]">
           Encrypted on your device · Computed in GPU enclaves · Relayed by Mycel
         </p>
-        <div className="mt-10 flex flex-wrap items-center justify-center gap-3">
+        <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
           <a
             href={APP_URL}
             className="rounded-full bg-ink px-6 py-3 text-[15px] font-medium text-night transition hover:bg-glow"
@@ -38,7 +46,7 @@ function Hero() {
             Follow a message
           </Link>
         </div>
-        <p className="mt-6 text-[13px] text-faint">No email. No password. Pay in USDC, Zcash or Monero.</p>
+        <p className="mt-5 text-[13px] text-faint">No email. No password. Pay in USDC, Zcash or Monero.</p>
       </div>
     </section>
   )
@@ -131,6 +139,123 @@ export default function Home() {
       </section>
       <Models />
       <Payment />
+      <Node />
+      <Faq />
+      <Closing />
     </>
+  )
+}
+
+function Node() {
+  return (
+    <section className="mx-auto max-w-6xl px-6 pt-28">
+      <div className="relative overflow-hidden rounded-2xl border border-rule bg-gradient-to-br from-slate-dim/50 via-night to-night px-8 pb-36 pt-14 sm:px-14">
+        {/* Un fil de mycélium qui traverse le bloc, comme sur la bannière. */}
+        <svg aria-hidden="true" viewBox="0 0 1000 200" preserveAspectRatio="none" className="pointer-events-none absolute inset-x-0 bottom-0 h-40 w-full opacity-60">
+          <path d="M0 150 C 180 120, 300 175, 500 140 S 820 95, 1000 130" fill="none" className="thread" strokeWidth="1" />
+          <path d="M0 175 C 220 160, 380 190, 560 165 S 860 150, 1000 170" fill="none" stroke="var(--color-rule)" strokeWidth="1" />
+          {[120, 330, 500, 720, 880].map((x, i) => (
+            <circle key={x} cx={x} cy={[128, 160, 140, 112, 118][i]} r={i === 2 ? 4 : 2} fill={i === 2 ? 'var(--color-glow)' : 'var(--color-mute)'} />
+          ))}
+        </svg>
+        <div className="relative max-w-2xl">
+          <p className="label">Coming soon · Mycel nodes</p>
+          <h2 className="mt-4 text-3xl font-medium tracking-tight sm:text-4xl">Lend your connection. Earn from the network.</h2>
+          <p className="mt-5 text-[16px] leading-relaxed text-mute">
+            Soon anyone will be able to run a Mycel node on an ordinary computer: a small program that
+            relays encrypted traffic. It never sees a message and never runs a model — it only carries
+            sealed bytes, so no single operator, us included, carries all of it. Part of Mycel’s
+            revenue goes to the nodes that do.
+          </p>
+          <Link href="/soon" className="mt-7 inline-block text-[14px] text-ink underline decoration-faint underline-offset-4 hover:decoration-mint">
+            See the roadmap
+          </Link>
+        </div>
+      </div>
+    </section>
+  )
+}
+
+const faq: [string, React.ReactNode][] = [
+  [
+    'Can Mycel read my conversations?',
+    'No. Messages are encrypted on your device for one specific GPU enclave, after your device has checked that enclave’s hardware report. Mycel’s relay only forwards the encrypted bytes and has no key to open them.',
+  ],
+  [
+    'What if Mycel’s servers were hacked?',
+    <>
+      An attacker would see what the relay sees: that accounts are active, balances, timing — not
+      what anyone said. The weak point of any website is that its code is served on each visit, so a
+      compromised server could try to serve altered code. Published build fingerprints, a desktop app
+      and a browser extension are on the roadmap for that reason.{' '}
+      <Link href="/learn/what-mycel-can-still-see">What Mycel can still see</Link>.
+    </>,
+  ],
+  [
+    'Can the company running the GPUs read my messages?',
+    'The machines run in confidential mode: their memory is encrypted by the processor and the GPUs, and the operator can’t look inside. Your device only sends a message after verifying, from signed hardware reports, that this is the case and that the official software image is running.',
+  ],
+  [
+    'Do you keep logs?',
+    'No log per request, no IP logs on our web servers, no analytics. The relay keeps account balances and daily totals so billing works. Accounts are stored as a fingerprint of their secret, not as a name or email.',
+  ],
+  [
+    'Why crypto, and not a card?',
+    'A card payment comes with a name and a bank. Mycel accepts USDC and USDG, and private coins like Zcash and Monero, each top-up going to an address used once. Anonymous credits then separate the account that paid from the one that chats.',
+  ],
+  [
+    'What happens if I lose my account?',
+    'Nobody can recover it for you, because nobody knows it is yours. The app will give you a recovery phrase when you create an account: keep it somewhere safe, it is the account.',
+  ],
+  [
+    'Are the models any good?',
+    <>
+      They are the leading open-weight models — Kimi, DeepSeek, GLM, Qwen, Gemma — strong at writing,
+      reasoning and code. Text and code only for now.{' '}
+      <Link href="/models">See all models and prices</Link>.
+    </>,
+  ],
+]
+
+function Faq() {
+  return (
+    <section className="mx-auto grid max-w-6xl gap-12 px-6 pt-28 md:grid-cols-[1fr_2fr]">
+      <div>
+        <p className="label">Questions</p>
+        <h2 className="mt-4 text-3xl font-medium tracking-tight">The ones people ask first.</h2>
+      </div>
+      <div className="border-t border-rule">
+        {faq.map(([q, a]) => (
+          <details key={q} className="group border-b border-rule">
+            <summary className="flex cursor-pointer list-none items-center justify-between gap-6 py-5 text-[17px] text-ink [&::-webkit-details-marker]:hidden">
+              {q}
+              <span aria-hidden="true" className="font-mono text-faint transition group-open:rotate-45">
+                +
+              </span>
+            </summary>
+            <div className="prose-mycel -mt-1 pb-6">
+              <p>{a}</p>
+            </div>
+          </details>
+        ))}
+      </div>
+    </section>
+  )
+}
+
+function Closing() {
+  return (
+    <section className="mx-auto max-w-6xl px-6 pt-32 text-center">
+      <img src="/logo.png" alt="" width={40} height={40} className="mx-auto size-10 opacity-90" />
+      <h2 className="mx-auto mt-6 max-w-2xl text-balance text-4xl font-medium tracking-tight sm:text-5xl">
+        Say it here. No one else will read it.
+      </h2>
+      <a
+        href={APP_URL}
+        className="mt-10 inline-block rounded-full bg-ink px-7 py-3.5 text-[15px] font-medium text-night transition hover:bg-glow"
+      >
+        Open the app
+      </a>
+    </section>
   )
 }
