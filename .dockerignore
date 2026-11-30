@@ -3,3 +3,6 @@ target/
 .env
 .env.*
 **/node_modules/
+mycel-data/
+mycel-credits*.json
+NOTES.md
