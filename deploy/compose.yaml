@@ -28,6 +28,12 @@ services:
       MYCEL_COLD_TREASURY: ${MYCEL_COLD_TREASURY:-}
       MYCEL_EXECUTOR_DRY_RUN: ${MYCEL_EXECUTOR_DRY_RUN:-1}
       MYCEL_RPC_SUBTENSOR: ${MYCEL_RPC_SUBTENSOR:-https://lite.chain.opentensor.ai}
+      # Facultatif : coupe-circuit, le TAO va à ce portefeuille (SS58) au lieu d'aller à Chutes.
+      MYCEL_TAO_WALLET: ${MYCEL_TAO_WALLET:-}
+      # Facultatif : paiement en XMR, secours ZEC, et 2e route de conversion USDC → TAO.
+      CHANGENOW_API_KEY: ${CHANGENOW_API_KEY:-}
+      # Facultatif : jeton NEAR Intents (1Click) pour le ZEC, sans lui les frais sont un peu plus hauts.
+      ONECLICK_JWT: ${ONECLICK_JWT:-}
     # Aucun port publié : seul Caddy peut joindre la passerelle.
     expose: ["8080"]
     # Soldes et cumuls par jour (SQLite). Le reste du système de fichiers est en lecture seule.
