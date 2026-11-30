@@ -1208,7 +1208,10 @@ fn app(state: Shared) -> Router {
         .route("/mycel/admin/credit", post(admin_credit))
         .route("/mycel/admin/epochs", get(admin_epochs))
         .route("/mycel/admin/treasury", get(admin_treasury))
-        .route("/mycel/admin/treasury/convert", post(admin_treasury_convert))
+        .route(
+            "/mycel/admin/treasury/convert",
+            post(admin_treasury_convert),
+        )
         .route("/mycel/admin/treasury/sweep", post(admin_treasury_sweep))
         .route("/mycel/deposit/info", get(deposit_info))
         .route("/mycel/deposit/evm", post(deposit_evm))

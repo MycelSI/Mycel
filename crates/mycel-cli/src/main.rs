@@ -131,8 +131,10 @@ async fn swap_top_up(client: &Client, method: &str, usd: f64, refund: Option<&st
         p["deposit_address"].as_str().unwrap_or("?")
     );
     if let Some(memo) = p["deposit_memo"].as_str() {
-        println!("Avec le mémo / l'identifiant : {memo}
-");
+        println!(
+            "Avec le mémo / l'identifiant : {memo}
+"
+        );
     }
     println!(
         "Crédit : {:.2} $ ; frais Mycel : {:.2} $ ; frais d'échange ({}) : {}",

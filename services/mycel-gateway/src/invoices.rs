@@ -822,7 +822,10 @@ mod tests {
             Action::Credit(100 * NANO)
         );
         // Déjà crédité, rien de nouveau : attendre la fin du délai de grâce.
-        assert_eq!(decide(&inv(100 * NANO, true), 101_000_000, 2_000), Action::Wait);
+        assert_eq!(
+            decide(&inv(100 * NANO, true), 101_000_000, 2_000),
+            Action::Wait
+        );
         // Complément pendant le délai de grâce : nouveau total, au prorata.
         assert_eq!(
             decide(&inv(100 * NANO, true), 202_000_000, 2_000),
@@ -830,7 +833,10 @@ mod tests {
         );
         // Délai écoulé : effacer le lien, balayer.
         let late = 1_000 + GRACE_SECS + 1;
-        assert_eq!(decide(&inv(100 * NANO, true), 101_000_000, late), Action::Unlink);
+        assert_eq!(
+            decide(&inv(100 * NANO, true), 101_000_000, late),
+            Action::Unlink
+        );
         // Partiel puis expiré : crédit de ce qui est arrivé moins les frais.
         assert_eq!(
             decide(&inv(0, false), 51_000_000, 1_001),

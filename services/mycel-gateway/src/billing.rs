@@ -230,7 +230,8 @@ fn conversion_fee_share(conv_fee: i64, before: i64, after: i64, quoted: i64) -> 
     if quoted <= 0 || conv_fee <= 0 {
         return 0;
     }
-    let part = |c: i64| (i128::from(c.min(quoted)) * i128::from(conv_fee) / i128::from(quoted)) as i64;
+    let part =
+        |c: i64| (i128::from(c.min(quoted)) * i128::from(conv_fee) / i128::from(quoted)) as i64;
     part(after) - part(before)
 }
 
@@ -1057,15 +1058,27 @@ mod tests {
         let exp = crate::invoices::unix_now() + 900;
         for i in 0..MAX_OPEN_QUOTES_PER_ACCOUNT {
             let inv = [i as u8; 16];
-            assert!(l.create_invoice(&inv, &[0; 32], "ethereum:usdc", &id, 1, 1, 0, exp).unwrap());
+            assert!(
+                l.create_invoice(&inv, &[0; 32], "ethereum:usdc", &id, 1, 1, 0, exp)
+                    .unwrap()
+            );
         }
-        assert!(!l.create_invoice(&[9; 16], &[0; 32], "ethereum:usdc", &id, 1, 1, 0, exp).unwrap());
+        assert!(
+            !l.create_invoice(&[9; 16], &[0; 32], "ethereum:usdc", &id, 1, 1, 0, exp)
+                .unwrap()
+        );
         // Un autre compte n'est pas gêné.
         let other = account_id("autre");
-        assert!(l.create_invoice(&[8; 16], &[0; 32], "ethereum:usdc", &other, 1, 1, 0, exp).unwrap());
+        assert!(
+            l.create_invoice(&[8; 16], &[0; 32], "ethereum:usdc", &other, 1, 1, 0, exp)
+                .unwrap()
+        );
         // Un devis payé ne compte plus.
         l.credit_invoice(&[0; 16], NANO).unwrap();
-        assert!(l.create_invoice(&[7; 16], &[0; 32], "ethereum:usdc", &id, 1, 1, 0, exp).unwrap());
+        assert!(
+            l.create_invoice(&[7; 16], &[0; 32], "ethereum:usdc", &id, 1, 1, 0, exp)
+                .unwrap()
+        );
     }
 
     #[test]

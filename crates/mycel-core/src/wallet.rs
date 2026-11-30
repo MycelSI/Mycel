@@ -120,7 +120,8 @@ pub struct Quote {
 /// donc pas faire payer un autre jeton, une autre chaîne ou un montant démesuré.
 pub fn check_quote(v: &serde_json::Value, method: Method, credit_usd: f64) -> Result<Quote, Error> {
     let bad = |m: &str| Error::Other(format!("devis refusé : {m}"));
-    if v["method"].as_str() != Some(method.id()) || v["chain_id"].as_u64() != Some(method.chain_id())
+    if v["method"].as_str() != Some(method.id())
+        || v["chain_id"].as_u64() != Some(method.chain_id())
     {
         return Err(bad("autre moyen de paiement que celui demandé"));
     }
@@ -140,7 +141,9 @@ pub fn check_quote(v: &serde_json::Value, method: Method, credit_usd: f64) -> Re
         .as_str()
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| bad("montant illisible"))?;
-    let quoted = v["credit_usd"].as_f64().ok_or_else(|| bad("crédit absent"))?;
+    let quoted = v["credit_usd"]
+        .as_f64()
+        .ok_or_else(|| bad("crédit absent"))?;
     if (quoted - credit_usd).abs() > 0.005 {
         return Err(bad("crédit différent de celui demandé"));
     }
@@ -339,8 +342,12 @@ mod tests {
         };
         assert!(check(&|v| v["chain_id"] = 8453.into()));
         assert!(check(&|v| v["method"] = "robinhood:usdg".into()));
-        assert!(check(&|v| v["token"] = "0x0000000000000000000000000000000000000001".into()));
-        assert!(check(&|v| v["address"] = "0x0000000000000000000000000000000000000000".into()));
+        assert!(check(
+            &|v| v["token"] = "0x0000000000000000000000000000000000000001".into()
+        ));
+        assert!(check(
+            &|v| v["address"] = "0x0000000000000000000000000000000000000000".into()
+        ));
         assert!(check(&|v| v["credit_usd"] = 200.0.into()));
         // Frais au-delà de 5 %.
         assert!(check(&|v| v["send_units"] = "21500000".into()));

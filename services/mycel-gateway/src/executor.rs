@@ -10,9 +10,11 @@
 //!    la place, et Chutes est payé à la main depuis ce portefeuille : les fonds restent sous
 //!    contrôle si quelque chose cloche chez Chutes.
 //! 3. **Conversion** : quand assez de part Chutes est due (compteur `to_convert`), ou que le solde
-//!    Chutes baisse, un lot d'USDC Ethereum est converti en TAO par TAO Intents, livré au
-//!    portefeuille chaud sur Bittensor EVM. S'il manque de l'USDC, l'USDG de Robinhood Chain est
-//!    d'abord ramené en USDC sur Ethereum par Across.
+//!    Chutes baisse, un lot d'USDC Ethereum est converti en TAO, livré au portefeuille chaud sur
+//!    Bittensor EVM. Deux routes : TAO Intents, et ChangeNOW en secours (avec `CHANGENOW_API_KEY`,
+//!    livré à l'adresse SS58 miroir du portefeuille chaud). On prend celle qui livre le plus de
+//!    TAO sous le plafond de coût, ou celle qui répond. S'il manque de l'USDC, l'USDG de Robinhood
+//!    Chain est d'abord ramené en USDC sur Ethereum par Across.
 //! 4. **Marge** : ce qui dépasse les besoins (part Chutes due, réserve pour les gros modèles,
 //!    fonds de roulement) part à la trésorerie froide, dont aucune clé n'est sur le serveur.
 //!
@@ -152,6 +154,10 @@ pub struct Config {
     rpc_ethereum: String,
     rpc_robinhood: String,
     rpc_subtensor: String,
+    /// Clé ChangeNOW (`CHANGENOW_API_KEY`) : active la route de conversion de secours.
+    changenow_key: Option<String>,
+    /// Adresse SS58 miroir du portefeuille chaud : ce qui y arrive apparaît côté EVM.
+    pub hot_ss58: String,
 }
 
 impl Config {
@@ -200,6 +206,11 @@ impl Config {
                 "https://rpc.mainnet.chain.robinhood.com",
             ),
             rpc_subtensor: var("MYCEL_RPC_SUBTENSOR", RPC_SUBTENSOR),
+            changenow_key: std::env::var("CHANGENOW_API_KEY")
+                .ok()
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty()),
+            hot_ss58: evm_mirror_ss58(hot),
         }))
     }
 
@@ -240,6 +251,110 @@ pub fn ss58_pubkey(address: &str) -> Option<[u8; 32]> {
         return None;
     }
     raw[1..33].try_into().ok()
+}
+
+/// Adresse SS58 (préfixe 42) d'une clé publique, avec sa somme de contrôle.
+fn ss58_encode(pubkey: &[u8; 32]) -> String {
+    let mut raw = vec![42u8];
+    raw.extend_from_slice(pubkey);
+    let mut h = blake2::Blake2b512::new();
+    h.update(b"SS58PRE");
+    h.update(&raw);
+    let sum = h.finalize();
+    raw.extend_from_slice(&sum[..2]);
+    bs58::encode(raw).into_string()
+}
+
+/// Compte Substrate qui porte le solde d'une adresse EVM sur Bittensor :
+/// `blake2_256("evm:" ‖ adresse)`. Du TAO natif envoyé là se retrouve sur l'adresse EVM.
+pub fn evm_mirror_ss58(evm: Address) -> String {
+    let mut h = blake2::Blake2b::<blake2::digest::consts::U32>::new();
+    h.update(b"evm:");
+    h.update(evm.as_slice());
+    let pubkey: [u8; 32] = h.finalize().into();
+    ss58_encode(&pubkey)
+}
+
+/// Devis TAO Intents (USDC Ethereum → TAO natif sur Bittensor EVM).
+struct IntentsQuote {
+    settler: Address,
+    output: U256,
+    rate_bps: i64,
+    fill_deadline: u32,
+}
+
+/// Estimation ChangeNOW (USDC Ethereum → TAO natif, livré à l'adresse SS58 miroir).
+struct ChangeNowQuote {
+    output: U256,
+    rate_bps: i64,
+    /// Taux fixe garanti, si ChangeNOW en propose un pour cette clé ; sinon taux flottant.
+    rate_id: Option<String>,
+}
+
+enum Route {
+    Intents(IntentsQuote),
+    ChangeNow(ChangeNowQuote),
+}
+
+impl Route {
+    fn output(&self) -> U256 {
+        match self {
+            Self::Intents(q) => q.output,
+            Self::ChangeNow(q) => q.output,
+        }
+    }
+
+    fn rate_bps(&self) -> i64 {
+        match self {
+            Self::Intents(q) => q.rate_bps,
+            Self::ChangeNow(q) => q.rate_bps,
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Intents(_) => "TAO Intents",
+            Self::ChangeNow(_) => "ChangeNOW",
+        }
+    }
+}
+
+/// Montant de TAO (« 0.5395 » ou nombre JSON) → wei (18 décimales).
+fn tao_wei(v: &serde_json::Value) -> Option<U256> {
+    let s = match v {
+        serde_json::Value::Number(n) => format!("{:.9}", n.as_f64()?),
+        serde_json::Value::String(s) => s.clone(),
+        _ => return None,
+    };
+    crate::swaps::parse_units(&s, 18).map(U256::from)
+}
+
+/// Coût d'une conversion en points de base : écart entre le TAO livré et ce que vaudrait
+/// `usd_nano` au prix de marché (`market_wei` TAO pour ce montant).
+fn cost_bps(output: U256, market_wei: f64) -> i64 {
+    if market_wei <= 0.0 {
+        return i64::MAX;
+    }
+    ((1.0 - output.saturating_to::<u128>() as f64 / market_wei) * 10_000.0).round() as i64
+}
+
+/// Choisit la route qui livre le plus de TAO parmi celles dont le coût est acceptable.
+fn pick_route(routes: Vec<Route>, max_bps: i64, errors: &mut Vec<String>) -> Option<Route> {
+    let mut best: Option<Route> = None;
+    for r in routes {
+        if r.rate_bps() > max_bps {
+            errors.push(format!(
+                "{} : coût trop élevé ({} pb)",
+                r.name(),
+                r.rate_bps()
+            ));
+            continue;
+        }
+        if best.as_ref().is_none_or(|b| r.output() > b.output()) {
+            best = Some(r);
+        }
+    }
+    best
 }
 
 /// Dollars (nano) → unités d'un stablecoin à 6 décimales.
@@ -491,7 +606,9 @@ impl Executor {
                 usd_str(nano(usdg))
             ));
         }
-        self.open_tao_intent(batch, MAX_CONVERSION_BPS).await
+        self.convert_to_tao(batch, MAX_CONVERSION_BPS)
+            .await
+            .map(|_| ())
     }
 
     /// Conversion forcée (admin) : convertit tout de suite `usd` dollars d'USDC Ethereum en TAO,
@@ -531,8 +648,8 @@ impl Executor {
                 usd_str(bridge)
             ));
         }
-        self.open_tao_intent(want, max_bps).await?;
-        Ok(format!("{} convertis en TAO", usd_str(want)))
+        let route = self.convert_to_tao(want, max_bps).await?;
+        Ok(format!("{} convertis en TAO ({route})", usd_str(want)))
     }
 
     /// Balayage forcé (admin) : termine le délai de grâce des dépôts dont le devis a expiré,
@@ -648,7 +765,204 @@ impl Executor {
         Ok(())
     }
 
-    async fn open_tao_intent(&self, amount: i64, max_bps: i64) -> R<()> {
+    /// Convertit `amount` d'USDC Ethereum en TAO par la route la plus avantageuse (TAO Intents
+    /// ou ChangeNOW), ou par celle qui répond. Renvoie la route utilisée.
+    async fn convert_to_tao(&self, amount: i64, max_bps: i64) -> R<&'static str> {
+        let mut errors = Vec::new();
+        let mut routes = Vec::new();
+        let intents = match self.quote_intents(amount).await {
+            Ok(q) => Some(q),
+            Err(m) => {
+                errors.push(format!("TAO Intents : {m}"));
+                None
+            }
+        };
+        if let Some(key) = &self.cfg.changenow_key {
+            let (quotes, errs) = self.quote_changenow(key, amount, intents.as_ref()).await;
+            routes.extend(quotes.into_iter().map(Route::ChangeNow));
+            errors.extend(errs.into_iter().map(|m| format!("ChangeNOW : {m}")));
+        }
+        if let Some(q) = intents {
+            routes.push(Route::Intents(q));
+        }
+        let Some(route) = pick_route(routes, max_bps, &mut errors) else {
+            return Err(format!(
+                "aucune route de conversion : {}",
+                errors.join(" ; ")
+            ));
+        };
+        let name = route.name();
+        match route {
+            Route::Intents(q) => self.open_tao_intent(amount, q).await?,
+            Route::ChangeNow(q) => self.send_changenow(amount, q).await?,
+        }
+        Ok(name)
+    }
+
+    /// Estimations ChangeNOW, en taux fixe (garanti) et en taux flottant (souvent moins cher,
+    /// mais le montant final peut varier un peu) : les deux sont mises en concurrence. Le coût
+    /// est mesuré au prix de marché CoinGecko, ou à défaut au prix implicite de TAO Intents.
+    async fn quote_changenow(
+        &self,
+        key: &str,
+        amount: i64,
+        intents: Option<&IntentsQuote>,
+    ) -> (Vec<ChangeNowQuote>, Vec<String>) {
+        let from_amount = format!("{:.6}", amount as f64 / NANO as f64);
+        let usd = amount as f64 / NANO as f64;
+        let market_wei = match crate::swaps::tao_price_usd(&self.http).await {
+            Some(p) => usd / p * 1e18,
+            None => match intents {
+                Some(q) => {
+                    q.output.saturating_to::<u128>() as f64 / (1.0 - q.rate_bps as f64 / 10_000.0)
+                }
+                None => return (vec![], vec!["prix du TAO inconnu".into()]),
+            },
+        };
+        let (mut quotes, mut errors) = (Vec::new(), Vec::new());
+        for fixed in [true, false] {
+            let flow = if fixed { "fixed-rate" } else { "standard" };
+            // Valeurs sûres dans une URL : symboles fixes et montant décimal.
+            let url = format!(
+                "{}/exchange/estimated-amount?fromCurrency=usdc&toCurrency=tao\
+                 &fromNetwork=eth&toNetwork=tao&fromAmount={from_amount}&flow={flow}\
+                 &type=direct{}",
+                crate::swaps::CHANGENOW_API,
+                if fixed { "&useRateId=true" } else { "" }
+            );
+            let r = match self
+                .http
+                .get(url)
+                .header("x-changenow-api-key", key)
+                .timeout(Duration::from_secs(30))
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    errors.push(format!("{flow} : {e}"));
+                    continue;
+                }
+            };
+            let status = r.status();
+            let v: serde_json::Value = r.json().await.unwrap_or_default();
+            let rate_id = v["rateId"].as_str().map(String::from);
+            match tao_wei(&v["toAmount"]) {
+                Some(output) if status.is_success() && (!fixed || rate_id.is_some()) => quotes
+                    .push(ChangeNowQuote {
+                        output,
+                        rate_bps: cost_bps(output, market_wei),
+                        rate_id: if fixed { rate_id } else { None },
+                    }),
+                _ => errors.push(format!(
+                    "{flow} : {} {}",
+                    status.as_u16(),
+                    v["message"]
+                        .as_str()
+                        .unwrap_or("")
+                        .chars()
+                        .take(120)
+                        .collect::<String>()
+                )),
+            }
+        }
+        (quotes, errors)
+    }
+
+    /// Crée l'échange ChangeNOW (TAO livré à l'adresse SS58 miroir, remboursement au portefeuille
+    /// chaud) et lui envoie exactement `amount` d'USDC.
+    async fn send_changenow(&self, amount: i64, q: ChangeNowQuote) -> R<()> {
+        let key = self.cfg.changenow_key.as_deref().ok_or("clé absente")?;
+        let input = units(amount);
+        let shown = format!(
+            "{} → {:.4} TAO",
+            usd_str(amount),
+            q.output.saturating_to::<u128>() as f64 / 1e18
+        );
+        let flow = if q.rate_id.is_some() {
+            "fixed-rate"
+        } else {
+            "standard"
+        };
+        if self.cfg.dry_run {
+            let note = format!("ChangeNOW {flow}, {} pb", q.rate_bps);
+            self.log("convert", "ethereum", &shown, None, &note);
+            return Ok(());
+        }
+        let mut body = serde_json::json!({
+            "fromCurrency": "usdc",
+            "fromNetwork": "eth",
+            "toCurrency": "tao",
+            "toNetwork": "tao",
+            "fromAmount": format!("{:.6}", amount as f64 / NANO as f64),
+            "address": self.cfg.hot_ss58,
+            "refundAddress": format!("{}", self.cfg.hot),
+            "flow": flow,
+            "type": "direct",
+        });
+        if let Some(id) = &q.rate_id {
+            body["rateId"] = id.as_str().into();
+        }
+        let ex: serde_json::Value = self
+            .http
+            .post(format!("{}/exchange", crate::swaps::CHANGENOW_API))
+            .header("x-changenow-api-key", key)
+            .json(&body)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .map_err(s)?
+            .error_for_status()
+            .map_err(s)?
+            .json()
+            .await
+            .map_err(s)?;
+        // L'échange doit livrer à notre adresse, attendre notre montant, et ne pas avoir dérivé
+        // de plus de 1 % depuis l'estimation.
+        let payin: Address = ex["payinAddress"]
+            .as_str()
+            .and_then(|a| a.parse().ok())
+            .ok_or("ChangeNOW : adresse de dépôt absente")?;
+        let expected = tao_wei(&ex["toAmount"]).unwrap_or(U256::ZERO);
+        let from_ok = ex["fromAmount"]
+            .as_f64()
+            .is_some_and(|a| ((a * 1e6).round() as u128) == input.saturating_to::<u128>());
+        if ex["payoutAddress"].as_str() != Some(self.cfg.hot_ss58.as_str())
+            || !from_ok
+            || expected < q.output * U256::from(99u64) / U256::from(100u64)
+        {
+            return Err("ChangeNOW : échange incohérent avec la demande".into());
+        }
+        let id = ex["id"].as_str().unwrap_or("?").to_string();
+        let p = ProviderBuilder::new()
+            .wallet(self.cfg.wallet())
+            .connect_http(self.cfg.rpc_ethereum.parse().map_err(s)?);
+        let receipt = IERC20::new(USDC_ETHEREUM, &p)
+            .transfer(payin, input)
+            .send()
+            .await
+            .map_err(s)
+            .map_err(e("envoi à ChangeNOW"))?
+            .with_timeout(Some(Duration::from_secs(600)))
+            .get_receipt()
+            .await
+            .map_err(s)?;
+        if !receipt.status() {
+            return Err("envoi à ChangeNOW : transaction échouée".into());
+        }
+        // En cas d'échec de l'échange, ChangeNOW rembourse l'USDC au portefeuille chaud.
+        self.ledger.counter_add(TO_CONVERT, -amount).map_err(s)?;
+        self.log(
+            "convert",
+            "ethereum",
+            &shown,
+            Some(&format!("{:#x}", receipt.transaction_hash)),
+            &format!("ChangeNOW {flow} {id}, {} pb", q.rate_bps),
+        );
+        Ok(())
+    }
+
+    async fn quote_intents(&self, amount: i64) -> R<IntentsQuote> {
         let input = units(amount);
         let fill_deadline = (invoices::unix_now() + 300) as u32;
         let body = serde_json::json!({
@@ -683,14 +997,27 @@ impl Executor {
                 "TAO Intents : contrat inconnu {settler}, à vérifier"
             ));
         }
-        let rate = q["fees"]["effectiveRateBps"].as_i64().unwrap_or(i64::MAX);
-        if rate > max_bps {
-            return Err(format!("TAO Intents : coût trop élevé ({rate} pb)"));
-        }
+        let rate_bps = q["fees"]["effectiveRateBps"].as_i64().unwrap_or(i64::MAX);
         let output: U256 = q["quote"]["preview"]["outputs"][0]["amount"]
             .as_str()
             .and_then(|a| a.parse().ok())
             .ok_or("TAO Intents : montant de sortie absent")?;
+        Ok(IntentsQuote {
+            settler,
+            output,
+            rate_bps,
+            fill_deadline,
+        })
+    }
+
+    async fn open_tao_intent(&self, amount: i64, q: IntentsQuote) -> R<()> {
+        let IntentsQuote {
+            settler,
+            output,
+            rate_bps: rate,
+            fill_deadline,
+        } = q;
+        let input = units(amount);
         let shown = format!(
             "{} → {:.4} TAO",
             usd_str(amount),
@@ -881,6 +1208,91 @@ mod tests {
         // Une lettre changée : somme de contrôle fausse.
         assert!(ss58_pubkey("5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQZ").is_none());
         assert!(ss58_pubkey("0x1234").is_none());
+    }
+
+    #[test]
+    fn hot_wallet_mirror_address() {
+        let hot: Address = "0x47Fb2cb81c3090D3A08414da3086558ad1750370"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            evm_mirror_ss58(hot),
+            "5FWNyYe8NnftQYhxj5Syakw6y1STgRxC5cahxnVeGNEpgyVh"
+        );
+        let alice = ss58_pubkey("5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY").unwrap();
+        assert_eq!(
+            ss58_encode(&alice),
+            "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
+        );
+    }
+
+    #[test]
+    fn routes_are_picked_by_tao_delivered() {
+        let tao = |x: u64| U256::from(x) * U256::from(1_000_000_000_000_000u64);
+        let intents = |out, bps| {
+            Route::Intents(IntentsQuote {
+                settler: Address::ZERO,
+                output: tao(out),
+                rate_bps: bps,
+                fill_deadline: 0,
+            })
+        };
+        let cn = |out, bps| {
+            Route::ChangeNow(ChangeNowQuote {
+                output: tao(out),
+                rate_bps: bps,
+                rate_id: None,
+            })
+        };
+        let mut errs = Vec::new();
+        let r = pick_route(vec![cn(530, 180), intents(535, 90)], 300, &mut errs).unwrap();
+        assert_eq!(r.name(), "TAO Intents");
+        let r = pick_route(vec![cn(530, 180), intents(400, 900)], 300, &mut errs).unwrap();
+        assert_eq!(r.name(), "ChangeNOW");
+        assert_eq!(errs.len(), 1);
+        assert!(pick_route(vec![cn(1, 5000)], 300, &mut errs).is_none());
+        // 100 $ à 185,36 $ le TAO : 0,5395 TAO au marché ; 0,5287 livrés = 2 % de coût.
+        let market = 100.0 / 185.36 * 1e18;
+        assert_eq!(
+            cost_bps(U256::from(528_700_000_000_000_000u128), market),
+            200
+        );
+        assert_eq!(
+            tao_wei(&serde_json::json!(0.5287)),
+            Some(U256::from(528_700_000_000_000_000u128))
+        );
+    }
+
+    /// Sur le réseau : estimation ChangeNOW réelle pour 100 $ d'USDC → TAO, avec la clé de
+    /// `CHANGENOW_API_KEY`. Rien n'est créé. `cargo test -p mycel-gateway -- --ignored real_changenow --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn real_changenow_tao_estimate() {
+        let key = std::env::var("CHANGENOW_API_KEY").expect("CHANGENOW_API_KEY");
+        let http = reqwest::Client::builder()
+            .user_agent("mycel-gateway-test")
+            .build()
+            .unwrap();
+        for flow in ["fixed-rate", "standard"] {
+            let r = http
+                .get(format!(
+                    "{}/exchange/estimated-amount?fromCurrency=usdc&toCurrency=tao\
+                     &fromNetwork=eth&toNetwork=tao&fromAmount=100&flow={flow}&type=direct",
+                    crate::swaps::CHANGENOW_API
+                ))
+                .header("x-changenow-api-key", key.trim())
+                .send()
+                .await
+                .unwrap();
+            let status = r.status();
+            let v: serde_json::Value = r.json().await.unwrap_or_default();
+            let price = crate::swaps::tao_price_usd(&http).await.unwrap();
+            let cost = tao_wei(&v["toAmount"]).map(|o| cost_bps(o, 100.0 / price * 1e18));
+            println!(
+                "{flow} : {status} toAmount={} coût={cost:?} pb {}",
+                v["toAmount"], v["message"]
+            );
+        }
     }
 
     #[test]

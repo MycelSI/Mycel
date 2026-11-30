@@ -25,9 +25,10 @@ pub const MAX_SWAP_FEE_SHARE: f64 = 0.05;
 
 const ONECLICK_API: &str = "https://1click.chaindefuser.com/v0";
 const ONECLICK_ZEC: &str = "nep141:zec.omft.near";
-const ONECLICK_USDC_ETHEREUM: &str = "nep141:eth-0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48.omft.near";
-const CHANGENOW_API: &str = "https://api.changenow.io/v2";
-const COINGECKO_PRICE: &str = "https://api.coingecko.com/api/v3/simple/price";
+const ONECLICK_USDC_ETHEREUM: &str =
+    "nep141:eth-0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48.omft.near";
+pub const CHANGENOW_API: &str = "https://api.changenow.io/v2";
+pub const COINGECKO_PRICE: &str = "https://api.coingecko.com/api/v3/simple/price";
 
 /// Monnaie payée par le client.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -136,7 +137,7 @@ fn fmt_units(units: u128, decimals: u32) -> String {
 }
 
 /// Montant décimal (« 0.0281 ») → plus petites unités, sans passer par les flottants.
-fn parse_units(s: &str, decimals: u32) -> Option<u128> {
+pub fn parse_units(s: &str, decimals: u32) -> Option<u128> {
     let (int, frac) = s.trim().split_once('.').unwrap_or((s.trim(), ""));
     if frac.len() > decimals as usize
         || !int.bytes().all(|b| b.is_ascii_digit())
@@ -192,6 +193,22 @@ async fn market_price_usd(http: &reqwest::Client, asset: Asset) -> Option<f64> {
         .await
         .ok()?;
     v[asset.coingecko_id()]["usd"].as_f64().filter(|p| *p > 0.0)
+}
+
+/// Prix de marché du TAO en dollars (CoinGecko).
+pub async fn tao_price_usd(http: &reqwest::Client) -> Option<f64> {
+    let v: serde_json::Value = http
+        .get(format!("{COINGECKO_PRICE}?ids=bittensor&vs_currencies=usd"))
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    v["bittensor"]["usd"].as_f64().filter(|p| *p > 0.0)
 }
 
 /// Demande au service d'échange de livrer `settle_units` d'USDC Ethereum (6 décimales) à
@@ -361,7 +378,9 @@ async fn changenow(
     let est: serde_json::Value = http
         // Valeurs sûres dans une URL : symboles fixes et montant décimal.
         .get(format!(
-            "{CHANGENOW_API}/exchange/estimated-amount?fromCurrency={from}&toCurrency=usdc             &fromNetwork={from}&toNetwork=eth&toAmount={to_amount}&flow=fixed-rate             &type=reverse&useRateId=true"
+            "{CHANGENOW_API}/exchange/estimated-amount?fromCurrency={from}&toCurrency=usdc\
+             &fromNetwork={from}&toNetwork=eth&toAmount={to_amount}&flow=fixed-rate\
+             &type=reverse&useRateId=true"
         ))
         .header("x-changenow-api-key", key)
         .timeout(Duration::from_secs(30))
@@ -445,7 +464,10 @@ async fn changenow(
             .as_str()
             .filter(|m| !m.is_empty())
             .map(String::from),
-        amount: amount.trim_end_matches('0').trim_end_matches('.').to_string(),
+        amount: amount
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string(),
         swap_fee_usd,
         pay_before,
     })
@@ -492,36 +514,90 @@ mod tests {
         assert!(fee_share(1.0, 0.0).is_infinite());
     }
 
+    /// Estimation ChangeNOW réelle, XMR (ou ZEC avec `ASSET=zec`) → USDC Ethereum en taux fixe
+    /// inversé, pour plusieurs montants (la même requête que [`changenow`], sans créer
+    /// d'échange). Avec `CHANGENOW_API_KEY` :
+    /// `cargo test -p mycel-gateway -- --ignored real_changenow_swap --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn real_changenow_swap_estimate() {
+        let key = std::env::var("CHANGENOW_API_KEY").expect("CHANGENOW_API_KEY");
+        let http = reqwest::Client::builder()
+            .user_agent("mycel-gateway-test")
+            .build()
+            .unwrap();
+        let asset = match std::env::var("ASSET").as_deref() {
+            Ok("zec") => Asset::Zec,
+            _ => Asset::Xmr,
+        };
+        let from = asset.symbol().to_ascii_lowercase();
+        let price = market_price_usd(&http, asset).await.unwrap();
+        let mut shares = Vec::new();
+        for usd in [20.25, 50.0, 100.0, 500.0] {
+            let v: serde_json::Value = http
+                .get(format!(
+                    "{CHANGENOW_API}/exchange/estimated-amount?fromCurrency={from}\
+                     &toCurrency=usdc&fromNetwork={from}&toNetwork=eth&toAmount={usd}\
+                     &flow=fixed-rate&type=reverse&useRateId=true"
+                ))
+                .header("x-changenow-api-key", key.trim())
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let sent = v["fromAmount"].as_f64().expect("fromAmount");
+            assert!(v["rateId"].is_string(), "pas de taux fixe : {v}");
+            let share = fee_share(sent * price, usd);
+            println!(
+                "{} à envoyer : {sent} ({:.2} $) pour {usd} USDC, frais {:.2} $ ({:.1} %)",
+                asset.symbol(),
+                sent * price,
+                sent * price - usd,
+                share * 100.0
+            );
+            shares.push(share);
+        }
+        // Les frais fixes pèsent sur les petits montants. XMR (seul service) doit passer à 100 $ ;
+        // pour le ZEC, ChangeNOW n'est qu'un secours, plus cher que NEAR Intents.
+        assert!(asset == Asset::Zec || shares[2] < MAX_SWAP_FEE_SHARE);
+    }
+
     /// Devis réel NEAR Intents (lecture seule : `dry` n'engage rien, mais on passe par la vraie
     /// fonction avec une adresse de dépôt fictive) : `cargo test real_oneclick -- --ignored`.
     #[tokio::test]
     #[ignore]
     async fn real_oneclick_zec_quote() {
         let http = reqwest::Client::new();
-        let body = serde_json::json!({
-            "dry": true, "swapType": "EXACT_OUTPUT", "slippageTolerance": 100,
-            "originAsset": ONECLICK_ZEC, "depositType": "ORIGIN_CHAIN",
-            "destinationAsset": ONECLICK_USDC_ETHEREUM, "amount": "20250000",
-            "refundTo": "t1Hsc1LR8yKnbbe3twRp88p6vFfC5t7DLbs", "refundType": "ORIGIN_CHAIN",
-            "recipient": "0x1111111111111111111111111111111111111111",
-            "recipientType": "DESTINATION_CHAIN",
-            "deadline": iso8601(crate::invoices::unix_now() + 3600),
-        });
-        let v: serde_json::Value = http
-            .post(format!("{ONECLICK_API}/quote"))
-            .json(&body)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let paid: f64 = v["quote"]["amountInUsd"].as_str().unwrap().parse().unwrap();
-        println!(
-            "ZEC à envoyer : {} ({paid:.2} $) pour 20,25 USDC, frais {:.1} %",
-            v["quote"]["amountInFormatted"],
-            fee_share(paid, 20.25) * 100.0
-        );
-        assert!(fee_share(paid, 20.25) < MAX_SWAP_FEE_SHARE);
+        for usd in [20.25, 50.0, 100.0, 500.0] {
+            let body = serde_json::json!({
+                "dry": true, "swapType": "EXACT_OUTPUT", "slippageTolerance": 100,
+                "originAsset": ONECLICK_ZEC, "depositType": "ORIGIN_CHAIN",
+                "destinationAsset": ONECLICK_USDC_ETHEREUM,
+                "amount": ((usd * 1e6) as u64).to_string(),
+                "refundTo": "t1Hsc1LR8yKnbbe3twRp88p6vFfC5t7DLbs", "refundType": "ORIGIN_CHAIN",
+                "recipient": "0x1111111111111111111111111111111111111111",
+                "recipientType": "DESTINATION_CHAIN",
+                "deadline": iso8601(crate::invoices::unix_now() + 3600),
+            });
+            let v: serde_json::Value = http
+                .post(format!("{ONECLICK_API}/quote"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let paid: f64 = v["quote"]["amountInUsd"].as_str().unwrap().parse().unwrap();
+            println!(
+                "ZEC à envoyer : {} ({paid:.2} $) pour {usd} USDC, frais {:.2} $ ({:.1} %)",
+                v["quote"]["amountInFormatted"],
+                paid - usd,
+                fee_share(paid, usd) * 100.0
+            );
+            assert!(fee_share(paid, usd) < MAX_SWAP_FEE_SHARE);
+        }
     }
 }
