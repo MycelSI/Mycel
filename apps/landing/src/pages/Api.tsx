@@ -99,7 +99,7 @@ mycel credits withdraw 20 && mycel credits redeem   # move funds to an unlinked 
           routes={[
             ['GET', '/mycel/attestation/{chute}', 'Shared hardware proof for a model, kept fresh with drand.'],
             ['GET', '/e2e/instances/{chute}', 'Machines serving a model, their public keys and nonces.'],
-            ['POST', '/mycel/nras/gpu', 'Relay to NVIDIA’s GPU attestation, so NVIDIA doesn’t see your IP.'],
+            ['POST', '/mycel/nras/gpu', 'Relay to NVIDIA’s GPU attestation: NVIDIA doesn’t see who verifies what.'],
             ['POST', '/e2e/invoke', 'An encrypted request; the encrypted answer streams back.'],
           ]}
         />

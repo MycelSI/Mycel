@@ -76,6 +76,8 @@ const EVIDENCE_PER_MINUTE: usize = 60;
 /// Un message coûte environ 4 requêtes (modèles, instances, preuve, envoi).
 /// Appels par minute, tous comptes pas encore créés confondus (dépôts et jetons de nouveaux
 /// utilisateurs).
+/// Délai avant de retenter Chutes après un échec du catalogue.
+const CATALOG_RETRY: Duration = Duration::from_secs(30);
 const NEWCOMER_REQUESTS_PER_MINUTE: usize = 300;
 const PER_TOKEN_REQUESTS_PER_MINUTE: usize = 120;
 /// Chaque appel prend un nonce par instance dans le stock partagé.
@@ -114,7 +116,8 @@ struct Config {
     admin_token: Option<String>,
     addr: SocketAddr,
     /// Origines web autorisées à appeler l'API depuis un navigateur (`MYCEL_CORS_ORIGINS`,
-    /// séparées par des virgules) : l'application web.
+    /// séparées par des virgules) : l'application web et la landing. Vide si la variable est
+    /// absente (aucun navigateur) ; `compose.yaml` la remplit avec `app.` et le domaine nu.
     cors_origins: Vec<HeaderValue>,
 }
 
@@ -304,6 +307,8 @@ struct AppState {
     instances_window: Mutex<Window>,
     evidence_window: Mutex<Window>,
     models_cache: Mutex<Option<(Instant, Bytes)>>,
+    /// Dernier échec de Chutes pour le catalogue (on ne retente pas tout de suite).
+    catalog_failed_at: std::sync::Mutex<Option<Instant>>,
     shared_evidence: Mutex<HashMap<String, SharedEvidence>>,
     meter: Arc<usage::Meter>,
 }
@@ -975,6 +980,10 @@ async fn health() -> &'static str {
 }
 
 /// Catalogue Chutes, gardé [`MODELS_CACHE_TTL`]. `Err(réponse)` : Chutes a refusé.
+///
+/// Le catalogue public est joignable sans compte : quand Chutes échoue, on sert la dernière
+/// liste valide, et on ne retente pas Chutes plus d'une fois par [`CATALOG_RETRY`] (sinon chaque
+/// visiteur relancerait un appel avec notre clé pendant une panne ou une limite de débit).
 async fn catalog(state: &AppState) -> Result<Result<Bytes, Response>, ApiError> {
     let mut cache = state.models_cache.lock().await;
     if let Some((at, body)) = cache.as_ref()
@@ -982,14 +991,49 @@ async fn catalog(state: &AppState) -> Result<Result<Bytes, Response>, ApiError> 
     {
         return Ok(Ok(body.clone()));
     }
-    let resp = state
+    let stale = cache.as_ref().map(|(_, b)| b.clone());
+    let backing_off = state
+        .catalog_failed_at
+        .lock()
+        .ok()
+        .and_then(|t| *t)
+        .is_some_and(|t| t.elapsed() < CATALOG_RETRY);
+    if backing_off {
+        return match stale {
+            Some(b) => Ok(Ok(b)),
+            None => Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "catalogue indisponible",
+            )),
+        };
+    }
+    let failed = |state: &AppState| {
+        if let Ok(mut t) = state.catalog_failed_at.lock() {
+            *t = Some(Instant::now());
+        }
+    };
+    let resp = match state
         .http
         .get(format!("{CHUTES_LLM}/v1/models"))
         .send()
-        .await?;
-    if !resp.status().is_success() {
-        return Ok(Err(passthrough(resp).await?));
-    }
+        .await
+    {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            failed(state);
+            return match stale {
+                Some(b) => Ok(Ok(b)),
+                None => Ok(Err(passthrough(r).await?)),
+            };
+        }
+        Err(e) => {
+            failed(state);
+            return match stale {
+                Some(b) => Ok(Ok(b)),
+                None => Err(e.into()),
+            };
+        }
+    };
     let body = resp.bytes().await?;
     if let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&body) {
         state.prices.update_from_models(&doc);
@@ -1030,8 +1074,9 @@ async fn public_models(State(state): State<Shared>) -> Result<Response, ApiError
                 m["pricing"]["prompt"].as_f64()?,
                 m["pricing"]["completion"].as_f64()?,
             )?;
-            // nano-dollars par jeton → dollars par million de jetons.
-            let per_m = |nano: f64| (nano * price.multiplier / 1000.0 * 100.0).round() / 100.0;
+            // nano-dollars par jeton → dollars par million de jetons, arrondi au-dessus à quatre
+            // décimales : le prix affiché n'est jamais inférieur au prix facturé.
+            let per_m = |nano: f64| (nano * price.multiplier / 1000.0 * 10_000.0).ceil() / 10_000.0;
             Some(serde_json::json!({
                 "id": m["id"],
                 "chute_id": m["chute_id"],
@@ -1450,8 +1495,9 @@ const NRAS_GPU_URL: &str = "https://nras.attestation.nvidia.com/v3/attest/gpu";
 /// Taille maximale d'une preuve GPU relayée (8 GPU avec certificats : quelques centaines de Ko).
 const MAX_NRAS_BODY: usize = 1024 * 1024;
 
-/// Relais NRAS : NVIDIA refuse les appels venant d'un navigateur, et voit sinon l'IP de chaque
-/// utilisateur à chaque vérification. La passerelle transmet la preuve et rend la réponse telle
+/// Relais NRAS : NVIDIA refuse les appels venant d'un navigateur, et verrait sinon l'IP de chaque
+/// utilisateur à chaque vérification (le client ne prend plus chez NVIDIA que ses clés publiques,
+/// au plus une fois par heure). La passerelle transmet la preuve et rend la réponse telle
 /// quelle. Elle ne peut pas tricher : le client vérifie les jetons de NVIDIA avec les clés
 /// publiques qu'il prend lui-même chez NVIDIA. Réservé aux comptes, et seulement pour une preuve
 /// GPU (pas un relais ouvert).
@@ -1686,6 +1732,7 @@ async fn main() {
         instances_window: Mutex::new(Window::new(INSTANCES_PER_MINUTE)),
         evidence_window: Mutex::new(Window::new(EVIDENCE_PER_MINUTE)),
         models_cache: Mutex::new(None),
+        catalog_failed_at: std::sync::Mutex::new(None),
         shared_evidence: Mutex::new(HashMap::new()),
         meter,
     });

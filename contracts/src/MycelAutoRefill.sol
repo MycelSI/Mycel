@@ -17,9 +17,12 @@ interface IDepositFactory {
 /// délai minimal entre deux recharges) et autorise ce contrat à dépenser son jeton. Quand son
 /// solde baisse, l'opérateur de Mycel déclenche une recharge, dans ces règles seulement.
 /// @dev Garanties, même si la clé de l'opérateur était volée :
-/// - les fonds ne vont qu'à une adresse de dépôt de la fabrique Mycel (jamais ailleurs) ;
-/// - jamais plus que `maxPerPull` par recharge, `periodCap` par période, ni plus souvent que
-///   `minInterval` ;
+/// - les fonds ne vont qu'à une adresse de dépôt de la fabrique Mycel, **calculée par le
+///   contrat** à partir de l'utilisateur et d'un compteur (`nextSalt`) : l'opérateur ne choisit
+///   pas la destination, et ne peut donc pas diriger les fonds vers un devis de son propre compte ;
+/// - jamais plus que `maxPerPull` par recharge, ni plus souvent que `minInterval` ;
+/// - jamais plus que `periodCap` par fenêtre de `period`. Les fenêtres sont fixes : à la jonction
+///   de deux fenêtres, deux recharges proches peuvent totaliser jusqu'à 2 × `periodCap` ;
 /// - l'utilisateur arrête tout quand il veut (`revoke`, ou en retirant l'autorisation du jeton).
 /// Pas de propriétaire, pas de mise à jour, pas de pause : pour changer d'opérateur ou de
 /// fabrique, on déploie un nouveau contrat.
@@ -44,6 +47,9 @@ contract MycelAutoRefill {
 
     /// @notice Règle de chaque utilisateur (aucune si `token` est nul).
     mapping(address user => Rule) public rules;
+    /// @notice Recharges déjà faites par utilisateur. Jamais remis à zéro (même après `revoke`) :
+    /// chaque recharge a sa propre adresse de dépôt.
+    mapping(address user => uint256) public pulls;
 
     /// @notice Délai minimal imposé entre deux recharges, quoi que l'utilisateur demande.
     uint64 public constant MIN_INTERVAL_FLOOR = 1 hours;
@@ -115,9 +121,20 @@ contract MycelAutoRefill {
         return left < r.maxPerPull ? left : r.maxPerPull;
     }
 
-    /// @notice Recharge : prélève `amount` du jeton de `user` vers l'adresse de dépôt `salt`
-    /// de la fabrique (un devis créé par Mycel pour le compte de cet utilisateur).
-    function pull(address user, bytes32 salt, uint256 amount) external {
+    /// @notice Sel de la prochaine recharge de `user` : la passerelle crée d'avance le devis
+    /// correspondant, pour le compte de cet utilisateur.
+    function nextSalt(address user) public view returns (bytes32) {
+        return keccak256(abi.encode(address(this), user, pulls[user]));
+    }
+
+    /// @notice Adresse de dépôt de la prochaine recharge de `user`.
+    function nextDepositAddress(address user) external view returns (address) {
+        return factory.addressOf(nextSalt(user));
+    }
+
+    /// @notice Recharge : prélève `amount` du jeton de `user` vers l'adresse de dépôt de sa
+    /// prochaine recharge (`nextDepositAddress`).
+    function pull(address user, uint256 amount) external {
         if (msg.sender != operator) revert NotOperator();
         Rule storage r = rules[user];
         if (r.token == address(0)) revert NoRule();
@@ -131,6 +148,8 @@ contract MycelAutoRefill {
         // Effets avant l'appel externe.
         r.spentInPeriod += uint128(amount);
         r.lastPull = uint64(block.timestamp);
+        bytes32 salt = nextSalt(user);
+        pulls[user] += 1;
 
         address to = factory.addressOf(salt);
         (bool ok, bytes memory ret) = r.token.call(abi.encodeCall(IERC20Pull.transferFrom, (user, to, amount)));

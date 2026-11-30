@@ -25,11 +25,17 @@ Pour qui veut que son solde se recharge seul, sans signer à chaque fois. L'util
 règles (`setRule` : jeton, montant par recharge, plafond par période, délai minimal) et autorise le
 contrat à dépenser son USDC. Sous son seuil, l'opérateur de Mycel déclenche `pull`.
 
-- **Les fonds ne vont qu'à une adresse de dépôt de la fabrique** (`factory.addressOf(salt)`),
-  jamais ailleurs : la recharge suit ensuite le parcours habituel (crédit, puis balayage).
+- **Les fonds ne vont qu'à une adresse de dépôt de la fabrique, calculée par le contrat** à
+  partir du wallet de l'utilisateur et d'un compteur qui ne repart jamais de zéro
+  (`nextDepositAddress`). L'opérateur ne choisit pas la destination : même avec sa clé, on ne
+  peut pas diriger les fonds vers un devis de son propre compte. La passerelle lit cette adresse
+  d'avance et crée le devis correspondant pour le compte de l'utilisateur ; la recharge suit
+  ensuite le parcours habituel (crédit, puis balayage).
 - **Les limites tiennent même si la clé de l'opérateur est volée** : jamais plus que `maxPerPull`
-  par recharge, `periodCap` par période (au moins un jour), ni plus d'une recharge par
-  `minInterval` (au moins une heure). Baisser ses limites ne rouvre pas de crédit.
+  par recharge, ni plus d'une recharge par `minInterval` (au moins une heure), et au plus
+  `periodCap` par fenêtre de `period` (au moins un jour). Les fenêtres sont fixes : à la jonction
+  de deux fenêtres, deux recharges rapprochées peuvent totaliser jusqu'à 2 × `periodCap`.
+  Baisser ses limites ne rouvre pas de crédit.
 - **L'utilisateur arrête tout quand il veut** : `revoke`, ou en retirant l'autorisation du jeton.
 - Pas de propriétaire, pas de mise à jour, pas de pause.
 - **Vie privée** : la règle est publique sur la blockchain (on voit que ce wallet utilise la

@@ -57,44 +57,61 @@ contract MycelAutoRefillTest is Test {
     }
 
     function test_operatorRefillsToADepositAddressThatReachesTheCollector() public {
-        bytes32 salt = keccak256("devis 1");
+        bytes32 salt = refill.nextSalt(USER);
+        address deposit = refill.nextDepositAddress(USER);
+        assertEq(deposit, factory.addressOf(salt));
         vm.prank(OPERATOR);
-        refill.pull(USER, salt, 20 * USD);
-        address deposit = factory.addressOf(salt);
+        refill.pull(USER, 20 * USD);
         assertEq(usdc.balanceOf(deposit), 20 * USD);
         // La suite est le parcours habituel : la passerelle crédite puis balaie.
         factory.sweep(salt, address(usdc));
         assertEq(usdc.balanceOf(COLLECTOR), 20 * USD);
     }
 
+    function test_eachRefillHasItsOwnAddressEvenAfterRevoke() public {
+        address first = refill.nextDepositAddress(USER);
+        vm.prank(OPERATOR);
+        refill.pull(USER, 20 * USD);
+        address second = refill.nextDepositAddress(USER);
+        assertTrue(second != first);
+        // Arrêt puis reprise : le compteur ne repart pas de zéro, pas de réutilisation.
+        vm.startPrank(USER);
+        refill.revoke();
+        refill.setRule(address(usdc), uint128(20 * USD), uint128(50 * USD), 30 days, 1 days);
+        vm.stopPrank();
+        assertEq(refill.nextDepositAddress(USER), second);
+        // Une autre personne n'a jamais les mêmes adresses.
+        assertTrue(refill.nextDepositAddress(address(0xB0B)) != first);
+    }
+
     function test_onlyTheOperatorCanPull() public {
         vm.prank(address(0xBAD));
         vm.expectRevert(MycelAutoRefill.NotOperator.selector);
-        refill.pull(USER, keccak256("x"), 1 * USD);
+        refill.pull(USER, 1 * USD);
     }
 
     function test_limitsHoldEvenForTheOperator() public {
         vm.startPrank(OPERATOR);
         vm.expectRevert(MycelAutoRefill.OverPerPull.selector);
-        refill.pull(USER, keccak256("a"), 21 * USD);
+        refill.pull(USER, 21 * USD);
 
-        refill.pull(USER, keccak256("b"), 20 * USD);
+        refill.pull(USER, 20 * USD);
         vm.expectRevert(MycelAutoRefill.TooSoon.selector);
-        refill.pull(USER, keccak256("c"), 20 * USD);
+        refill.pull(USER, 20 * USD);
 
         vm.warp(block.timestamp + 1 days);
-        refill.pull(USER, keccak256("d"), 20 * USD);
+        refill.pull(USER, 20 * USD);
         vm.warp(block.timestamp + 1 days);
         // 40 $ déjà pris ce mois-ci : 20 $ de plus dépasseraient 50 $.
         vm.expectRevert(MycelAutoRefill.OverPeriodCap.selector);
-        refill.pull(USER, keccak256("e"), 20 * USD);
+        refill.pull(USER, 20 * USD);
         assertEq(refill.available(USER), 10 * USD);
-        refill.pull(USER, keccak256("f"), 10 * USD);
+        refill.pull(USER, 10 * USD);
 
         // Nouvelle période : le plafond repart.
         vm.warp(block.timestamp + 30 days);
         assertEq(refill.available(USER), 20 * USD);
-        refill.pull(USER, keccak256("g"), 20 * USD);
+        refill.pull(USER, 20 * USD);
         vm.stopPrank();
         assertEq(usdc.balanceOf(USER), 1000 * USD - 70 * USD);
     }
@@ -104,7 +121,7 @@ contract MycelAutoRefillTest is Test {
         refill.revoke();
         vm.prank(OPERATOR);
         vm.expectRevert(MycelAutoRefill.NoRule.selector);
-        refill.pull(USER, keccak256("x"), 1 * USD);
+        refill.pull(USER, 1 * USD);
         assertEq(refill.available(USER), 0);
     }
 
@@ -113,12 +130,12 @@ contract MycelAutoRefillTest is Test {
         usdc.approve(address(refill), 0);
         vm.prank(OPERATOR);
         vm.expectRevert();
-        refill.pull(USER, keccak256("x"), 1 * USD);
+        refill.pull(USER, 1 * USD);
     }
 
     function test_lowerLimitsDoNotReopenCredit() public {
         vm.prank(OPERATOR);
-        refill.pull(USER, keccak256("a"), 20 * USD);
+        refill.pull(USER, 20 * USD);
         // L'utilisateur baisse son plafond à 25 $ : il ne reste que 5 $ ce mois-ci.
         vm.prank(USER);
         refill.setRule(address(usdc), uint128(20 * USD), uint128(25 * USD), 30 days, 1 days);
@@ -126,19 +143,19 @@ contract MycelAutoRefillTest is Test {
         assertEq(refill.available(USER), 5 * USD);
         vm.prank(OPERATOR);
         vm.expectRevert(MycelAutoRefill.OverPeriodCap.selector);
-        refill.pull(USER, keccak256("b"), 6 * USD);
+        refill.pull(USER, 6 * USD);
     }
 
     function test_capLoweredBelowWhatWasTakenMeansNothingLeft() public {
         vm.prank(OPERATOR);
-        refill.pull(USER, keccak256("a"), 20 * USD);
+        refill.pull(USER, 20 * USD);
         vm.prank(USER);
         refill.setRule(address(usdc), uint128(10 * USD), uint128(15 * USD), 30 days, 1 days);
         vm.warp(block.timestamp + 1 days);
         assertEq(refill.available(USER), 0);
         vm.prank(OPERATOR);
         vm.expectRevert(MycelAutoRefill.OverPeriodCap.selector);
-        refill.pull(USER, keccak256("b"), 1 * USD);
+        refill.pull(USER, 1 * USD);
     }
 
     function test_nonsensicalRulesAreRefused() public {
@@ -161,7 +178,7 @@ contract MycelAutoRefillTest is Test {
             vm.warp(block.timestamp + uint256(gaps[i] % 3 days));
             uint256 a = uint256(amounts[i]) % (25 * USD) + 1;
             vm.prank(OPERATOR);
-            try refill.pull(USER, keccak256(abi.encode(i)), a) {
+            try refill.pull(USER, a) {
                 took += a;
             } catch {}
         }

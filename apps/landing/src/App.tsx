@@ -9,7 +9,13 @@ import Pricing from './pages/Pricing'
 import { usePath } from './router'
 
 function Page({ path }: { path: string }) {
-  const p = decodeURIComponent(path).replace(/\/+$/, '') || '/'
+  let decoded = path
+  try {
+    decoded = decodeURIComponent(path)
+  } catch {
+    // Adresse mal encodée (« %E0%A4%A ») : on garde le texte brut, qui mène à la page 404.
+  }
+  const p = decoded.replace(/\/+$/, '') || '/'
   if (p === '/') return <Home />
   if (p === '/api') return <Api />
   if (p === '/models') return <Models />

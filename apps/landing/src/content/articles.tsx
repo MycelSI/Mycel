@@ -107,9 +107,9 @@ export const articles: Article[] = [
           <li>
             <strong>Confidential GPUs.</strong> Each NVIDIA GPU proves itself through NVIDIA’s
             attestation service: genuine hardware, expected measurements, secure boot on, debug off,
-            same nonce. Our relay forwards that request so NVIDIA never sees your IP — it cannot
-            alter the answer, because the app verifies NVIDIA’s signatures with keys it fetches from
-            NVIDIA itself.
+            same nonce. Our relay forwards each check, so NVIDIA doesn’t see who is verifying what. It
+            cannot alter the answer, because the app verifies NVIDIA’s signatures with public keys it
+            downloads from NVIDIA itself, at most once an hour.
           </li>
           <li>
             <strong>Fresh.</strong> When proofs are shared between users, their nonce comes from a
@@ -296,6 +296,14 @@ export const articles: Article[] = [
           </li>
         </ul>
         <p>It does not see your messages, the answers, or which payment funded a given conversation.</p>
+        <h2>Public verification data</h2>
+        <p>
+          To check the machines, your device downloads public data directly from its source: Intel’s
+          certificate status (through Phala’s mirror), NVIDIA’s signing keys, Chutes’ list of
+          official images and the drand randomness beacon. Those services can see your IP address
+          when that happens — not what you ask, and not which conversation it is for. Downloads are
+          cached so they happen rarely; Nym access will hide them too.
+        </p>
         <h2>The compute provider sees</h2>
         <p>
           Requests coming from the Mycel relay — not from you — with the model and token counts. The

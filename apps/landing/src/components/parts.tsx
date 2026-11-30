@@ -46,7 +46,8 @@ export function tags(m: Model) {
 }
 
 export function usd(n: number) {
-  return `$${n.toFixed(2)}`
+  // Sous un centime, quatre décimales : un prix minuscule ne doit pas s'afficher « $0.00 ».
+  return n > 0 && n < 0.01 ? `$${n.toFixed(4)}` : `$${n.toFixed(2)}`
 }
 
 /** Ce que voit chaque partie. Le tableau doit rester vrai : le mettre à jour avec le code. */

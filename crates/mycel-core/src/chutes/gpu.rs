@@ -54,6 +54,30 @@ struct Jwk {
     x5c: Vec<String>,
 }
 
+/// Clés publiques de NVIDIA, gardées une heure : elles changent rarement, et chaque
+/// téléchargement montre à NVIDIA l'adresse IP de l'appareil.
+static JWKS_CACHE: std::sync::Mutex<Option<(web_time::Instant, std::sync::Arc<Jwks>)>> =
+    std::sync::Mutex::new(None);
+const JWKS_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Clés publiques de NVIDIA, prises directement chez NVIDIA (jamais par la passerelle, qui
+/// pourrait sinon en substituer d'autres). `fresh` force un nouveau téléchargement.
+async fn nvidia_keys(http: &reqwest::Client, fresh: bool) -> Result<std::sync::Arc<Jwks>, Error> {
+    if !fresh
+        && let Ok(cache) = JWKS_CACHE.lock()
+        && let Some((at, keys)) = cache.as_ref()
+        && at.elapsed() < JWKS_TTL
+    {
+        return Ok(keys.clone());
+    }
+    let keys: std::sync::Arc<Jwks> =
+        std::sync::Arc::new(http.get(NRAS_JWKS_URL).send().await?.json().await?);
+    if let Ok(mut cache) = JWKS_CACHE.lock() {
+        *cache = Some((web_time::Instant::now(), keys.clone()));
+    }
+    Ok(keys)
+}
+
 /// Vérifie la signature ES384 d'un JWT et renvoie ses claims.
 fn verify_jwt(token: &str, jwks: &Jwks) -> Result<Value, Error> {
     let mut parts = token.split('.');
@@ -230,9 +254,10 @@ fn verify_nras_response(
 }
 
 /// Fait attester par NRAS la preuve GPU d'une instance. `binding_hex` est le nonce attendu.
-/// `nras_url` : NRAS lui-même, ou le relais de la passerelle (qui cache l'IP du client à NVIDIA
-/// et sert le navigateur, que NRAS refuse). Le relais ne peut pas tricher : les jetons sont
-/// vérifiés ici avec les clés publiques prises directement chez NVIDIA.
+/// `nras_url` : NRAS lui-même, ou le relais de la passerelle (NRAS refuse les navigateurs, et le
+/// relais lui cache l'IP du client pour chaque vérification). Le relais ne peut pas tricher : les
+/// jetons sont vérifiés ici avec les clés publiques prises directement chez NVIDIA, au plus une
+/// fois par heure (NVIDIA voit alors l'IP de l'appareil, mais rien de la vérification).
 pub async fn verify_gpus(
     http: &reqwest::Client,
     nras_url: &str,
@@ -274,12 +299,19 @@ pub async fn verify_gpus(
         return Err(fail(format!("NRAS a répondu {status} : {text}")));
     }
     let resp: Value = serde_json::from_str(&text)?;
-    let jwks: Jwks = http.get(NRAS_JWKS_URL).send().await?.json().await?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| fail("horloge système invalide"))?
         .as_secs();
-    verify_nras_response(&resp, &jwks, binding_hex, gpu_evidence.len(), now)
+    let keys = nvidia_keys(http, false).await?;
+    match verify_nras_response(&resp, &keys, binding_hex, gpu_evidence.len(), now) {
+        Ok(r) => Ok(r),
+        // NVIDIA a peut-être changé de clé depuis la mise en cache : une seule nouvelle tentative.
+        Err(_) => {
+            let keys = nvidia_keys(http, true).await?;
+            verify_nras_response(&resp, &keys, binding_hex, gpu_evidence.len(), now)
+        }
+    }
 }
 
 #[cfg(test)]
