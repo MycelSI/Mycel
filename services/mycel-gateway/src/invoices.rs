@@ -355,12 +355,13 @@ pub fn unix_now() -> u64 {
 struct Rates {
     /// TAO Intents (USDC Ethereum → TAO natif), pour un lot de référence.
     conversion_bps: i64,
-    /// Across (USDG Robinhood → USDC Ethereum), pour un lot de référence.
-    across_bps: i64,
+    /// Across (USDG Robinhood → USDC Ethereum), pour un lot de référence. Absent si Across ne
+    /// répond pas ou demande trop : seuls les dépôts en USDG sont alors suspendus.
+    across_bps: Option<i64>,
     eth_usd_nano: u128,
     /// Prix du gas par chaîne, en wei.
     gas_price_ethereum: u128,
-    gas_price_robinhood: u128,
+    gas_price_robinhood: Option<u128>,
 }
 
 #[derive(Default)]
@@ -450,11 +451,13 @@ impl RateCache {
             rpc(http, &robinhood_rpc, "eth_gasPrice", serde_json::json!([])),
         );
         let r = Rates {
-            conversion_bps: conv?,
-            across_bps: across?,
+            // TAO Intents injoignable : on compte le coût maximal accepté, puisque ChangeNOW
+            // peut convertir à sa place. Le client paie un peu plus, le service reste ouvert.
+            conversion_bps: conv.unwrap_or(MAX_RATE_BPS),
+            across_bps: across.ok(),
             eth_usd_nano: price?,
             gas_price_ethereum: quantity(&g_eth?).ok_or(())?,
-            gas_price_robinhood: quantity(&g_rh?).ok_or(())?,
+            gas_price_robinhood: g_rh.ok().as_ref().and_then(quantity),
         };
         *c = Some((Instant::now(), r));
         Ok(r)
@@ -474,26 +477,27 @@ impl Fees {
     }
 }
 
-/// Frais pour `credit` nano-dollars de crédit, d'après des taux mesurés.
-fn fees_for(method: Method, credit: i64, r: &Rates) -> Fees {
+/// Frais pour `credit` nano-dollars de crédit, d'après des taux mesurés. `None` si un taux
+/// propre à ce moyen de paiement manque.
+fn fees_for(method: Method, credit: i64, r: &Rates) -> Option<Fees> {
     let converted = credit * CONVERTED_SHARE_NUM / CONVERTED_SHARE_DEN;
     let bps = r.conversion_bps
         + SAFETY_BPS
         + match method {
             Method::EthereumUsdc => 0,
-            Method::RobinhoodUsdg => r.across_bps,
+            Method::RobinhoodUsdg => r.across_bps?,
         };
     let conversion = ((converted * bps) as u128).div_ceil(10_000) as i64;
     let gas_price = match method {
         Method::EthereumUsdc => r.gas_price_ethereum,
-        Method::RobinhoodUsdg => r.gas_price_robinhood,
+        Method::RobinhoodUsdg => r.gas_price_robinhood?,
     };
     // wei × nano$/ETH / 10¹⁸
     let network = (u128::from(SWEEP_GAS) * gas_price * r.eth_usd_nano).div_ceil(10u128.pow(18));
-    Fees {
+    Some(Fees {
         conversion,
         network: i64::try_from(network).unwrap_or(i64::MAX),
-    }
+    })
 }
 
 /// Montant à envoyer, en unités du jeton (6 décimales), arrondi au centime supérieur.
@@ -570,7 +574,7 @@ pub async fn quote(
     // Au centime.
     let credit = ((credit_usd * 100.0).round() as i64) * (NANO / 100);
     let r = rates.get(http, cfg).await.map_err(|_| QuoteError::Rates)?;
-    let fees = fees_for(method, credit, &r);
+    let fees = fees_for(method, credit, &r).ok_or(QuoteError::Rates)?;
     let send = send_units(credit, &fees);
     let mut salt = [0u8; 32];
     let mut id = [0u8; 16];
@@ -700,12 +704,12 @@ mod tests {
     fn rates() -> Rates {
         Rates {
             conversion_bps: 150,
-            across_bps: 8,
+            across_bps: Some(8),
             // 3000 $ l'ETH.
             eth_usd_nano: 3000 * NANO as u128,
             // 0,04 gwei.
             gas_price_ethereum: 40_000_000,
-            gas_price_robinhood: 20_000_000,
+            gas_price_robinhood: Some(20_000_000),
         }
     }
 
@@ -729,7 +733,7 @@ mod tests {
     #[test]
     fn fees_and_amount_for_100_dollars() {
         let credit = 100 * NANO;
-        let f = fees_for(Method::EthereumUsdc, credit, &rates());
+        let f = fees_for(Method::EthereumUsdc, credit, &rates()).unwrap();
         // 66,67 $ convertis à 1,50 % + 0,25 % = 1,1667 $.
         assert_eq!(f.conversion, 1_166_666_667);
         // 150 000 gas × 0,04 gwei × 3000 $ = 0,018 $.
@@ -737,7 +741,7 @@ mod tests {
         // 101,181… → 101,19 USDC.
         assert_eq!(send_units(credit, &f), 101_190_000);
         // L'USDG ajoute Across.
-        let g = fees_for(Method::RobinhoodUsdg, credit, &rates());
+        let g = fees_for(Method::RobinhoodUsdg, credit, &rates()).unwrap();
         assert!(g.conversion > f.conversion);
     }
 
@@ -766,17 +770,17 @@ mod tests {
         };
         let r = RateCache::default().get(&http, &cfg).await.unwrap();
         println!(
-            "TAO Intents {} pb, Across {} pb, ETH {:.2} $, gas Ethereum {:.3} gwei, Robinhood {:.3} gwei",
+            "TAO Intents {} pb, Across {:?} pb, ETH {:.2} $, gas Ethereum {:.3} gwei, Robinhood {:?} wei",
             r.conversion_bps,
             r.across_bps,
             r.eth_usd_nano as f64 / 1e9,
             r.gas_price_ethereum as f64 / 1e9,
-            r.gas_price_robinhood as f64 / 1e9
+            r.gas_price_robinhood
         );
         for m in Method::ALL {
             for usd in [20, 100, 1000] {
                 let credit = usd * NANO;
-                let f = fees_for(m, credit, &r);
+                let f = fees_for(m, credit, &r).unwrap();
                 let send = send_units(credit, &f);
                 println!(
                     "{:<15} {usd:>5} $ de crédit : envoyer {:.2} {} (conversion {:.2} $, réseau {:.4} $)",

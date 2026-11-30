@@ -33,6 +33,9 @@ pub const MAX_TOPUP_USD: f64 = 500.0;
 /// Frais acceptés au plus sur un devis (conversion et réseau), en part du crédit : au-delà, le
 /// devis est refusé sans rien payer.
 pub const MAX_FEE_SHARE: f64 = 0.05;
+/// Frais fixes acceptés en plus, en dollars : le gas du balayage de l'adresse de dépôt ne dépend
+/// pas du montant, et pèserait trop sur une petite recharge.
+pub const MAX_FIXED_FEE_USD: f64 = 2.0;
 /// Attente maximale du crédit après le paiement.
 pub const MAX_CREDIT_WAIT: Duration = Duration::from_secs(20 * 60);
 
@@ -150,7 +153,9 @@ pub fn check_quote(v: &serde_json::Value, method: Method, credit_usd: f64) -> Re
     // Le montant envoyé, en dollars (1 unité = 10⁻⁶ $), doit couvrir le crédit sans dépasser
     // le plafond de frais.
     let send_usd = send_units.saturating_to::<u64>() as f64 / 1e6;
-    if send_usd < credit_usd || send_usd > credit_usd * (1.0 + MAX_FEE_SHARE) + 0.01 {
+    if send_usd < credit_usd
+        || send_usd > credit_usd * (1.0 + MAX_FEE_SHARE) + MAX_FIXED_FEE_USD + 0.01
+    {
         return Err(bad(&format!(
             "{send_usd:.2} $ demandés pour {credit_usd:.2} $ de crédit"
         )));
@@ -349,8 +354,11 @@ mod tests {
             &|v| v["address"] = "0x0000000000000000000000000000000000000000".into()
         ));
         assert!(check(&|v| v["credit_usd"] = 200.0.into()));
-        // Frais au-delà de 5 %.
-        assert!(check(&|v| v["send_units"] = "21500000".into()));
+        // Frais au-delà de 5 % + 2 $ fixes (gas du balayage).
+        assert!(check(&|v| v["send_units"] = "23500000".into()));
+        let mut v = quote_json();
+        v["send_units"] = "22900000".into();
+        assert!(check_quote(&v, Method::EthereumUsdc, 20.0).is_ok());
         // Moins que le crédit.
         assert!(check(&|v| v["send_units"] = "19000000".into()));
         assert!(check(&|v| v["invoice"] = "../admin".into()));

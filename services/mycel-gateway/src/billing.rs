@@ -239,9 +239,13 @@ fn conversion_fee_share(conv_fee: i64, before: i64, after: i64, quoted: i64) -> 
 pub const MAX_OPEN_QUOTES_PER_ACCOUNT: i64 = 3;
 /// Dépôts surveillés en même temps, tous comptes confondus.
 pub const MAX_OPEN_INVOICES: i64 = 5_000;
+/// Devis expirés encore surveillés (paiements en retard), tous comptes confondus.
+pub const MAX_EXPIRED_WATCHED: i64 = 20_000;
 
 /// Compteur : part Chutes des dépôts et de l'usage, pas encore convertie en TAO.
 pub const TO_CONVERT: &str = "to_convert";
+/// Compteur : TAO arrivé (en gwei) pas encore rapproché d'une conversion en cours.
+pub const TAO_ARRIVED: &str = "tao_arrived_gwei";
 
 /// Soldes (SQLite, écrits à chaque débit) et réserves (en mémoire).
 pub struct Ledger {
@@ -294,6 +298,14 @@ impl Ledger {
                  amount  TEXT NOT NULL,
                  tx      TEXT,
                  note    TEXT
+             );
+             -- Conversions en TAO envoyées mais pas encore livrées (TAO Intents, ChangeNOW).
+             CREATE TABLE IF NOT EXISTS conversions (
+                 id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                 route        TEXT NOT NULL,
+                 amount       INTEGER NOT NULL,
+                 expected_gwei INTEGER NOT NULL,
+                 opened_at    INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS epochs (
                  epoch    INTEGER PRIMARY KEY,
@@ -463,13 +475,33 @@ impl Ledger {
             params![account.as_slice(), now],
             |r| r.get(0),
         )?;
+        // Le plafond global ne compte que les devis encore valables et les dépôts en délai de
+        // grâce : des devis expirés jamais payés ne doivent pas bloquer tout le monde.
         let open: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM invoices WHERE status IN (0, 2)",
-            [],
+            "SELECT COUNT(*) FROM invoices
+             WHERE (status = 0 AND expires_at >= ?1) OR status = 2",
+            params![now],
             |r| r.get(0),
         )?;
         if mine >= MAX_OPEN_QUOTES_PER_ACCOUNT || open >= MAX_OPEN_INVOICES {
             return Ok(false);
+        }
+        // Les devis expirés restent surveillés (lentement) pour créditer un paiement en retard.
+        // Au-delà de MAX_EXPIRED_WATCHED, les plus anciens qui n'ont rien reçu sont oubliés plus
+        // tôt que prévu : la surveillance reste bornée même sous une inondation de devis.
+        let expired: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM invoices WHERE status = 0 AND expires_at < ?1",
+            params![now],
+            |r| r.get(0),
+        )?;
+        if expired >= MAX_EXPIRED_WATCHED {
+            tx.execute(
+                "DELETE FROM invoices WHERE rowid IN (
+                     SELECT rowid FROM invoices
+                     WHERE status = 0 AND expires_at < ?1 AND credited = 0
+                     ORDER BY expires_at LIMIT ?2)",
+                params![now, expired - MAX_EXPIRED_WATCHED + 1],
+            )?;
         }
         tx.execute(
             "INSERT INTO invoices (id, salt, method, account, send_units, credit, expires_at,
@@ -668,6 +700,7 @@ impl Ledger {
     }
 
     /// Ajoute `delta` (positif ou négatif) à un compteur.
+    #[cfg(test)]
     pub fn counter_add(&self, name: &str, delta: i64) -> rusqlite::Result<()> {
         self.db.lock().map_err(|_| poisoned())?.execute(
             "INSERT INTO counters (name, value) VALUES (?1, ?2)
@@ -730,6 +763,92 @@ impl Ledger {
         })
         .map(|rows| rows.filter_map(Result::ok).collect())
         .unwrap_or_default()
+    }
+
+    /// Conversion envoyée : la part Chutes quitte `to_convert`, et la conversion attend que son
+    /// TAO arrive sur le portefeuille chaud.
+    pub fn open_conversion(
+        &self,
+        route: &str,
+        amount: i64,
+        expected_gwei: i64,
+        now: u64,
+    ) -> rusqlite::Result<()> {
+        let mut db = self.db.lock().map_err(|_| poisoned())?;
+        let tx = db.transaction()?;
+        tx.execute(
+            "INSERT INTO conversions (route, amount, expected_gwei, opened_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![route, amount, expected_gwei, now as i64],
+        )?;
+        tx.execute(
+            "INSERT INTO counters (name, value) VALUES (?1, ?2)
+             ON CONFLICT(name) DO UPDATE SET value = value + excluded.value",
+            params![TO_CONVERT, -amount],
+        )?;
+        tx.commit()
+    }
+
+    /// Rapproche le TAO arrivé (`arrived_gwei`, depuis le dernier appel) des conversions en
+    /// cours, de la plus ancienne à la plus récente : une conversion est livrée quand le TAO
+    /// arrivé couvre 97 % de ce qu'elle annonçait. Une conversion non livrée après `timeout`
+    /// secondes est jugée remboursée (l'USDC revient au portefeuille chaud) : sa part Chutes est
+    /// remise dans `to_convert`. Renvoie les conversions remises : (route, montant).
+    pub fn settle_conversions(
+        &self,
+        arrived_gwei: i64,
+        now: u64,
+        timeout: u64,
+    ) -> rusqlite::Result<Vec<(String, i64)>> {
+        let mut db = self.db.lock().map_err(|_| poisoned())?;
+        let tx = db.transaction()?;
+        let open: Vec<(i64, String, i64, i64, i64)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, route, amount, expected_gwei, opened_at FROM conversions ORDER BY id",
+            )?;
+            stmt.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?
+        };
+        let mut pool: i64 = tx
+            .query_row(
+                "SELECT value FROM counters WHERE name = ?1",
+                params![TAO_ARRIVED],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        // Du TAO arrivé sans conversion en cours (autre source) ne compte pour rien.
+        pool = if open.is_empty() {
+            0
+        } else {
+            pool.saturating_add(arrived_gwei.max(0))
+        };
+        let mut restored = Vec::new();
+        for (id, route, amount, expected, opened_at) in open {
+            if pool >= expected * 97 / 100 {
+                pool = (pool - expected).max(0);
+                tx.execute("DELETE FROM conversions WHERE id = ?1", params![id])?;
+            } else if now.saturating_sub(opened_at as u64) > timeout {
+                tx.execute("DELETE FROM conversions WHERE id = ?1", params![id])?;
+                tx.execute(
+                    "INSERT INTO counters (name, value) VALUES (?1, ?2)
+                     ON CONFLICT(name) DO UPDATE SET value = value + excluded.value",
+                    params![TO_CONVERT, amount],
+                )?;
+                restored.push((route, amount));
+            } else {
+                // Les plus récentes attendent leur tour : le TAO arrive dans l'ordre d'envoi.
+                break;
+            }
+        }
+        tx.execute(
+            "INSERT INTO counters (name, value) VALUES (?1, ?2)
+             ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+            params![TAO_ARRIVED, pool],
+        )?;
+        tx.commit()?;
+        Ok(restored)
     }
 
     /// Valeur d'un compteur, en nano-dollars.
@@ -1079,6 +1198,87 @@ mod tests {
             l.create_invoice(&[7; 16], &[0; 32], "ethereum:usdc", &id, 1, 1, 0, exp)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn undelivered_conversions_are_converted_again() {
+        let l = Ledger::in_memory();
+        l.counter_add(TO_CONVERT, 300 * NANO).unwrap();
+        // Deux conversions de 100 $ : 0,5 TAO chacune annoncée.
+        l.open_conversion("TAO Intents", 100 * NANO, 500_000_000, 1_000)
+            .unwrap();
+        l.open_conversion("ChangeNOW", 100 * NANO, 500_000_000, 1_010)
+            .unwrap();
+        assert_eq!(l.counter(TO_CONVERT), 100 * NANO);
+        // La première livre 0,49 TAO (98 % : livrée) ; la seconde rien.
+        assert!(
+            l.settle_conversions(490_000_000, 2_000, 3_600)
+                .unwrap()
+                .is_empty()
+        );
+        // Du TAO qui n'est pas encore assez : on attend.
+        assert!(
+            l.settle_conversions(100_000_000, 3_000, 3_600)
+                .unwrap()
+                .is_empty()
+        );
+        // Délai dépassé : la seconde est remise à convertir.
+        let r = l.settle_conversions(0, 1_010 + 3_601, 3_600).unwrap();
+        assert_eq!(r, vec![("ChangeNOW".to_string(), 100 * NANO)]);
+        assert_eq!(l.counter(TO_CONVERT), 200 * NANO);
+        // Plus rien en cours : le TAO d'une autre source ne compte pas pour la suite.
+        l.settle_conversions(900_000_000, 9_000, 3_600).unwrap();
+        assert_eq!(l.counter(TAO_ARRIVED), 0);
+    }
+
+    #[test]
+    fn expired_quotes_do_not_block_everyone() {
+        let l = Ledger::in_memory();
+        let now = crate::invoices::unix_now();
+        // Beaucoup de devis expirés jamais payés (insérés directement, comme après des jours).
+        {
+            let db = l.db.lock().unwrap();
+            for i in 0..(MAX_EXPIRED_WATCHED + 10) {
+                let mut id = [0u8; 16];
+                id[..8].copy_from_slice(&i.to_le_bytes());
+                db.execute(
+                    "INSERT INTO invoices (id, salt, method, account, send_units, credit,
+                                           expires_at)
+                     VALUES (?1, ?2, 'ethereum:usdc', ?3, '1', 1, ?4)",
+                    params![
+                        id.as_slice(),
+                        [0u8; 32].as_slice(),
+                        account_id("x").as_slice(),
+                        (now - 1000 - i as u64) as i64
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        let id = account_id("nouveau");
+        assert!(
+            l.create_invoice(
+                &[0xff; 16],
+                &[0; 32],
+                "ethereum:usdc",
+                &id,
+                1,
+                1,
+                0,
+                now + 900
+            )
+            .unwrap()
+        );
+        let expired: i64 =
+            l.db.lock()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM invoices WHERE status = 0 AND expires_at < ?1",
+                    params![now as i64],
+                    |r| r.get(0),
+                )
+                .unwrap();
+        assert!(expired < MAX_EXPIRED_WATCHED);
     }
 
     #[test]

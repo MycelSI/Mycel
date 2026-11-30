@@ -116,6 +116,9 @@ const ACROSS_SPOKE_ROBINHOOD: Address = address!("D29C85F15DF544bA632C9E25829fd2
 const RPC_SUBTENSOR: &str = "https://lite.chain.opentensor.ai";
 const CHUTES_API: &str = "https://api.chutes.ai";
 
+/// Réponse des commandes admin quand un tour de l'exécuteur est en cours.
+const BUSY: &str = "un tour de l'exécuteur est en cours, réessayer dans quelques minutes";
+
 pub const EVERY: Duration = Duration::from_secs(5 * 60);
 /// Taille des lots de conversion, en dollars.
 pub const BATCH_MIN_USD: i64 = 500;
@@ -132,6 +135,10 @@ pub const MAX_CONVERSION_BPS: i64 = 300;
 /// frais fixes du solveur pèsent lourd.
 pub const MAX_FORCED_CONVERSION_BPS: i64 = 1000;
 pub const MAX_PROTOCOL_FEE_BPS: u16 = 50;
+/// Une conversion dont le TAO n'est pas arrivé dans ce délai est jugée remboursée (12 h : les
+/// échanges ChangeNOW en vérification peuvent être lents). Si le TAO arrive quand même après,
+/// Chutes est simplement payé d'avance.
+pub const CONVERSION_TIMEOUT_SECS: u64 = 12 * 3600;
 /// Fonds de roulement gardés sur le portefeuille chaud, en dollars.
 pub const FLOAT_USD: i64 = 10;
 /// Envoi minimal vers la trésorerie froide, en dollars.
@@ -357,6 +364,11 @@ fn pick_route(routes: Vec<Route>, max_bps: i64, errors: &mut Vec<String>) -> Opt
     best
 }
 
+/// Wei → gwei, pour les compteurs SQLite (entiers 64 bits).
+fn gwei(wei: U256) -> i64 {
+    i64::try_from(wei / U256::from(1_000_000_000u64)).unwrap_or(i64::MAX)
+}
+
 /// Dollars (nano) → unités d'un stablecoin à 6 décimales.
 fn units(nano: i64) -> U256 {
     U256::from((nano.max(0) / 1000) as u64)
@@ -469,6 +481,8 @@ impl Executor {
                 if let Err(m) = self.forward_tao(to).await {
                     self.log("error", "bittensor", "-", None, &m);
                 }
+                // Délais dépassés, même sans TAO arrivé à ce tour.
+                self.settle_conversions(0);
                 if let Err(m) = self.convert(c.balance_usd).await {
                     self.log("error", "ethereum", "-", None, &m);
                 }
@@ -571,7 +585,27 @@ impl Executor {
             Some(&format!("{:#x}", receipt.transaction_hash)),
             to_ss58,
         );
+        self.settle_conversions(gwei(amount));
         Ok(())
+    }
+
+    /// Rapproche le TAO arrivé des conversions en cours ; une conversion jamais livrée remet sa
+    /// part Chutes à convertir (l'USDC remboursé est sur le portefeuille chaud).
+    fn settle_conversions(&self, arrived_gwei: i64) {
+        match self.ledger.settle_conversions(
+            arrived_gwei,
+            invoices::unix_now(),
+            CONVERSION_TIMEOUT_SECS,
+        ) {
+            Ok(restored) => {
+                for (route, amount) in restored {
+                    let note =
+                        format!("conversion {route} non livrée : part Chutes remise à convertir");
+                    self.log("error", "ethereum", &usd_str(amount), None, &note);
+                }
+            }
+            Err(m) => self.log("error", "-", "-", None, &format!("rapprochement : {m}")),
+        }
     }
 
     async fn stable_balance(&self, m: Method) -> R<U256> {
@@ -618,10 +652,12 @@ impl Executor {
         let max_bps = max_bps
             .unwrap_or(MAX_CONVERSION_BPS)
             .clamp(0, MAX_FORCED_CONVERSION_BPS);
-        let _busy = self.busy.lock().await;
+        let _busy = self.busy.try_lock().map_err(|_| BUSY.to_string())?;
         let due = self.ledger.counter(TO_CONVERT);
         let want = match usd {
-            Some(u) if u.is_finite() && u > 0.0 => (u * 100.0).round() as i64 * (NANO / 100),
+            Some(u) if u.is_finite() && u > 0.0 => {
+                (u.min(BATCH_MAX_USD as f64) * 100.0).round() as i64 * (NANO / 100)
+            }
             Some(_) => return Err("montant invalide".into()),
             None => due,
         }
@@ -655,7 +691,7 @@ impl Executor {
     /// Balayage forcé (admin) : termine le délai de grâce des dépôts dont le devis a expiré,
     /// puis balaie tout de suite au lieu d'attendre 24 h.
     pub async fn sweep_now(&self) -> R<usize> {
-        let _busy = self.busy.lock().await;
+        let _busy = self.busy.try_lock().map_err(|_| BUSY.to_string())?;
         let n = self.ledger.end_grace(invoices::unix_now());
         self.sweep().await?;
         Ok(n)
@@ -793,7 +829,7 @@ impl Executor {
         };
         let name = route.name();
         match route {
-            Route::Intents(q) => self.open_tao_intent(amount, q).await?,
+            Route::Intents(q) => self.open_tao_intent(amount, q, max_bps).await?,
             Route::ChangeNow(q) => self.send_changenow(amount, q).await?,
         }
         Ok(name)
@@ -950,8 +986,11 @@ impl Executor {
         if !receipt.status() {
             return Err("envoi à ChangeNOW : transaction échouée".into());
         }
-        // En cas d'échec de l'échange, ChangeNOW rembourse l'USDC au portefeuille chaud.
-        self.ledger.counter_add(TO_CONVERT, -amount).map_err(s)?;
+        // En cas d'échec de l'échange, ChangeNOW rembourse l'USDC au portefeuille chaud ; la
+        // part Chutes est alors remise à convertir (voir `settle_conversions`).
+        self.ledger
+            .open_conversion("ChangeNOW", amount, gwei(expected), invoices::unix_now())
+            .map_err(s)?;
         self.log(
             "convert",
             "ethereum",
@@ -1010,21 +1049,17 @@ impl Executor {
         })
     }
 
-    async fn open_tao_intent(&self, amount: i64, q: IntentsQuote) -> R<()> {
-        let IntentsQuote {
-            settler,
-            output,
-            rate_bps: rate,
-            fill_deadline,
-        } = q;
+    async fn open_tao_intent(&self, amount: i64, q: IntentsQuote, max_bps: i64) -> R<()> {
+        let settler = q.settler;
         let input = units(amount);
-        let shown = format!(
-            "{} → {:.4} TAO",
-            usd_str(amount),
-            output.saturating_to::<u128>() as f64 / 1e18
-        );
         if self.cfg.dry_run {
-            self.log("convert", "ethereum", &shown, None, &format!("{rate} pb"));
+            let shown = format!(
+                "{} → {:.4} TAO",
+                usd_str(amount),
+                q.output.saturating_to::<u128>() as f64 / 1e18
+            );
+            let note = format!("{} pb", q.rate_bps);
+            self.log("convert", "ethereum", &shown, None, &note);
             return Ok(());
         }
         let p = ProviderBuilder::new()
@@ -1049,6 +1084,32 @@ impl Executor {
                 "TAO Intents : frais du protocole trop élevés ({fee} pb)"
             ));
         }
+        approve_exact(&p, USDC_ETHEREUM, self.cfg.hot, settler, input).await?;
+        // L'autorisation et les autres devis ont pu prendre du temps : un devis trop proche de
+        // sa date limite est refait, pour que l'ordre ait le temps d'être livré.
+        let q = if u64::from(q.fill_deadline) < invoices::unix_now() + 180 {
+            let n = self.quote_intents(amount).await?;
+            if n.settler != settler {
+                return Err("TAO Intents : contrat changé entre deux devis".into());
+            }
+            if n.rate_bps > max_bps {
+                return Err(format!("TAO Intents : coût trop élevé ({} pb)", n.rate_bps));
+            }
+            n
+        } else {
+            q
+        };
+        let IntentsQuote {
+            output,
+            rate_bps: rate,
+            fill_deadline,
+            ..
+        } = q;
+        let shown = format!(
+            "{} → {:.4} TAO",
+            usd_str(amount),
+            output.saturating_to::<u128>() as f64 / 1e18
+        );
         let data = OrderData9737 {
             user: self.cfg.hot,
             inputTokenToSwapFrom: Address::ZERO,
@@ -1065,7 +1126,6 @@ impl Executor {
             subtensorData: Bytes::new(),
             refundTo: self.cfg.hot,
         };
-        approve_exact(&p, USDC_ETHEREUM, self.cfg.hot, settler, input).await?;
         let order = ISettler::OnchainCrossChainOrder {
             fillDeadline: fill_deadline,
             orderDataType: TYPEHASH_9737,
@@ -1084,9 +1144,11 @@ impl Executor {
         if !receipt.status() {
             return Err("ordre TAO Intents : transaction échouée".into());
         }
-        // Si personne ne livre, TAO Intents rembourse l'USDC au portefeuille chaud : la part
-        // Chutes sera alors due de nouveau, et l'écart se verra sur le solde USDC.
-        self.ledger.counter_add(TO_CONVERT, -amount).map_err(s)?;
+        // Si personne ne livre, TAO Intents rembourse l'USDC au portefeuille chaud ; la part
+        // Chutes est alors remise à convertir (voir `settle_conversions`).
+        self.ledger
+            .open_conversion("TAO Intents", amount, gwei(output), invoices::unix_now())
+            .map_err(s)?;
         self.log(
             "convert",
             "ethereum",

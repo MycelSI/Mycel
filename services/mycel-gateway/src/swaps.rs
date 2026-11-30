@@ -152,6 +152,21 @@ pub fn parse_units(s: &str, decimals: u32) -> Option<u128> {
     int.checked_mul(10u128.pow(decimals))?.checked_add(frac)
 }
 
+/// Montant à envoyer donné par le service (texte ou nombre JSON) → plus petites unités. Un
+/// nombre est arrondi **au-dessus** : envoyer un peu moins que prévu ferait échouer l'échange.
+fn from_amount_units(v: &serde_json::Value, decimals: u32) -> Option<u128> {
+    let units = match v {
+        serde_json::Value::String(s) => parse_units(s, decimals)?,
+        serde_json::Value::Number(n) => {
+            let a = n.as_f64().filter(|a| a.is_finite() && *a > 0.0)?;
+            // Une marge de 1e-9 unité absorbe l'imprécision des flottants avant l'arrondi.
+            (a * 10f64.powi(decimals as i32) - 1e-9).ceil() as u128
+        }
+        _ => return None,
+    };
+    (units > 0).then_some(units)
+}
+
 /// Adresse de remboursement : caractères d'adresse seulement, longueur raisonnable. Le service
 /// la vérifie ensuite pour de bon.
 fn check_refund(asset: Asset, refund: Option<&str>) -> Result<Option<String>, SwapError> {
@@ -341,12 +356,14 @@ async fn oneclick(
         .as_str()
         .and_then(|s| s.parse().ok())
         .ok_or("montant à envoyer absent")?;
-    let paid_usd: Option<f64> = q["amountInUsd"].as_str().and_then(|s| s.parse().ok());
+    // Sans valeur en dollars, les frais ne peuvent pas être vérifiés : pas de devis.
+    let p: f64 = q["amountInUsd"]
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .ok_or("valeur en dollars absente, frais invérifiables")?;
     let delivered_usd = settle_units as f64 / 1e6;
-    let swap_fee_usd = paid_usd.map(|p| p - delivered_usd);
-    if let Some(p) = paid_usd
-        && fee_share(p, delivered_usd) > MAX_SWAP_FEE_SHARE
-    {
+    let swap_fee_usd = Some(p - delivered_usd);
+    if fee_share(p, delivered_usd) > MAX_SWAP_FEE_SHARE {
         return Err(format!(
             "frais d'échange trop élevés ({:.2} $ pour {delivered_usd:.2} $)",
             p - delivered_usd
@@ -439,19 +456,17 @@ async fn changenow(
         .filter(|a| a.bytes().all(|b| b.is_ascii_alphanumeric()))
         .ok_or("adresse de dépôt absente")?
         .to_string();
-    let amount = ex["fromAmount"]
-        .as_f64()
-        .map(|a| format!("{a:.8}"))
-        .or_else(|| ex["fromAmount"].as_str().map(String::from))
-        .ok_or("montant à envoyer absent")?;
+    let amount_units =
+        from_amount_units(&ex["fromAmount"], asset.decimals()).ok_or("montant à envoyer absent")?;
+    let amount = fmt_units(amount_units, asset.decimals());
     let delivered_usd = settle_units as f64 / 1e6;
-    let swap_fee_usd = match (market_price_usd(http, asset).await, amount.parse::<f64>()) {
-        (Some(p), Ok(a)) => Some(a * p - delivered_usd),
-        _ => None,
-    };
-    if let Some(f) = swap_fee_usd
-        && fee_share(delivered_usd + f, delivered_usd) > MAX_SWAP_FEE_SHARE
-    {
+    // Sans prix de marché, les frais ne peuvent pas être vérifiés : pas de devis.
+    let price = market_price_usd(http, asset)
+        .await
+        .ok_or("prix de marché inconnu, frais invérifiables")?;
+    let f = amount_units as f64 / 10f64.powi(asset.decimals() as i32) * price - delivered_usd;
+    let swap_fee_usd = Some(f);
+    if fee_share(delivered_usd + f, delivered_usd) > MAX_SWAP_FEE_SHARE {
         return Err(format!(
             "frais d'échange trop élevés ({f:.2} $ pour {delivered_usd:.2} $)"
         ));
@@ -464,10 +479,7 @@ async fn changenow(
             .as_str()
             .filter(|m| !m.is_empty())
             .map(String::from),
-        amount: amount
-            .trim_end_matches('0')
-            .trim_end_matches('.')
-            .to_string(),
+        amount,
         swap_fee_usd,
         pay_before,
     })
@@ -487,6 +499,20 @@ mod tests {
         assert_eq!(parse_units("20.2500001", 6), None);
         assert_eq!(parse_units("-1", 6), None);
         assert_eq!(parse_units("1e3", 6), None);
+    }
+
+    #[test]
+    fn amounts_to_send_never_round_down() {
+        let j = |v: serde_json::Value| from_amount_units(&v, 12);
+        assert_eq!(j(serde_json::json!("10")), Some(10_000_000_000_000));
+        assert_eq!(fmt_units(j(serde_json::json!("10")).unwrap(), 12), "10");
+        assert_eq!(j(serde_json::json!(0.123456781234)), Some(123_456_781_234));
+        assert_eq!(
+            from_amount_units(&serde_json::json!(0.1234567891), 8),
+            Some(12_345_679)
+        );
+        assert_eq!(j(serde_json::json!(0)), None);
+        assert_eq!(j(serde_json::json!("-1")), None);
     }
 
     #[test]
