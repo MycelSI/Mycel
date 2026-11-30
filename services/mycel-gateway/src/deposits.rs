@@ -87,7 +87,7 @@ pub struct Config {
 
 impl Config {
     pub fn from_env() -> Result<Option<Self>, String> {
-        let Ok(treasury) = std::env::var("MYCEL_TREASURY_EVM") else {
+        let Some(treasury) = crate::env_set("MYCEL_TREASURY_EVM") else {
             return Ok(None);
         };
         let treasury = treasury.trim().to_ascii_lowercase();
@@ -96,10 +96,10 @@ impl Config {
         }
         Ok(Some(Self {
             treasury,
-            rpc_base: std::env::var("MYCEL_RPC_BASE")
-                .unwrap_or_else(|_| "https://base-rpc.publicnode.com".into()),
-            rpc_ethereum: std::env::var("MYCEL_RPC_ETHEREUM")
-                .unwrap_or_else(|_| "https://ethereum-rpc.publicnode.com".into()),
+            rpc_base: crate::env_set("MYCEL_RPC_BASE")
+                .unwrap_or_else(|| "https://base-rpc.publicnode.com".into()),
+            rpc_ethereum: crate::env_set("MYCEL_RPC_ETHEREUM")
+                .unwrap_or_else(|| "https://ethereum-rpc.publicnode.com".into()),
         }))
     }
 

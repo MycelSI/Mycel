@@ -123,11 +123,11 @@ impl Config {
         if tokens.iter().any(|t| t.len() < 32) {
             return Err("MYCEL_TEST_TOKENS : 32 caractères minimum par jeton".into());
         }
-        let data_dir = std::env::var("MYCEL_DATA_DIR")
-            .unwrap_or_else(|_| "mycel-data".into())
+        let data_dir = crate::env_set("MYCEL_DATA_DIR")
+            .unwrap_or_else(|| "mycel-data".into())
             .into();
-        let low_balance_usd: f64 = std::env::var("MYCEL_LOW_BALANCE_USD")
-            .unwrap_or_else(|_| "1".into())
+        let low_balance_usd: f64 = crate::env_set("MYCEL_LOW_BALANCE_USD")
+            .unwrap_or_else(|| "1".into())
             .parse()
             .map_err(|_| "MYCEL_LOW_BALANCE_USD : nombre attendu".to_string())?;
         if !low_balance_usd.is_finite() || low_balance_usd < 0.0 {
@@ -135,8 +135,8 @@ impl Config {
         }
         let low_balance = (low_balance_usd * billing::NANO as f64) as i64;
         let deposits = deposits::Config::from_env()?;
-        let addr = std::env::var("MYCEL_GATEWAY_ADDR")
-            .unwrap_or_else(|_| "0.0.0.0:8080".into())
+        let addr = crate::env_set("MYCEL_GATEWAY_ADDR")
+            .unwrap_or_else(|| "0.0.0.0:8080".into())
             .parse()
             .map_err(|e| format!("MYCEL_GATEWAY_ADDR invalide : {e}"))?;
         let admin_token = std::env::var("MYCEL_ADMIN_TOKEN")
@@ -1252,6 +1252,15 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     let term = std::future::pending::<()>();
     tokio::select! { _ = ctrl_c => {}, _ = term => {} }
+}
+
+/// Variable d'environnement renseignée : absente ou vide, c'est pareil. `compose.yaml` passe les
+/// réglages facultatifs vides (`${VAR:-}`), ce qui ne doit pas être pris pour une valeur fausse.
+pub fn env_set(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 #[tokio::main]

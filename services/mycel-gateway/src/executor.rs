@@ -170,9 +170,9 @@ pub struct Config {
 impl Config {
     /// `MYCEL_HOT_WALLET_KEY` et `MYCEL_COLD_TREASURY` ; sans eux, l'exécuteur ne tourne pas.
     pub fn from_env(chutes_api_key: &str) -> Result<Option<Self>, String> {
-        let (Ok(key), Ok(cold)) = (
-            std::env::var("MYCEL_HOT_WALLET_KEY"),
-            std::env::var("MYCEL_COLD_TREASURY"),
+        let (Some(key), Some(cold)) = (
+            crate::env_set("MYCEL_HOT_WALLET_KEY"),
+            crate::env_set("MYCEL_COLD_TREASURY"),
         ) else {
             return Ok(None);
         };
@@ -199,7 +199,7 @@ impl Config {
             }
             _ => None,
         };
-        let var = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.into());
+        let var = |k: &str, d: &str| crate::env_set(k).unwrap_or_else(|| d.into());
         Ok(Some(Self {
             signer,
             hot,

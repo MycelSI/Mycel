@@ -156,11 +156,11 @@ impl Config {
     /// Lit `MYCEL_DEPOSIT_FACTORY_{ETHEREUM,ROBINHOOD}` et `MYCEL_RPC_{…}`, puis l'implémentation
     /// de chaque fabrique sur la blockchain. Aucune fabrique : dépôts par adresse désactivés.
     pub async fn load(http: &reqwest::Client) -> Result<Option<Self>, String> {
-        let rpc_ethereum = std::env::var("MYCEL_RPC_ETHEREUM")
-            .unwrap_or_else(|_| Method::EthereumUsdc.default_rpc().into());
+        let rpc_ethereum = crate::env_set("MYCEL_RPC_ETHEREUM")
+            .unwrap_or_else(|| Method::EthereumUsdc.default_rpc().into());
         let mut chains = Vec::new();
         for method in Method::ALL {
-            let Ok(f) = std::env::var(format!("MYCEL_DEPOSIT_FACTORY_{}", method.env_suffix()))
+            let Some(f) = crate::env_set(&format!("MYCEL_DEPOSIT_FACTORY_{}", method.env_suffix()))
             else {
                 continue;
             };
@@ -170,8 +170,8 @@ impl Config {
                     method.env_suffix()
                 )
             })?;
-            let rpc = std::env::var(format!("MYCEL_RPC_{}", method.env_suffix()))
-                .unwrap_or_else(|_| method.default_rpc().into());
+            let rpc = crate::env_set(&format!("MYCEL_RPC_{}", method.env_suffix()))
+                .unwrap_or_else(|| method.default_rpc().into());
             // implementation()
             let out = eth_call(http, &rpc, &hex_addr(&factory), "0x5c60da1b", "latest")
                 .await
