@@ -1,11 +1,13 @@
 //! Mycel dans le navigateur : le cœur Rust (vérification des enclaves, chiffrement de bout en
 //! bout, crédits anonymes) exposé à l'application web en WebAssembly.
 //!
-//! **Comptes.** L'application ne demande ni email ni mot de passe : une phrase de 12 mots
-//! (BIP-39) tirée dans le navigateur recrée tous les comptes de l'utilisateur. Chaque compte est
-//! un jeton dérivé de la phrase (HKDF-SHA256), pour un usage et un numéro donnés : le compte qui
-//! paie (`pay`) n'est jamais celui qui discute (`chat`), et l'application peut changer de compte
-//! de discussion en passant au numéro suivant.
+//! **Comptes.** Ni email ni mot de passe. L'utilisateur connecte son wallet EVM (Rabby, Phantom,
+//! MetaMask…) et signe [`WALLET_MESSAGE`] : la signature, toujours la même pour un wallet donné,
+//! sert de secret, et l'adresse du wallet n'est jamais envoyée à Mycel. Sans wallet, une phrase
+//! de 12 mots (BIP-39) tirée dans le navigateur joue le même rôle. Chaque compte est un jeton
+//! dérivé de ce secret (HKDF-SHA256), pour un usage et un numéro donnés : le compte qui paie
+//! (`pay`) n'est jamais celui qui discute (`chat`), et l'application peut changer de compte de
+//! discussion en passant au numéro suivant.
 //!
 //! Les fonctions sans réseau (phrase, dérivation) sont du Rust ordinaire, testé sur PC ; la
 //! liaison JavaScript n'est compilée que pour le navigateur.
@@ -41,17 +43,67 @@ pub fn normalize_phrase(phrase: &str) -> Result<String, String> {
 
 /// Jeton d'un compte (64 caractères hex) : `purpose` (`pay` ou `chat`) et `index`.
 pub fn derive_account(phrase: &str, purpose: &str, index: u32) -> Result<String, String> {
+    let phrase = normalize_phrase(phrase)?;
+    let m = bip39::Mnemonic::parse_normalized(&phrase).map_err(|e| e.to_string())?;
+    expand(b"mycel-account-v1", &m.to_seed(""), purpose, index)
+}
+
+fn expand(salt: &[u8], ikm: &[u8], purpose: &str, index: u32) -> Result<String, String> {
     if !PURPOSES.contains(&purpose) {
         return Err(format!("usage inconnu : {purpose}"));
     }
-    let phrase = normalize_phrase(phrase)?;
-    let m = bip39::Mnemonic::parse_normalized(&phrase).map_err(|e| e.to_string())?;
-    let seed = m.to_seed("");
-    let hk = Hkdf::<Sha256>::new(Some(b"mycel-account-v1"), &seed);
+    let hk = Hkdf::<Sha256>::new(Some(salt), ikm);
     let mut out = [0u8; 32];
     hk.expand(format!("{purpose}/{index}").as_bytes(), &mut out)
         .map_err(|_| "dérivation impossible".to_string())?;
     Ok(hex::encode(out))
+}
+
+/// Message que le wallet signe pour ouvrir le compte. **Il ne doit jamais changer** : la même
+/// signature redonne les mêmes comptes, sur n'importe quel appareil. Il nomme Mycel et son
+/// domaine pour qu'un site pirate qui le demanderait soit repérable (les wallets affichent le
+/// site demandeur).
+pub const WALLET_MESSAGE: &str = "Mycel account key
+
+Sign to open your Mycel account on app.mycels.xyz.
+This is not a transaction and costs nothing.
+Your wallet address is never sent to Mycel.
+
+Only sign this message on https://app.mycels.xyz
+
+Version: 1";
+
+/// Partie stable d'une signature `personal_sign` (`0x` + 65 octets hex) : `r ‖ s`. L'octet `v`
+/// est ignoré, car les wallets l'écrivent tantôt 0/1, tantôt 27/28.
+fn signature_key(sig_hex: &str) -> Result<[u8; 64], String> {
+    let raw = hex::decode(sig_hex.trim().trim_start_matches("0x"))
+        .map_err(|_| "signature illisible".to_string())?;
+    if raw.len() != 65 {
+        return Err("signature de taille inattendue (wallet non pris en charge ?)".into());
+    }
+    let rs: [u8; 64] = raw[..64].try_into().map_err(|_| "signature illisible")?;
+    if rs[..32].iter().all(|&b| b == 0) || rs[32..].iter().all(|&b| b == 0) {
+        return Err("signature invalide".into());
+    }
+    Ok(rs)
+}
+
+/// Jeton d'un compte dérivé de la signature de [`WALLET_MESSAGE`] par le wallet. L'adresse du
+/// wallet n'intervient pas et n'est jamais envoyée : la signature, déterministe (RFC 6979), sert
+/// de secret.
+pub fn derive_account_from_signature(
+    sig_hex: &str,
+    purpose: &str,
+    index: u32,
+) -> Result<String, String> {
+    expand(b"mycel-wallet-v1", &signature_key(sig_hex)?, purpose, index)
+}
+
+/// Deux signatures du même message donnent-elles la même clé ? Vérifié à la création du
+/// compte : un wallet non déterministe (certains wallets de contrat) ne retrouverait jamais
+/// ses comptes.
+pub fn same_wallet_key(sig_a: &str, sig_b: &str) -> Result<bool, String> {
+    Ok(signature_key(sig_a)? == signature_key(sig_b)?)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -103,6 +155,26 @@ mod js {
     #[wasm_bindgen(js_name = normalizePhrase)]
     pub fn normalize_phrase(phrase: &str) -> Result<String, JsValue> {
         crate::normalize_phrase(phrase).map_err(err)
+    }
+
+    /// Message à faire signer par le wallet (`personal_sign`).
+    #[wasm_bindgen(js_name = walletMessage)]
+    pub fn wallet_message() -> String {
+        crate::WALLET_MESSAGE.to_string()
+    }
+
+    #[wasm_bindgen(js_name = deriveAccountFromSignature)]
+    pub fn derive_account_from_signature(
+        sig: &str,
+        purpose: &str,
+        index: u32,
+    ) -> Result<String, JsValue> {
+        crate::derive_account_from_signature(sig, purpose, index).map_err(err)
+    }
+
+    #[wasm_bindgen(js_name = sameWalletKey)]
+    pub fn same_wallet_key(a: &str, b: &str) -> Result<bool, JsValue> {
+        crate::same_wallet_key(a, b).map_err(err)
     }
 
     #[wasm_bindgen(js_name = deriveAccount)]
@@ -302,6 +374,49 @@ mod tests {
         assert!(normalize_phrase(&format!("  {}  ", PHRASE.to_uppercase())).is_ok());
         assert!(normalize_phrase(&PHRASE.replace("about", "abandon")).is_err());
         assert!(normalize_phrase("hello world").is_err());
+    }
+
+    #[test]
+    fn wallet_signatures_open_stable_accounts() {
+        // Signature fictive : r = 0x11…, s = 0x22…, v = 0x1b (27).
+        let sig = format!("0x{}{}1b", "11".repeat(32), "22".repeat(32));
+        let pay = derive_account_from_signature(&sig, "pay", 0).unwrap();
+        assert_eq!(pay, derive_account_from_signature(&sig, "pay", 0).unwrap());
+        // `v` écrit 0/1 au lieu de 27/28 : même compte.
+        let sig_v0 = format!("{}00", &sig[..sig.len() - 2]);
+        assert_eq!(
+            pay,
+            derive_account_from_signature(&sig_v0, "pay", 0).unwrap()
+        );
+        assert!(same_wallet_key(&sig, &sig_v0).unwrap());
+        // Autre signature, autre compte ; et jamais le même compte qu'avec une phrase.
+        let other = format!("0x{}{}1c", "11".repeat(32), "23".repeat(32));
+        assert!(!same_wallet_key(&sig, &other).unwrap());
+        assert_ne!(
+            pay,
+            derive_account_from_signature(&other, "pay", 0).unwrap()
+        );
+        assert_ne!(pay, derive_account_from_signature(&sig, "chat", 0).unwrap());
+        // Tailles et valeurs invalides refusées.
+        assert!(derive_account_from_signature("0x1234", "pay", 0).is_err());
+        assert!(
+            derive_account_from_signature(&format!("0x{}1b", "00".repeat(64)), "pay", 0).is_err()
+        );
+        // Vecteur fixe : changer la dérivation ferait perdre leurs comptes aux utilisateurs.
+        assert_eq!(
+            pay,
+            "66a46ed06eb1aa6bd159f87d7a62189d37289a1fe03b6d013add6e04026412b6"
+        );
+    }
+
+    #[test]
+    fn the_wallet_message_never_changes() {
+        // Un seul caractère changé donnerait une autre signature, donc d'autres comptes.
+        use sha2::Digest;
+        assert_eq!(
+            hex::encode(sha2::Sha256::digest(WALLET_MESSAGE.as_bytes())),
+            "b133960d12d183b14b36c1efdce5af962620bb90dbfa0857f821b212772517cb"
+        );
     }
 
     #[test]
