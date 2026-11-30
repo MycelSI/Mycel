@@ -184,6 +184,16 @@ impl Client {
         })
     }
 
+    /// Où envoyer la preuve GPU : le relais de la passerelle si l'on en passe par une, sinon
+    /// NRAS directement.
+    fn nras_url(&self) -> String {
+        if self.via_gateway {
+            format!("{}/mycel/nras/gpu", self.api_base)
+        } else {
+            gpu::NRAS_GPU_URL.to_string()
+        }
+    }
+
     async fn get_json<T: serde::de::DeserializeOwned>(&self, url: String) -> Result<T, Error> {
         let resp = self.http.get(&url).bearer_auth(&self.token).send().await?;
         let status = resp.status();
@@ -298,12 +308,20 @@ impl Client {
                 .find(|e| e.instance_id == inst.instance_id)
             {
                 // Matériel authentique, puis logiciel officiel : les deux sont exigés.
-                Some(ev) => attestation::verify_instance(&self.http, ev, &nonce, &inst.e2e_pubkey)
-                    .await
-                    .and_then(|mut report| {
-                        report.reference = Some(refs.require(&report.mr_td, &report.rtmrs)?);
-                        Ok(report)
-                    }),
+                Some(ev) => attestation::verify_instance(
+                    &self.http,
+                    &self.nras_url(),
+                    // Le relais de la passerelle est réservé aux comptes.
+                    self.via_gateway.then_some(self.token.as_str()),
+                    ev,
+                    &nonce,
+                    &inst.e2e_pubkey,
+                )
+                .await
+                .and_then(|mut report| {
+                    report.reference = Some(refs.require(&report.mr_td, &report.rtmrs)?);
+                    Ok(report)
+                }),
                 None if evidence.failed_instance_ids.contains(&inst.instance_id) => {
                     Err(Error::Attestation(
                         "Chutes n'a pas pu récupérer la preuve de cette instance".into(),

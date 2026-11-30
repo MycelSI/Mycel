@@ -16,6 +16,7 @@
 //! - `POST /mycel/admin/credit`                  crédite un compte (MYCEL_ADMIN_TOKEN)
 //! - `GET  /mycel/admin/epochs`                  cumuls par jour : chiffre, Chutes, Mycel, mineurs
 //! - `GET  /mycel/deposit/info`                  moyens de paiement acceptés et limites (public)
+//! - `POST /mycel/nras/gpu`                     relais vers NVIDIA NRAS (preuve GPU), sans l'IP du client
 //! - `GET  /mycel/credits/keys`                  clés des crédits anonymes et leur empreinte (public)
 //! - `POST /mycel/credits/issue`                 retire du solde en jetons signés à l'aveugle
 //! - `POST /mycel/credits/redeem`                dépose des jetons sur un compte (créé au besoin)
@@ -111,6 +112,9 @@ struct Config {
     /// Jeton d'administration, facultatif. Sans lui, les points d'entrée d'admin sont fermés.
     admin_token: Option<String>,
     addr: SocketAddr,
+    /// Origines web autorisées à appeler l'API depuis un navigateur (`MYCEL_CORS_ORIGINS`,
+    /// séparées par des virgules) : l'application web.
+    cors_origins: Vec<HeaderValue>,
 }
 
 impl Config {
@@ -148,6 +152,22 @@ impl Config {
         if admin_token.as_ref().is_some_and(|t| t.len() < 32) {
             return Err("MYCEL_ADMIN_TOKEN : 32 caractères minimum".into());
         }
+        let cors_origins = crate::env_set("MYCEL_CORS_ORIGINS")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|o| !o.is_empty())
+            .map(|o| {
+                if !(o.starts_with("https://") || o.starts_with("http://127.0.0.1:"))
+                    || o.ends_with('/')
+                {
+                    return Err(format!(
+                        "MYCEL_CORS_ORIGINS : « {o} » (https://… sans / final, ou http://127.0.0.1:port)"
+                    ));
+                }
+                HeaderValue::from_str(o).map_err(|_| format!("MYCEL_CORS_ORIGINS : « {o} »"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             chutes_api_key,
             tokens,
@@ -155,6 +175,7 @@ impl Config {
             low_balance,
             admin_token,
             addr,
+            cors_origins,
         })
     }
 }
@@ -1350,7 +1371,87 @@ async fn relay_stream(
 // Démarrage
 // ---------------------------------------------------------------------------
 
+/// Accès depuis un navigateur : seulement les origines configurées (l'application web), et
+/// seulement les méthodes et en-têtes dont le client a besoin. Pas de cookies.
+fn cors(origins: &[HeaderValue]) -> tower_http::cors::CorsLayer {
+    use axum::http::{HeaderName, Method};
+    tower_http::cors::CorsLayer::new()
+        .allow_origin(origins.to_vec())
+        .allow_methods([Method::GET, Method::POST])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            HeaderName::from_static("x-chute-id"),
+            HeaderName::from_static("x-instance-id"),
+            HeaderName::from_static("x-e2e-nonce"),
+            HeaderName::from_static("x-e2e-stream"),
+            HeaderName::from_static("x-e2e-path"),
+        ])
+        .max_age(Duration::from_secs(3600))
+}
+
+const NRAS_GPU_URL: &str = "https://nras.attestation.nvidia.com/v3/attest/gpu";
+/// Taille maximale d'une preuve GPU relayée (8 GPU avec certificats : quelques centaines de Ko).
+const MAX_NRAS_BODY: usize = 1024 * 1024;
+
+/// Relais NRAS : NVIDIA refuse les appels venant d'un navigateur, et voit sinon l'IP de chaque
+/// utilisateur à chaque vérification. La passerelle transmet la preuve et rend la réponse telle
+/// quelle. Elle ne peut pas tricher : le client vérifie les jetons de NVIDIA avec les clés
+/// publiques qu'il prend lui-même chez NVIDIA. Réservé aux comptes, et seulement pour une preuve
+/// GPU (pas un relais ouvert).
+async fn nras_gpu(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    authorize(&state, &headers)?;
+    if body.len() > MAX_NRAS_BODY {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "preuve GPU trop grande",
+        ));
+    }
+    let v: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "preuve GPU illisible"))?;
+    let shape_ok = v.as_object().is_some_and(|o| o.len() <= 4)
+        && v["nonce"].as_str().is_some_and(|n| n.len() == 64)
+        && v["arch"].is_string()
+        && v["claims_version"].is_string()
+        && v["evidence_list"]
+            .as_array()
+            .is_some_and(|l| (1..=16).contains(&l.len()));
+    if !shape_ok {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "preuve GPU de forme inattendue",
+        ));
+    }
+    let resp = state
+        .http
+        .post(NRAS_GPU_URL)
+        .json(&v)
+        .timeout(Duration::from_secs(60))
+        .send()
+        .await
+        .map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "NRAS injoignable"))?;
+    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "réponse NRAS coupée"))?;
+    Ok((
+        status,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        bytes,
+    )
+        .into_response())
+}
+
 fn app(state: Shared) -> Router {
+    let cors = cors(&state.cfg.cors_origins);
     Router::new()
         .route("/health", get(health))
         .route("/v1/models", get(models))
@@ -1373,7 +1474,12 @@ fn app(state: Shared) -> Router {
         .route("/mycel/deposit/quote", post(deposit_quote))
         .route("/mycel/deposit/quote/{id}", get(deposit_quote_status))
         .route("/e2e/invoke", post(invoke))
+        .route(
+            "/mycel/nras/gpu",
+            post(nras_gpu).layer(DefaultBodyLimit::max(MAX_NRAS_BODY)),
+        )
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(cors)
         .with_state(state)
 }
 

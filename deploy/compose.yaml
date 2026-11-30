@@ -17,6 +17,8 @@ services:
       # Facultatif : nœud Ethereum (dépôts USDC, prix Chainlink, gas) et alerte de solde bas.
       MYCEL_RPC_ETHEREUM: ${MYCEL_RPC_ETHEREUM:-https://ethereum-rpc.publicnode.com}
       MYCEL_LOW_BALANCE_USD: ${MYCEL_LOW_BALANCE_USD:-1}
+      # Origines web autorisées à appeler l'API (l'application web).
+      MYCEL_CORS_ORIGINS: ${MYCEL_CORS_ORIGINS:-https://app.${MYCEL_DOMAIN}}
       # Facultatif : adresses de dépôt uniques (USDC Ethereum, USDG Robinhood Chain).
       MYCEL_DEPOSIT_FACTORY_ETHEREUM: ${MYCEL_DEPOSIT_FACTORY_ETHEREUM:-}
       MYCEL_DEPOSIT_FACTORY_ROBINHOOD: ${MYCEL_DEPOSIT_FACTORY_ROBINHOOD:-}

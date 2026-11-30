@@ -58,6 +58,8 @@ fn fail(msg: impl Into<String>) -> Error {
 /// Vérifie la preuve d'une instance. Échoue à la moindre vérification manquée.
 pub async fn verify_instance(
     http: &reqwest::Client,
+    nras_url: &str,
+    nras_bearer: Option<&str>,
     evidence: &InstanceEvidence,
     nonce_hex: &str,
     e2e_pubkey_b64: &str,
@@ -139,7 +141,14 @@ pub async fn verify_instance(
     };
 
     // 6. GPU NVIDIA, liés au même nonce et à la même clé E2EE.
-    let gpus = gpu::verify_gpus(http, &evidence.gpu_evidence, &hex::encode(expected)).await?;
+    let gpus = gpu::verify_gpus(
+        http,
+        nras_url,
+        nras_bearer,
+        &evidence.gpu_evidence,
+        &hex::encode(expected),
+    )
+    .await?;
 
     Ok(AttestationReport {
         instance_id: evidence.instance_id.clone(),

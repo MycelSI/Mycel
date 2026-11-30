@@ -230,8 +230,13 @@ fn verify_nras_response(
 }
 
 /// Fait attester par NRAS la preuve GPU d'une instance. `binding_hex` est le nonce attendu.
+/// `nras_url` : NRAS lui-même, ou le relais de la passerelle (qui cache l'IP du client à NVIDIA
+/// et sert le navigateur, que NRAS refuse). Le relais ne peut pas tricher : les jetons sont
+/// vérifiés ici avec les clés publiques prises directement chez NVIDIA.
 pub async fn verify_gpus(
     http: &reqwest::Client,
+    nras_url: &str,
+    nras_bearer: Option<&str>,
     gpu_evidence: &[Value],
     binding_hex: &str,
 ) -> Result<Vec<GpuReport>, Error> {
@@ -258,7 +263,11 @@ pub async fn verify_gpus(
         "claims_version": CLAIMS_VERSION,
     });
 
-    let resp = http.post(NRAS_GPU_URL).json(&body).send().await?;
+    let mut req = http.post(nras_url).json(&body);
+    if let Some(b) = nras_bearer {
+        req = req.bearer_auth(b);
+    }
+    let resp = req.send().await?;
     let status = resp.status();
     let text = resp.text().await?;
     if !status.is_success() {
