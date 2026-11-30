@@ -6,19 +6,22 @@ import { Link, useTitle } from '../router'
 function Hero() {
   return (
     <section className="relative overflow-hidden">
-      <img
-        src="/hero.webp"
-        srcSet="/hero-1500.webp 1500w, /hero.webp 3000w"
-        sizes="100vw"
-        alt=""
-        className="pointer-events-none absolute left-1/2 top-[-40px] w-[1100px] max-w-none -translate-x-1/2 opacity-90 sm:top-[-90px] sm:w-[1600px]"
-      />
-      <div className="absolute inset-x-0 bottom-0 h-40 bg-gradient-to-b from-transparent to-night" />
-      <div className="relative mx-auto max-w-6xl px-6 pb-28 pt-[370px] text-center sm:pt-[560px]">
-        <h1 className="text-[44px] font-normal leading-[1.02] tracking-[-0.035em] sm:text-[84px]">
+      {/* Le rendu du logo, et le titre posé sur son chapeau (aplat ardoise : le texte reste
+          lisible, la tige lumineuse passe en dessous). Positions en % de l'image. */}
+      <div className="relative left-1/2 -mt-[40px] w-[1100px] -translate-x-1/2 sm:-mt-[90px] sm:w-[1600px]">
+        <img
+          src="/hero.webp"
+          srcSet="/hero-1500.webp 1500w, /hero.webp 3000w"
+          sizes="(min-width: 640px) 1600px, 1100px"
+          alt=""
+          className="pointer-events-none w-full opacity-90"
+        />
+        <h1 className="absolute left-1/2 top-[36%] w-[92vw] max-w-[1000px] -translate-x-1/2 -translate-y-1/2 text-center text-[44px] font-normal leading-[1.02] tracking-[-0.035em] [text-shadow:0_2px_40px_rgb(5_8_12/0.7)] sm:text-[84px]">
           The AI no one can read
         </h1>
-        <p className="mx-auto mt-6 max-w-2xl font-mono text-[13px] text-mute sm:text-[14px]">
+      </div>
+      <div className="relative mx-auto -mt-[40px] max-w-6xl px-6 pb-28 text-center sm:-mt-[45px]">
+        <p className="mx-auto max-w-2xl font-mono text-[13px] text-mute sm:text-[14px]">
           Encrypted on your device · Computed in GPU enclaves · Relayed by Mycel
         </p>
         <div className="mt-10 flex flex-wrap items-center justify-center gap-3">
