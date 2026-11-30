@@ -131,7 +131,7 @@ pub struct Client {
     via_gateway: bool,
     /// Empreintes de référence des images Chutes, gardées une heure.
     references:
-        std::sync::Mutex<Option<(std::time::Instant, std::sync::Arc<measurements::References>)>>,
+        std::sync::Mutex<Option<(web_time::Instant, std::sync::Arc<measurements::References>)>>,
 }
 
 /// Durée de conservation de la liste des empreintes de référence.
@@ -162,6 +162,8 @@ impl Client {
         llm_base: String,
         via_gateway: bool,
     ) -> Result<Self, Error> {
+        // Dans le navigateur, c'est lui qui gère les connexions, les délais et l'agent.
+        #[cfg(not(target_arch = "wasm32"))]
         let http = reqwest::Client::builder()
             .user_agent(concat!("mycel/", env!("CARGO_PKG_VERSION")))
             .timeout(std::time::Duration::from_secs(180))
@@ -170,6 +172,8 @@ impl Client {
             // réutiliser cette connexion ferait échouer l'envoi (« error sending request »).
             .pool_idle_timeout(std::time::Duration::from_secs(10))
             .build()?;
+        #[cfg(target_arch = "wasm32")]
+        let http = reqwest::Client::builder().build()?;
         Ok(Self {
             http,
             token,
@@ -255,7 +259,7 @@ impl Client {
         }
         let refs = std::sync::Arc::new(measurements::References::load(&self.http).await);
         if let Ok(mut cache) = self.references.lock() {
-            *cache = Some((std::time::Instant::now(), refs.clone()));
+            *cache = Some((web_time::Instant::now(), refs.clone()));
         }
         refs
     }

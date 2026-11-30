@@ -2,6 +2,7 @@
 
 pub mod chutes;
 pub use mycel_credits as credits;
+#[cfg(feature = "wallet")]
 pub mod wallet;
 
 /// Version du cœur, tirée de `Cargo.toml`.

@@ -10,11 +10,15 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["wallet"]
+# Portefeuille EVM (paiement automatique du CLI). Inutile dans le navigateur.
+wallet = ["dep:alloy", "dep:tokio"]
+
 [dependencies]
-alloy = { version = "2.6.1", default-features = false, features = ["provider-http", "signer-local", "sol-types", "contract", "network", "rpc-types", "reqwest-rustls-tls"] }
+alloy = { version = "2.6.1", optional = true, default-features = false, features = ["provider-http", "signer-local", "sol-types", "contract", "network", "rpc-types", "reqwest-rustls-tls"] }
 base64 = "0.23.1"
 chacha20poly1305 = "0.11.0"
-dcap-qvl = "0.7.1"
 drand-verify = "0.6.2"
 flate2 = "1.1.11"
 futures-util = "0.3.34"
@@ -30,5 +34,16 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.2"
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["time"] }
+tokio = { version = "1.54.1", features = ["time"], optional = true }
+web-time = "1"
 x509-parser = "0.18.1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+dcap-qvl = "0.7.1"
+
+# Dans le navigateur : l'aléa vient de crypto.getRandomValues, et la vérification Intel TDX
+# utilise la cryptographie en Rust pur (pas de `ring`, qui demande un compilateur C).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+dcap-qvl = { version = "0.7.1", default-features = false, features = ["std", "report", "rustcrypto", "default-x509", "js"] }
+getrandom = { version = "0.4.3", features = ["wasm_js"] }
+getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }

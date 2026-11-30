@@ -100,8 +100,8 @@ impl Beacon {
 
     /// Vérifie le tour à l'heure actuelle.
     pub fn verify_now(&self) -> Result<Freshness, Error> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let now = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
             .map_err(|_| Error::Other("horloge système avant 1970".into()))?
             .as_secs();
         self.verify_at(now)

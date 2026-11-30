@@ -1946,6 +1946,7 @@ dependencies = [
  "der 0.8.3",
  "derive_more 2.1.1",
  "futures",
+ "getrandom 0.2.17",
  "hex",
  "log",
  "p256",
@@ -1957,11 +1958,14 @@ dependencies = [
  "scale-info",
  "serde",
  "serde-human-bytes",
+ "serde-wasm-bindgen",
  "serde_json",
  "sha2 0.11.2",
  "signature 3.0.0",
  "tracing",
  "urlencoding",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
  "x509-cert",
 ]
 
@@ -3635,6 +3639,7 @@ dependencies = [
  "drand-verify",
  "flate2",
  "futures-util",
+ "getrandom 0.2.17",
  "getrandom 0.4.3",
  "hex",
  "hkdf",
@@ -3648,6 +3653,7 @@ dependencies = [
  "sha2 0.11.2",
  "thiserror",
  "tokio",
+ "web-time",
  "x509-parser",
 ]
 
@@ -4948,6 +4954,17 @@ dependencies = [
  "base64 0.13.1",
  "hex",
  "serde",
+]
+
+[[package]]
+name = "serde-wasm-bindgen"
+version = "0.6.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8302e169f0eddcc139c70f139d19d6467353af16f9fce27e8c30158036a1e16b"
+dependencies = [
+ "js-sys",
+ "serde",
+ "wasm-bindgen",
 ]
 
 [[package]]
