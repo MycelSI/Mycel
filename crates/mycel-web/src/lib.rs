@@ -346,6 +346,44 @@ mod js {
             })
         }
 
+        /// Solde, usage, prochain essai gratuit.
+        pub fn usage(&self) -> js_sys::Promise {
+            let c = self.inner.clone();
+            future_to_promise(async move { to_js(&c.usage().await.map_err(err)?) })
+        }
+
+        /// Essai gratuit (compte créé au besoin).
+        #[wasm_bindgen(js_name = claimFree)]
+        pub fn claim_free(&self) -> js_sys::Promise {
+            let c = self.inner.clone();
+            future_to_promise(async move { to_js(&c.claim_free().await.map_err(err)?) })
+        }
+
+        #[wasm_bindgen(js_name = apiKeys)]
+        pub fn api_keys(&self) -> js_sys::Promise {
+            let c = self.inner.clone();
+            future_to_promise(async move { to_js(&c.api_keys().await.map_err(err)?) })
+        }
+
+        #[wasm_bindgen(js_name = createApiKey)]
+        pub fn create_api_key(&self, label: String) -> js_sys::Promise {
+            let c = self.inner.clone();
+            future_to_promise(async move { to_js(&c.create_api_key(&label).await.map_err(err)?) })
+        }
+
+        #[wasm_bindgen(js_name = revokeApiKey)]
+        pub fn revoke_api_key(&self, id: String) -> js_sys::Promise {
+            let c = self.inner.clone();
+            future_to_promise(async move { to_js(&c.revoke_api_key(&id).await.map_err(err)?) })
+        }
+
+        /// Supprime le compte de ce client (le solde restant est perdu).
+        #[wasm_bindgen(js_name = deleteAccount)]
+        pub fn delete_account(&self) -> js_sys::Promise {
+            let c = self.inner.clone();
+            future_to_promise(async move { to_js(&c.delete_account().await.map_err(err)?) })
+        }
+
         /// Dépôt de jetons sur le compte de ce client (en général un compte de discussion).
         #[wasm_bindgen(js_name = creditsRedeem)]
         pub fn credits_redeem(&self, bearer: String, tokens: JsValue) -> js_sys::Promise {

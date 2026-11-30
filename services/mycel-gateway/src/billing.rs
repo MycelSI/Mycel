@@ -246,6 +246,28 @@ pub const MAX_EXPIRED_WATCHED: i64 = 20_000;
 
 /// Compteur : part Chutes des dépôts et de l'usage, pas encore convertie en TAO.
 pub const TO_CONVERT: &str = "to_convert";
+/// Essai gratuit : le solde d'un compte est complété jusqu'à ce montant (0,003 $, de quoi faire
+/// 3 à 7 réponses selon le modèle)…
+pub const FREE_GRANT: i64 = 3_000_000;
+/// …au plus une fois par ce délai…
+pub const FREE_EVERY_SECS: u64 = 48 * 3600;
+/// …et jamais plus que ce total par jour, tous comptes confondus (les comptes sont gratuits à
+/// créer : ce plafond borne ce qu'un abus peut coûter).
+pub const FREE_DAILY_CAP: i64 = 3 * NANO;
+/// Clés d'API au plus par compte.
+pub const MAX_API_KEYS: i64 = 50;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum FreeError {
+    /// Déjà servi : prochain essai possible à cette date (secondes Unix).
+    NotYet(u64),
+    /// Le budget gratuit du jour est épuisé.
+    Exhausted,
+    /// Le compte a déjà au moins le montant gratuit.
+    NotNeeded,
+    Internal,
+}
+
 /// Compteur : crédits anonymes retirés et pas encore déposés (dus aux utilisateurs).
 pub const CREDITS_OUTSTANDING: &str = "credits_outstanding";
 /// Durée pendant laquelle un retrait de crédits peut être rejoué (réponse perdue).
@@ -275,6 +297,8 @@ pub const TAO_ARRIVED: &str = "tao_arrived_gwei";
 pub struct Ledger {
     db: Mutex<Connection>,
     accounts: Mutex<HashMap<AccountId, Account>>,
+    /// Empreinte d'une clé d'API → compte.
+    keys: Mutex<HashMap<AccountId, AccountId>>,
 }
 
 impl Ledger {
@@ -335,6 +359,20 @@ impl Ledger {
                  response   TEXT NOT NULL,
                  at         INTEGER NOT NULL
              );
+             -- Clés d'API : plusieurs clés pour un même compte (même solde). Seule l'empreinte de
+             -- chaque clé est gardée, comme pour les comptes.
+             CREATE TABLE IF NOT EXISTS api_keys (
+                 key_hash   BLOB PRIMARY KEY,
+                 account    BLOB NOT NULL,
+                 label      TEXT NOT NULL,
+                 created_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS api_keys_by_account ON api_keys (account);
+             -- Essai gratuit : date du dernier coup de pouce par compte.
+             CREATE TABLE IF NOT EXISTS free_grants (
+                 account BLOB PRIMARY KEY,
+                 last_at INTEGER NOT NULL
+             );
              -- Conversions en TAO envoyées mais pas encore livrées (TAO Intents, ChangeNOW).
              CREATE TABLE IF NOT EXISTS conversions (
                  id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -388,9 +426,26 @@ impl Ledger {
                 }
             }
         }
+        let mut keys = HashMap::new();
+        {
+            let mut stmt = conn.prepare("SELECT key_hash, account FROM api_keys")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })?;
+            for row in rows {
+                let (k, a) = row?;
+                if let (Ok(k), Ok(a)) = (
+                    AccountId::try_from(k.as_slice()),
+                    AccountId::try_from(a.as_slice()),
+                ) {
+                    keys.insert(k, a);
+                }
+            }
+        }
         Ok(Arc::new(Self {
             db: Mutex::new(conn),
             accounts: Mutex::new(accounts),
+            keys: Mutex::new(keys),
         }))
     }
 
@@ -402,6 +457,196 @@ impl Ledger {
     pub fn balance(&self, id: &AccountId) -> Option<(i64, i64)> {
         let a = *self.accounts.lock().ok()?.get(id)?;
         Some((a.balance, a.balance - a.held))
+    }
+
+    /// Compte désigné par l'empreinte d'un jeton : le compte lui-même, ou celui d'une clé d'API.
+    pub fn resolve(&self, token_hash: &AccountId) -> Option<AccountId> {
+        if self.exists(token_hash) {
+            return Some(*token_hash);
+        }
+        self.keys.lock().ok()?.get(token_hash).copied()
+    }
+
+    /// Nouvelle clé d'API pour `account` (on ne garde que son empreinte). Faux si le compte a déjà
+    /// [`MAX_API_KEYS`] clés.
+    pub fn create_api_key(
+        &self,
+        account: &AccountId,
+        key_hash: &AccountId,
+        label: &str,
+        now: u64,
+    ) -> rusqlite::Result<bool> {
+        let mut keys = self.keys.lock().map_err(|_| poisoned())?;
+        let db = self.db.lock().map_err(|_| poisoned())?;
+        let n: i64 = db.query_row(
+            "SELECT COUNT(*) FROM api_keys WHERE account = ?1",
+            params![account.as_slice()],
+            |r| r.get(0),
+        )?;
+        if n >= MAX_API_KEYS {
+            return Ok(false);
+        }
+        db.execute(
+            "INSERT INTO api_keys (key_hash, account, label, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![key_hash.as_slice(), account.as_slice(), label, now as i64],
+        )?;
+        keys.insert(*key_hash, *account);
+        Ok(true)
+    }
+
+    /// Clés d'un compte : (identifiant court, nom, date de création). Ni la clé, ni son usage.
+    pub fn list_api_keys(&self, account: &AccountId) -> Vec<(String, String, u64)> {
+        let Ok(db) = self.db.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) = db.prepare(
+            "SELECT key_hash, label, created_at FROM api_keys WHERE account = ?1 ORDER BY created_at",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![account.as_slice()], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })
+        .map(|rows| {
+            rows.filter_map(Result::ok)
+                .map(|(h, l, at)| (hex::encode(&h[..8]), l, at as u64))
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// Révoque la clé d'identifiant court `id` (16 caractères hex) du compte. Vrai si trouvée.
+    pub fn revoke_api_key(&self, account: &AccountId, id: &str) -> rusqlite::Result<bool> {
+        let mut keys = self.keys.lock().map_err(|_| poisoned())?;
+        let found: Option<AccountId> = keys
+            .iter()
+            .find(|(k, a)| *a == account && hex::encode(&k[..8]) == id)
+            .map(|(k, _)| *k);
+        let Some(k) = found else {
+            return Ok(false);
+        };
+        self.db.lock().map_err(|_| poisoned())?.execute(
+            "DELETE FROM api_keys WHERE key_hash = ?1",
+            params![k.as_slice()],
+        )?;
+        keys.remove(&k);
+        Ok(true)
+    }
+
+    /// Essai gratuit : complète le solde jusqu'à [`FREE_GRANT`], au plus une fois par
+    /// [`FREE_EVERY_SECS`], dans la limite de [`FREE_DAILY_CAP`] par jour pour tout le monde.
+    /// Crée le compte au besoin. Renvoie le montant ajouté.
+    pub fn claim_free(&self, id: &AccountId, now: u64) -> Result<i64, FreeError> {
+        let mut accounts = self.accounts.lock().map_err(|_| FreeError::Internal)?;
+        let current = accounts.get(id).map_or(0, |a| a.balance);
+        if current >= FREE_GRANT {
+            return Err(FreeError::NotNeeded);
+        }
+        let grant = FREE_GRANT - current;
+        let mut db = self.db.lock().map_err(|_| FreeError::Internal)?;
+        let tx = db.transaction().map_err(|_| FreeError::Internal)?;
+        let last: Option<i64> = tx
+            .query_row(
+                "SELECT last_at FROM free_grants WHERE account = ?1",
+                params![id.as_slice()],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(last) = last {
+            let next = last as u64 + FREE_EVERY_SECS;
+            if now < next {
+                return Err(FreeError::NotYet(next));
+            }
+        }
+        let day_key = format!("free:{}", now / 86_400);
+        let today: i64 = tx
+            .query_row(
+                "SELECT value FROM counters WHERE name = ?1",
+                params![day_key],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if today + grant > FREE_DAILY_CAP {
+            return Err(FreeError::Exhausted);
+        }
+        let balance = current + grant;
+        (|| -> rusqlite::Result<()> {
+            tx.execute(
+                "INSERT INTO accounts (id, balance) VALUES (?1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET balance = excluded.balance",
+                params![id.as_slice(), balance],
+            )?;
+            tx.execute(
+                "INSERT INTO free_grants (account, last_at) VALUES (?1, ?2)
+                 ON CONFLICT(account) DO UPDATE SET last_at = excluded.last_at",
+                params![id.as_slice(), now as i64],
+            )?;
+            tx.execute(
+                "INSERT INTO counters (name, value) VALUES (?1, ?2)
+                 ON CONFLICT(name) DO UPDATE SET value = value + excluded.value",
+                params![day_key, grant],
+            )?;
+            // Les vieux compteurs du jour ne servent plus.
+            tx.execute(
+                "DELETE FROM counters WHERE name LIKE 'free:%' AND name < ?1",
+                params![format!("free:{}", now / 86_400 - 7)],
+            )?;
+            Ok(())
+        })()
+        .map_err(|_| FreeError::Internal)?;
+        tx.commit().map_err(|_| FreeError::Internal)?;
+        accounts.entry(*id).or_default().balance = balance;
+        Ok(grant)
+    }
+
+    /// Prochain essai gratuit possible pour ce compte (secondes Unix ; 0 : tout de suite).
+    pub fn free_next_at(&self, id: &AccountId) -> u64 {
+        self.db
+            .lock()
+            .ok()
+            .and_then(|db| {
+                db.query_row(
+                    "SELECT last_at FROM free_grants WHERE account = ?1",
+                    params![id.as_slice()],
+                    |r| r.get::<_, i64>(0),
+                )
+                .ok()
+            })
+            .map_or(0, |last| last as u64 + FREE_EVERY_SECS)
+    }
+
+    /// Supprime un compte, ses clés d'API et son essai gratuit. Refusé pendant une réponse en
+    /// cours. Renvoie le solde abandonné.
+    pub fn delete_account(&self, id: &AccountId) -> Result<i64, HoldError> {
+        let mut accounts = self.accounts.lock().map_err(|_| HoldError::Internal)?;
+        let mut keys = self.keys.lock().map_err(|_| HoldError::Internal)?;
+        let acc = accounts.get(id).copied().ok_or(HoldError::UnknownAccount)?;
+        if acc.held > 0 {
+            return Err(HoldError::InsufficientBalance);
+        }
+        let mut db = self.db.lock().map_err(|_| HoldError::Internal)?;
+        let tx = db.transaction().map_err(|_| HoldError::Internal)?;
+        (|| -> rusqlite::Result<()> {
+            tx.execute("DELETE FROM accounts WHERE id = ?1", params![id.as_slice()])?;
+            tx.execute(
+                "DELETE FROM api_keys WHERE account = ?1",
+                params![id.as_slice()],
+            )?;
+            tx.execute(
+                "DELETE FROM free_grants WHERE account = ?1",
+                params![id.as_slice()],
+            )?;
+            Ok(())
+        })()
+        .map_err(|_| HoldError::Internal)?;
+        tx.commit().map_err(|_| HoldError::Internal)?;
+        accounts.remove(id);
+        keys.retain(|_, a| a != id);
+        Ok(acc.balance.max(0))
     }
 
     /// Ouvre un compte à zéro s'il n'existe pas.
@@ -1371,6 +1616,101 @@ mod tests {
             l.create_invoice(&[7; 16], &[0; 32], "ethereum:usdc", &id, 1, 1, 0, exp)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn api_keys_reach_the_same_account() {
+        let l = Ledger::in_memory();
+        let owner = account_id("compte-principal-compte-principal");
+        l.credit(&owner, NANO).unwrap();
+        let k1 = account_id("mk_cle-une-cle-une-cle-une-cle-une");
+        assert!(l.create_api_key(&owner, &k1, "serveur", 10).unwrap());
+        assert_eq!(l.resolve(&k1), Some(owner));
+        assert_eq!(l.resolve(&owner), Some(owner));
+        assert_eq!(
+            l.resolve(&account_id("inconnu-inconnu-inconnu-inconnu")),
+            None
+        );
+        let listed = l.list_api_keys(&owner);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].1, "serveur");
+        // Un autre compte ne peut pas la révoquer.
+        let other = account_id("autre-autre-autre-autre-autre-autre");
+        assert!(!l.revoke_api_key(&other, &listed[0].0).unwrap());
+        assert!(l.revoke_api_key(&owner, &listed[0].0).unwrap());
+        assert_eq!(l.resolve(&k1), None);
+    }
+
+    #[test]
+    fn free_trial_is_small_spaced_and_capped() {
+        let l = Ledger::in_memory();
+        let a = account_id("nouveau-compte-nouveau-compte-nouv");
+        let t = 1_000_000;
+        // Compte neuf : créé et crédité du montant gratuit.
+        assert_eq!(l.claim_free(&a, t), Ok(FREE_GRANT));
+        assert_eq!(l.balance(&a), Some((FREE_GRANT, FREE_GRANT)));
+        // Pas avant 48 h.
+        assert_eq!(l.claim_free(&a, t + 10), Err(FreeError::NotNeeded));
+        // Une réponse consomme presque tout : réserve, puis débit réel (comme la passerelle).
+        let held = l.hold(&a, 1, FREE_GRANT).unwrap();
+        l.settle(
+            &a,
+            held,
+            Split {
+                revenue: FREE_GRANT - 1_000_000,
+                ..Default::default()
+            },
+            1,
+        );
+        assert_eq!(l.balance(&a), Some((1_000_000, 1_000_000)));
+        assert_eq!(
+            l.claim_free(&a, t + 3600),
+            Err(FreeError::NotYet(t + FREE_EVERY_SECS))
+        );
+        // Après 48 h : complété jusqu'au montant gratuit, pas plus.
+        assert_eq!(
+            l.claim_free(&a, t + FREE_EVERY_SECS),
+            Ok(FREE_GRANT - 1_000_000)
+        );
+        // Un compte payant ne reçoit rien.
+        let rich = account_id("compte-payant-compte-payant-compt");
+        l.credit(&rich, NANO).unwrap();
+        assert_eq!(l.claim_free(&rich, t), Err(FreeError::NotNeeded));
+        // Plafond global du jour.
+        let n = FREE_DAILY_CAP / FREE_GRANT;
+        let day = 200 * 86_400;
+        for i in 0..n {
+            assert!(
+                l.claim_free(&account_id(&format!("bot-{i:040}")), day)
+                    .is_ok()
+            );
+        }
+        assert_eq!(
+            l.claim_free(&account_id("un-de-trop-un-de-trop-un-de-trop"), day),
+            Err(FreeError::Exhausted)
+        );
+        // Le lendemain, ça repart.
+        assert!(
+            l.claim_free(
+                &account_id("un-de-trop-un-de-trop-un-de-trop"),
+                day + 86_400
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn deleting_an_account_removes_its_keys() {
+        let l = Ledger::in_memory();
+        let a = account_id("a-supprimer-a-supprimer-a-supprimer");
+        l.credit(&a, 2 * NANO).unwrap();
+        let k = account_id("mk_cle-de-a-cle-de-a-cle-de-a-cle");
+        l.create_api_key(&a, &k, "x", 1).unwrap();
+        assert_eq!(l.delete_account(&a), Ok(2 * NANO));
+        assert!(!l.exists(&a));
+        assert_eq!(l.resolve(&k), None);
+        assert!(l.list_api_keys(&a).is_empty());
+        assert_eq!(l.delete_account(&a), Err(HoldError::UnknownAccount));
     }
 
     #[test]

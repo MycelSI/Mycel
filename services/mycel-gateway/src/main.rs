@@ -17,6 +17,9 @@
 //! - `GET  /mycel/admin/epochs`                  cumuls par jour : chiffre, Chutes, Mycel, mineurs
 //! - `GET  /mycel/deposit/info`                  moyens de paiement acceptés et limites (public)
 //! - `POST /mycel/nras/gpu`                     relais vers NVIDIA NRAS (preuve GPU), sans l'IP du client
+//! - `POST /mycel/free`                         essai gratuit : quelques réponses toutes les 48 h
+//! - `GET|POST /mycel/keys`, `POST /mycel/keys/revoke`  clés d'API du compte (même solde)
+//! - `POST /mycel/account/delete`               supprime le compte et ses clés
 //! - `GET  /mycel/models`                       modèles en enclave et prix Mycel (public)
 //! - `GET  /mycel/credits/keys`                  clés des crédits anonymes et leur empreinte (public)
 //! - `POST /mycel/credits/issue`                 retire du solde en jetons signés à l'aveugle
@@ -402,11 +405,26 @@ fn authorize(state: &AppState, headers: &HeaderMap) -> Result<AccountId, ApiErro
     if presented.len() < 32 {
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, "jeton invalide"));
     }
-    let account = billing::account_id(presented);
-    if !state.ledger.exists(&account) {
-        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "jeton invalide"));
-    }
+    // Le jeton du compte, ou l'une de ses clés d'API : même compte, même solde.
+    let account = state
+        .ledger
+        .resolve(&billing::account_id(presented))
+        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "jeton invalide"))?;
     hit(&limits_of(state, &account)?.requests)?;
+    Ok(account)
+}
+
+/// Comme [`authorize`], mais seulement avec le secret du compte lui-même, pas une clé d'API :
+/// gérer les clés ou supprimer le compte ne doit pas être possible avec une clé donnée à un
+/// serveur.
+fn authorize_owner(state: &AppState, headers: &HeaderMap) -> Result<AccountId, ApiError> {
+    let account = authorize(state, headers)?;
+    if billing::account_id(bearer(headers)) != account {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "une clé d'API ne peut pas faire ça : utiliser le compte lui-même",
+        ));
+    }
     Ok(account)
 }
 
@@ -421,13 +439,17 @@ fn authorize_any(state: &AppState, headers: &HeaderMap) -> Result<AccountId, Api
             "jeton invalide (32 à 256 caractères)",
         ));
     }
-    let account = billing::account_id(presented);
-    if state.ledger.exists(&account) {
-        hit(&limits_of(state, &account)?.requests)?;
-    } else {
-        hit(&state.newcomers)?;
+    let hash = billing::account_id(presented);
+    match state.ledger.resolve(&hash) {
+        Some(account) => {
+            hit(&limits_of(state, &account)?.requests)?;
+            Ok(account)
+        }
+        None => {
+            hit(&state.newcomers)?;
+            Ok(hash)
+        }
     }
-    Ok(account)
 }
 
 fn limits_of(state: &AppState, account: &AccountId) -> Result<Arc<TokenLimits>, ApiError> {
@@ -467,7 +489,160 @@ async fn my_usage(State(state): State<Shared>, headers: HeaderMap) -> Result<Res
         "available_usd": billing::nano_to_usd(available),
         "low": balance < state.cfg.low_balance,
         "since_restart": state.meter.totals(&account),
+        "free_next_at": state.ledger.free_next_at(&account),
     }))
+    .into_response())
+}
+
+/// Essai gratuit : complète le solde du compte (créé au besoin) jusqu'à quelques réponses, au
+/// plus toutes les 48 h, dans un budget quotidien commun à tous.
+async fn claim_free(State(state): State<Shared>, headers: HeaderMap) -> Result<Response, ApiError> {
+    let account = authorize_any(&state, &headers)?;
+    let now = invoices::unix_now();
+    let granted = match state.ledger.claim_free(&account, now) {
+        Ok(g) => g,
+        Err(billing::FreeError::NotNeeded) => 0,
+        Err(billing::FreeError::NotYet(next)) => {
+            return Err(ApiError {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                message: format!(
+                    "essai gratuit déjà utilisé : de nouveau à {next} (secondes Unix)"
+                ),
+                retry_after: Some(Duration::from_secs(next.saturating_sub(now))),
+            });
+        }
+        Err(billing::FreeError::Exhausted) => {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "l'essai gratuit du jour est épuisé : revenir demain, ou recharger",
+            ));
+        }
+        Err(billing::FreeError::Internal) => {
+            return Err(ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "base des soldes",
+            ));
+        }
+    };
+    let (balance, _) = state.ledger.balance(&account).unwrap_or_default();
+    Ok(Json(serde_json::json!({
+        "granted_usd": billing::nano_to_usd(granted),
+        "balance_usd": billing::nano_to_usd(balance),
+        "free_next_at": state.ledger.free_next_at(&account),
+    }))
+    .into_response())
+}
+
+#[derive(Deserialize)]
+struct NewKey {
+    label: String,
+}
+
+/// Nouvelle clé d'API : affichée une seule fois, on n'en garde que l'empreinte.
+async fn create_key(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<NewKey>,
+) -> Result<Response, ApiError> {
+    let account = authorize_owner(&state, &headers)?;
+    let label: String = req
+        .label
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(40)
+        .collect();
+    if label.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "donner un nom à la clé",
+        ));
+    }
+    let mut raw = [0u8; 32];
+    getrandom::fill(&mut raw)
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "aléa indisponible"))?;
+    let key = format!("mk_{}", hex::encode(raw));
+    let hash = billing::account_id(&key);
+    let created = state
+        .ledger
+        .create_api_key(&account, &hash, &label, invoices::unix_now())
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "base des soldes"))?;
+    if !created {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            format!("{} clés au plus par compte", billing::MAX_API_KEYS),
+        ));
+    }
+    Ok(Json(serde_json::json!({
+        "key": key,
+        "id": hex::encode(&hash[..8]),
+        "label": label,
+    }))
+    .into_response())
+}
+
+async fn list_keys(State(state): State<Shared>, headers: HeaderMap) -> Result<Response, ApiError> {
+    let account = authorize_owner(&state, &headers)?;
+    let keys: Vec<serde_json::Value> = state
+        .ledger
+        .list_api_keys(&account)
+        .into_iter()
+        .map(|(id, label, created_at)| serde_json::json!({"id": id, "label": label, "created_at": created_at}))
+        .collect();
+    Ok(Json(serde_json::json!({ "keys": keys })).into_response())
+}
+
+#[derive(Deserialize)]
+struct KeyId {
+    id: String,
+}
+
+async fn revoke_key(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<KeyId>,
+) -> Result<Response, ApiError> {
+    let account = authorize_owner(&state, &headers)?;
+    let found = state
+        .ledger
+        .revoke_api_key(&account, &req.id)
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "base des soldes"))?;
+    if !found {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "clé introuvable"));
+    }
+    Ok(Json(serde_json::json!({ "revoked": req.id })).into_response())
+}
+
+#[derive(Deserialize)]
+struct DeleteAccount {
+    /// Doit valoir « DELETE » : on ne supprime pas un compte par accident.
+    confirm: String,
+}
+
+/// Supprime le compte, ses clés d'API et son essai gratuit. Le solde restant est perdu : l'app
+/// propose d'abord de le retirer en crédits anonymes.
+async fn delete_account(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<DeleteAccount>,
+) -> Result<Response, ApiError> {
+    let account = authorize_owner(&state, &headers)?;
+    if req.confirm != "DELETE" {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "confirmer avec « DELETE »",
+        ));
+    }
+    let forfeited = state.ledger.delete_account(&account).map_err(|e| match e {
+        HoldError::InsufficientBalance => {
+            ApiError::new(StatusCode::CONFLICT, "une réponse est en cours : réessayer")
+        }
+        HoldError::UnknownAccount => ApiError::new(StatusCode::NOT_FOUND, "compte introuvable"),
+        HoldError::Internal => ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "base des soldes"),
+    })?;
+    Ok(Json(
+        serde_json::json!({ "deleted": true, "forfeited_usd": billing::nano_to_usd(forfeited) }),
+    )
     .into_response())
 }
 
@@ -1594,6 +1769,10 @@ fn app(state: Shared) -> Router {
         .route("/e2e/instances/{chute_id}", get(e2e_instances))
         .route("/mycel/attestation/{chute_id}", get(shared_attestation))
         .route("/mycel/usage", get(my_usage))
+        .route("/mycel/free", post(claim_free))
+        .route("/mycel/keys", get(list_keys).post(create_key))
+        .route("/mycel/keys/revoke", post(revoke_key))
+        .route("/mycel/account/delete", post(delete_account))
         .route("/mycel/admin/reconciliation", get(admin_reconciliation))
         .route("/mycel/admin/credit", post(admin_credit))
         .route("/mycel/admin/epochs", get(admin_epochs))

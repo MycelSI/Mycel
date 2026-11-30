@@ -616,6 +616,57 @@ impl Client {
         .await
     }
 
+    /// Solde et usage du compte, tels que la passerelle les donne (`balance_usd`,
+    /// `free_next_at`…).
+    pub async fn usage(&self) -> Result<serde_json::Value, Error> {
+        self.get_json(format!("{}/mycel/usage", self.api_base))
+            .await
+    }
+
+    /// Essai gratuit : complète le solde (compte créé au besoin), au plus toutes les 48 h.
+    pub async fn claim_free(&self) -> Result<serde_json::Value, Error> {
+        self.post_json(
+            format!("{}/mycel/free", self.api_base),
+            &self.token,
+            &serde_json::json!({}),
+        )
+        .await
+    }
+
+    /// Clés d'API du compte.
+    pub async fn api_keys(&self) -> Result<serde_json::Value, Error> {
+        self.get_json(format!("{}/mycel/keys", self.api_base)).await
+    }
+
+    /// Nouvelle clé d'API (renvoyée une seule fois).
+    pub async fn create_api_key(&self, label: &str) -> Result<serde_json::Value, Error> {
+        self.post_json(
+            format!("{}/mycel/keys", self.api_base),
+            &self.token,
+            &serde_json::json!({ "label": label }),
+        )
+        .await
+    }
+
+    pub async fn revoke_api_key(&self, id: &str) -> Result<serde_json::Value, Error> {
+        self.post_json(
+            format!("{}/mycel/keys/revoke", self.api_base),
+            &self.token,
+            &serde_json::json!({ "id": id }),
+        )
+        .await
+    }
+
+    /// Supprime le compte et ses clés ; le solde restant est perdu.
+    pub async fn delete_account(&self) -> Result<serde_json::Value, Error> {
+        self.post_json(
+            format!("{}/mycel/account/delete", self.api_base),
+            &self.token,
+            &serde_json::json!({ "confirm": "DELETE" }),
+        )
+        .await
+    }
+
     /// État d'un dépôt (`pending` ou `credited`) et solde du compte.
     pub async fn deposit_quote_status(&self, invoice: &str) -> Result<serde_json::Value, Error> {
         if !(invoice.len() == 32 && invoice.bytes().all(|b| b.is_ascii_hexdigit())) {
