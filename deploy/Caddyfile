@@ -45,13 +45,16 @@
 	# Fichiers avec empreinte dans le nom : en cache longtemps. index.html : jamais.
 	@assets path /assets/*
 	header @assets Cache-Control "public, max-age=31536000, immutable"
-	@html path / /index.html
+	# Tout le reste (index.html, servi aussi pour /api, /learn/…) : toujours revalidé.
+	@html not path /assets/*
 	header @html Cache-Control "no-cache"
 	file_server
 }
 
 {$MYCEL_DOMAIN} {
 	root * /srv/landing
+	# Pages du site (/api, /models, /learn/…) : servies par index.html.
+	try_files {path} /index.html
 	import static
 }
 

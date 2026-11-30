@@ -1,4 +1,87 @@
 @import "tailwindcss";
+@import "@fontsource-variable/geist";
+@import "@fontsource-variable/geist-mono";
 
-:root { color-scheme: dark; }
-body { @apply bg-neutral-950 text-neutral-100 antialiased; }
+/* Couleurs tirées du logo et de ses rendus : nuit bleutée, chapeau ardoise, fil de mycélium
+   menthe. Le vert ne sert qu'à ce qui « vit » (le fil, le point, l'état vérifié). */
+@theme {
+  --color-night: #05080c;
+  --color-deep: #0a0f15;
+  --color-slate: #24364e;
+  --color-slate-dim: #142131;
+  --color-rule: #18222d;
+  --color-ink: #eef2f1;
+  --color-mute: #8b95a1;
+  --color-faint: #56606b;
+  --color-mint: #7cf2c2;
+  --color-glow: #b7fce0;
+
+  --font-sans: "Geist Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Geist Mono Variable", ui-monospace, monospace;
+}
+
+:root {
+  color-scheme: dark;
+}
+
+body {
+  @apply bg-night text-ink font-sans antialiased;
+  font-feature-settings: "ss01", "cv11";
+}
+
+::selection {
+  background: color-mix(in oklab, var(--color-mint) 30%, transparent);
+}
+
+/* Petites capitales techniques, comme la ligne de la bannière. */
+.label {
+  @apply font-mono text-[11px] uppercase tracking-[0.18em] text-faint;
+}
+
+/* Fil de mycélium : trait fin qui s'éclaire. */
+.thread {
+  stroke: color-mix(in oklab, var(--color-glow) 85%, transparent);
+  filter: drop-shadow(0 0 6px color-mix(in oklab, var(--color-mint) 70%, transparent));
+}
+
+.prose-mycel h2 {
+  @apply mt-14 mb-4 text-2xl font-medium tracking-tight text-ink;
+}
+.prose-mycel h3 {
+  @apply mt-10 mb-3 text-lg font-medium text-ink;
+}
+.prose-mycel p,
+.prose-mycel li {
+  @apply text-[17px] leading-[1.75] text-mute;
+}
+.prose-mycel p + p {
+  @apply mt-5;
+}
+.prose-mycel ul,
+.prose-mycel ol {
+  @apply my-5 space-y-2 pl-5;
+}
+.prose-mycel ul {
+  list-style: "– ";
+}
+.prose-mycel ol {
+  @apply list-decimal;
+}
+.prose-mycel strong {
+  @apply font-medium text-ink;
+}
+.prose-mycel code {
+  @apply rounded bg-deep px-1.5 py-0.5 font-mono text-[0.85em] text-glow;
+}
+.prose-mycel a {
+  @apply text-ink underline decoration-faint underline-offset-4 hover:decoration-mint;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

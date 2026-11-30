@@ -1,11 +1,30 @@
+import Nav from './components/Nav'
+import { Footer } from './components/parts'
+import Api from './pages/Api'
+import Home from './pages/Home'
+import { ArticlePage, Learn, Models, NotFound, Soon } from './pages/Other'
+import { usePath } from './router'
+
+function Page({ path }: { path: string }) {
+  const p = path.replace(/\/+$/, '') || '/'
+  if (p === '/') return <Home />
+  if (p === '/api') return <Api />
+  if (p === '/models') return <Models />
+  if (p === '/soon') return <Soon />
+  if (p === '/learn') return <Learn />
+  if (p.startsWith('/learn/')) return <ArticlePage slug={p.slice('/learn/'.length)} />
+  return <NotFound />
+}
+
 export default function App() {
+  const path = usePath()
   return (
-    <main className="min-h-screen grid place-items-center px-6">
-      <div className="text-center max-w-xl">
-        <p className="text-xs uppercase tracking-[0.3em] text-neutral-500">Coming soon</p>
-        <h1 className="mt-4 text-4xl sm:text-6xl font-semibold tracking-tight">Mycel</h1>
-        <p className="mt-4 text-neutral-400">Privacy, by default. Placeholder — la vraie landing arrive.</p>
-      </div>
-    </main>
+    <>
+      <Nav />
+      <main>
+        <Page path={path} />
+      </main>
+      <Footer />
+    </>
   )
 }

@@ -64,6 +64,9 @@ cd apps/landing && npm ci && npm run build
 tar czf - -C dist . | ssh mycel-vps "rm -rf /tmp/landing && mkdir /tmp/landing && tar xzf - -C /tmp/landing"
 ssh -t mycel-vps "sudo sh -c 'rm -rf /opt/mycel/www/landing && mv /tmp/landing /opt/mycel/www/landing && chmod -R a+rX /opt/mycel/www'"
 ```
+Après un changement du `Caddyfile`, **redémarrer** Caddy (`docker restart mycel-caddy-1`) : le
+fichier est monté seul, et un fichier remplacé n'est pas vu par un simple `caddy reload`.
+
 Lancement de tout (Caddy + passerelle, qui garde aussi son port local 127.0.0.1:8080 pour
 l'admin) :
 ```sh

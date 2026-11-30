@@ -17,6 +17,7 @@
 //! - `GET  /mycel/admin/epochs`                  cumuls par jour : chiffre, Chutes, Mycel, mineurs
 //! - `GET  /mycel/deposit/info`                  moyens de paiement acceptés et limites (public)
 //! - `POST /mycel/nras/gpu`                     relais vers NVIDIA NRAS (preuve GPU), sans l'IP du client
+//! - `GET  /mycel/models`                       modèles en enclave et prix Mycel (public)
 //! - `GET  /mycel/credits/keys`                  clés des crédits anonymes et leur empreinte (public)
 //! - `POST /mycel/credits/issue`                 retire du solde en jetons signés à l'aveugle
 //! - `POST /mycel/credits/redeem`                dépose des jetons sur un compte (créé au besoin)
@@ -973,13 +974,13 @@ async fn health() -> &'static str {
     "ok"
 }
 
-async fn models(State(state): State<Shared>, headers: HeaderMap) -> Result<Response, ApiError> {
-    authorize(&state, &headers)?;
+/// Catalogue Chutes, gardé [`MODELS_CACHE_TTL`]. `Err(réponse)` : Chutes a refusé.
+async fn catalog(state: &AppState) -> Result<Result<Bytes, Response>, ApiError> {
     let mut cache = state.models_cache.lock().await;
     if let Some((at, body)) = cache.as_ref()
         && at.elapsed() < MODELS_CACHE_TTL
     {
-        return Ok(([(header::CONTENT_TYPE, "application/json")], body.clone()).into_response());
+        return Ok(Ok(body.clone()));
     }
     let resp = state
         .http
@@ -987,14 +988,66 @@ async fn models(State(state): State<Shared>, headers: HeaderMap) -> Result<Respo
         .send()
         .await?;
     if !resp.status().is_success() {
-        return passthrough(resp).await;
+        return Ok(Err(passthrough(resp).await?));
     }
     let body = resp.bytes().await?;
     if let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&body) {
         state.prices.update_from_models(&doc);
     }
     *cache = Some((Instant::now(), body.clone()));
-    Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
+    Ok(Ok(body))
+}
+
+async fn models(State(state): State<Shared>, headers: HeaderMap) -> Result<Response, ApiError> {
+    authorize(&state, &headers)?;
+    Ok(match catalog(&state).await? {
+        Ok(body) => ([(header::CONTENT_TYPE, "application/json")], body).into_response(),
+        Err(resp) => resp,
+    })
+}
+
+/// Catalogue public (site, application avant connexion) : seulement les modèles qui tournent
+/// dans une enclave, avec le prix Mycel par million de jetons. Rien de personnel.
+async fn public_models(State(state): State<Shared>) -> Result<Response, ApiError> {
+    let body = match catalog(&state).await? {
+        Ok(b) => b,
+        Err(_) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "catalogue indisponible",
+            ));
+        }
+    };
+    let doc: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "catalogue illisible"))?;
+    let models: Vec<serde_json::Value> = doc["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m["confidential_compute"].as_bool() == Some(true))
+        .filter_map(|m| {
+            let price = billing::Price::from_chutes(
+                m["pricing"]["prompt"].as_f64()?,
+                m["pricing"]["completion"].as_f64()?,
+            )?;
+            // nano-dollars par jeton → dollars par million de jetons.
+            let per_m = |nano: f64| (nano * price.multiplier / 1000.0 * 100.0).round() / 100.0;
+            Some(serde_json::json!({
+                "id": m["id"],
+                "chute_id": m["chute_id"],
+                "context_length": m["context_length"],
+                "max_output_length": m["max_output_length"],
+                "input_modalities": m["input_modalities"],
+                "features": m["supported_features"],
+                "quantization": m["quantization"],
+                "price_usd_per_million": {
+                    "input": per_m(price.chutes_in),
+                    "output": per_m(price.chutes_out),
+                },
+            }))
+        })
+        .collect();
+    Ok(Json(serde_json::json!({ "models": models })).into_response())
 }
 
 async fn e2e_instances(
@@ -1455,6 +1508,7 @@ fn app(state: Shared) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/v1/models", get(models))
+        .route("/mycel/models", get(public_models))
         .route("/e2e/instances/{chute_id}", get(e2e_instances))
         .route("/mycel/attestation/{chute_id}", get(shared_attestation))
         .route("/mycel/usage", get(my_usage))
