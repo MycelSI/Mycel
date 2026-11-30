@@ -32,6 +32,7 @@ function Calculator({ models }: { models: Model[] }) {
   const pct = always > 0 ? Math.round((saved / always) * 100) : 0
 
   return (
+    <>
     <div className="grid gap-6 rounded-2xl border border-rule bg-deep/40 p-6 sm:p-8 lg:grid-cols-[1.3fr_1fr]">
       <div>
         <p className="label">Your month</p>
@@ -98,6 +99,56 @@ function Calculator({ models }: { models: Model[] }) {
           </p>
         </div>
       </div>
+    </div>
+    <Subscriptions auto={auto} />
+    </>
+  )
+}
+
+/** Prix publics des abonnements, relevés en novembre 2026 (à revérifier de temps en temps). */
+const subscriptions: [name: string, monthly: number, note: string][] = [
+  ['ChatGPT Plus', 20, 'usage caps; conversations stored and readable by the provider'],
+  ['Claude Pro', 20, 'usage caps; conversations stored and readable by the provider'],
+  ['Maple Pro', 20, 'confidential computing'],
+  ['Venice Pro', 18, 'conversations kept in your browser'],
+  ['Proton Lumo Plus', 12.99, 'encrypted history'],
+]
+
+function Subscriptions({ auto }: { auto: number }) {
+  const max = Math.max(20, auto)
+  const rows: [string, number, string, boolean][] = [
+    ['Mycel, Auto mode', auto, 'what your sliders above would cost', true],
+    ...subscriptions.map(([n, m, note]) => [n, m, note, false] as [string, number, string, boolean]),
+  ]
+  return (
+    <div className="mt-6 rounded-2xl border border-rule p-6 sm:p-8">
+      <p className="label">Compared with a subscription</p>
+      <p className="mt-3 max-w-2xl text-[15px] text-mute">
+        Most people pay a flat monthly fee for AI, used or not. Here is the same month next to the
+        usual plans.
+      </p>
+      <div className="mt-6 space-y-3">
+        {rows.map(([name, monthly, note, mine]) => (
+          <div key={name} className="grid items-center gap-x-4 gap-y-1 sm:grid-cols-[190px_1fr_90px]">
+            <span className={`text-[14px] ${mine ? 'text-ink' : 'text-mute'}`}>{name}</span>
+            <span className="relative h-2.5 overflow-hidden rounded-full bg-deep">
+              <span
+                className={`absolute inset-y-0 left-0 rounded-full ${mine ? 'bg-mint shadow-[0_0_10px_var(--color-mint)]' : 'bg-slate'}`}
+                style={{ width: `${Math.max(1.5, (monthly / max) * 100)}%` }}
+              />
+            </span>
+            <span className={`font-mono text-[13px] sm:text-right ${mine ? 'text-mint' : 'text-mute'}`}>
+              {money(monthly)}
+              {mine ? '' : '/mo'}
+            </span>
+            <span className="text-[12px] text-faint sm:col-start-2">{note}</span>
+          </div>
+        ))}
+      </div>
+      <p className="mt-6 text-[12px] leading-relaxed text-faint">
+        Subscription prices are the providers’ public monthly prices as of November 2026, and include
+        usage limits that differ by plan. Mycel has no limit beyond your balance.
+      </p>
     </div>
   )
 }
