@@ -4,5 +4,5 @@ target/
 .env.*
 **/node_modules/
 mycel-data/
-mycel-credits*.json
+mycel-credits*.json*
 NOTES.md

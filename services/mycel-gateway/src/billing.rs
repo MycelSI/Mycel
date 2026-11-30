@@ -239,6 +239,8 @@ fn conversion_fee_share(conv_fee: i64, before: i64, after: i64, quoted: i64) -> 
 pub const MAX_OPEN_QUOTES_PER_ACCOUNT: i64 = 3;
 /// Dépôts surveillés en même temps, tous comptes confondus.
 pub const MAX_OPEN_INVOICES: i64 = 5_000;
+/// Devis encore valables de comptes pas encore créés (nouveaux utilisateurs), en tout.
+pub const MAX_OPEN_NEWCOMER_INVOICES: i64 = 500;
 /// Devis expirés encore surveillés (paiements en retard), tous comptes confondus.
 pub const MAX_EXPIRED_WATCHED: i64 = 20_000;
 
@@ -489,6 +491,23 @@ impl Ledger {
         )?;
         if mine >= MAX_OPEN_QUOTES_PER_ACCOUNT || open >= MAX_OPEN_INVOICES {
             return Ok(false);
+        }
+        // Un compte pas encore créé ne coûte rien à inventer : ces devis ont leur propre
+        // plafond, pour qu'une inondation ne bloque pas les dépôts des comptes existants.
+        let known: bool = tx
+            .prepare("SELECT 1 FROM accounts WHERE id = ?1")?
+            .exists(params![account.as_slice()])?;
+        if !known {
+            let newcomers: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM invoices i
+                 WHERE i.status = 0 AND i.expires_at >= ?1
+                   AND NOT EXISTS (SELECT 1 FROM accounts a WHERE a.id = i.account)",
+                params![now],
+                |r| r.get(0),
+            )?;
+            if newcomers >= MAX_OPEN_NEWCOMER_INVOICES {
+                return Ok(false);
+            }
         }
         // Les devis expirés restent surveillés (lentement) pour créditer un paiement en retard.
         // Au-delà de MAX_EXPIRED_WATCHED, les plus anciens qui n'ont rien reçu sont oubliés plus
@@ -765,7 +784,8 @@ impl Ledger {
         let balance = acc.balance - amount;
         let mut db = self.db.lock().map_err(|_| IssueError::Internal)?;
         let tx = db.transaction().map_err(|_| IssueError::Internal)?;
-        let done = (|| -> rusqlite::Result<bool> {
+        // `None` : retrait enregistré ; `Some` : déjà enregistré par une demande simultanée.
+        let earlier = (|| -> rusqlite::Result<Option<(Vec<u8>, String)>> {
             // Les réponses gardées ne servent qu'à rejouer un retrait récent.
             tx.execute(
                 "DELETE FROM credit_issues WHERE at < ?1",
@@ -777,7 +797,13 @@ impl Ledger {
                 params![request_id.as_slice(), id.as_slice(), response, now as i64],
             )? == 1;
             if !fresh {
-                return Ok(false);
+                return tx
+                    .query_row(
+                        "SELECT account, response FROM credit_issues WHERE request_id = ?1",
+                        params![request_id.as_slice()],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .map(Some);
             }
             tx.execute(
                 "UPDATE accounts SET balance = ?2 WHERE id = ?1",
@@ -788,16 +814,37 @@ impl Ledger {
                  ON CONFLICT(name) DO UPDATE SET value = value + excluded.value",
                 params![CREDITS_OUTSTANDING, amount],
             )?;
-            Ok(true)
+            Ok(None)
         })()
         .map_err(|_| IssueError::Internal)?;
-        if !done {
-            // Même identifiant arrivé deux fois en même temps : on laisse la première passer.
-            return Err(IssueError::Invalid);
+        if let Some((owner, stored)) = earlier {
+            // Même demande arrivée deux fois en même temps : la première a débité, celle-ci
+            // renvoie la même réponse (le client a pu abandonner la première).
+            return if owner.as_slice() == id.as_slice() {
+                Ok(stored)
+            } else {
+                Err(IssueError::Invalid)
+            };
         }
         tx.commit().map_err(|_| IssueError::Internal)?;
         acc.balance = balance;
         Ok(response)
+    }
+
+    /// Des crédits anonymes ont-ils déjà été émis ou déposés avec ce registre ? En cas de doute,
+    /// oui : mieux vaut refuser de démarrer que créer de nouvelles clés.
+    pub fn credits_in_use(&self) -> bool {
+        let Ok(db) = self.db.lock() else {
+            return true;
+        };
+        let any = |sql: &str| {
+            db.prepare(sql)
+                .and_then(|mut st| st.exists([]))
+                .unwrap_or(true)
+        };
+        any("SELECT 1 FROM credit_spent LIMIT 1")
+            || any("SELECT 1 FROM credit_issues LIMIT 1")
+            || any("SELECT 1 FROM counters WHERE name = 'credits_outstanding' AND value != 0")
     }
 
     fn issued(&self, request_id: &[u8; 16]) -> rusqlite::Result<Option<(Vec<u8>, String)>> {
@@ -1405,6 +1452,34 @@ mod tests {
         // Plus rien en cours : le TAO d'une autre source ne compte pas pour la suite.
         l.settle_conversions(900_000_000, 9_000, 3_600).unwrap();
         assert_eq!(l.counter(TAO_ARRIVED), 0);
+    }
+
+    #[test]
+    fn newcomer_quotes_cannot_block_existing_accounts() {
+        let l = Ledger::in_memory();
+        let exp = crate::invoices::unix_now() + 900;
+        for i in 0..MAX_OPEN_NEWCOMER_INVOICES {
+            let mut inv = [0u8; 16];
+            inv[..8].copy_from_slice(&i.to_le_bytes());
+            let who = account_id(&format!("inconnu-{i}"));
+            assert!(
+                l.create_invoice(&inv, &[0; 32], "ethereum:usdc", &who, 1, 1, 0, exp)
+                    .unwrap()
+            );
+        }
+        // Plafond des nouveaux atteint…
+        let who = account_id("encore-un-inconnu");
+        assert!(
+            !l.create_invoice(&[0xee; 16], &[0; 32], "ethereum:usdc", &who, 1, 1, 0, exp)
+                .unwrap()
+        );
+        // …mais un compte existant dépose toujours.
+        let known = account_id("client-existant");
+        l.credit(&known, NANO).unwrap();
+        assert!(
+            l.create_invoice(&[0xff; 16], &[0; 32], "ethereum:usdc", &known, 1, 1, 0, exp)
+                .unwrap()
+        );
     }
 
     #[test]

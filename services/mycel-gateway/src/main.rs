@@ -72,6 +72,9 @@ const INSTANCES_PER_MINUTE: usize = 10;
 const EVIDENCE_PER_MINUTE: usize = 60;
 /// Limites par jeton d'accès, pour qu'un utilisateur ne puisse pas bloquer les autres.
 /// Un message coûte environ 4 requêtes (modèles, instances, preuve, envoi).
+/// Appels par minute, tous comptes pas encore créés confondus (dépôts et jetons de nouveaux
+/// utilisateurs).
+const NEWCOMER_REQUESTS_PER_MINUTE: usize = 300;
 const PER_TOKEN_REQUESTS_PER_MINUTE: usize = 120;
 /// Chaque appel prend un nonce par instance dans le stock partagé.
 const PER_TOKEN_INSTANCES_PER_MINUTE: usize = 20;
@@ -269,6 +272,9 @@ struct AppState {
     /// Clés des crédits anonymes.
     credits: Arc<credits::Keys>,
     limits: std::sync::Mutex<HashMap<AccountId, Arc<TokenLimits>>>,
+    /// Une seule fenêtre pour tous les comptes pas encore créés : un jeton inventé à chaque
+    /// appel ne doit rien laisser en mémoire.
+    newcomers: std::sync::Mutex<Window>,
     ledger: Arc<Ledger>,
     prices: Arc<Prices>,
     http: reqwest::Client,
@@ -389,7 +395,11 @@ fn authorize_any(state: &AppState, headers: &HeaderMap) -> Result<AccountId, Api
         ));
     }
     let account = billing::account_id(presented);
-    hit(&limits_of(state, &account)?.requests)?;
+    if state.ledger.exists(&account) {
+        hit(&limits_of(state, &account)?.requests)?;
+    } else {
+        hit(&state.newcomers)?;
+    }
     Ok(account)
 }
 
@@ -1436,8 +1446,11 @@ async fn main() {
     };
     // Clés des crédits anonymes : créées au premier démarrage (quelques secondes).
     let data_dir = cfg.data_dir.clone();
+    let in_use = ledger.credits_in_use();
     let credit_keys =
-        match tokio::task::spawn_blocking(move || credits::Keys::load_or_create(&data_dir)).await {
+        match tokio::task::spawn_blocking(move || credits::Keys::load_or_create(&data_dir, in_use))
+            .await
+        {
             Ok(Ok(k)) => Arc::new(k),
             Ok(Err(e)) => {
                 eprintln!("clés des crédits anonymes : {e}");
@@ -1502,6 +1515,7 @@ async fn main() {
         treasury,
         credits: credit_keys,
         limits: std::sync::Mutex::new(HashMap::new()),
+        newcomers: std::sync::Mutex::new(Window::new(NEWCOMER_REQUESTS_PER_MINUTE)),
         ledger,
         prices,
         http,

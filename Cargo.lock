@@ -3619,6 +3619,7 @@ dependencies = [
  "clap",
  "dotenvy",
  "mycel-core",
+ "serde",
  "serde_json",
  "tokio",
 ]

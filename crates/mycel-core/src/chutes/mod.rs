@@ -541,9 +541,20 @@ impl Client {
         struct Doc {
             keys: Vec<mycel_credits::KeyInfo>,
         }
-        let doc: Doc = self
-            .get_json(format!("{}/mycel/credits/keys", self.api_base))
-            .await?;
+        // Sans jeton d'accès : demander les clés ne doit révéler aucun compte (surtout juste
+        // avant un dépôt sur un compte neuf).
+        let url = format!("{}/mycel/credits/keys", self.api_base);
+        let resp = self.http.get(&url).send().await?;
+        let status = resp.status();
+        let body = resp.bytes().await?;
+        if !status.is_success() {
+            return Err(Error::Api {
+                endpoint: url,
+                status: status.as_u16(),
+                body: String::from_utf8_lossy(&body).into_owned(),
+            });
+        }
+        let doc: Doc = serde_json::from_slice(&body)?;
         let keys = mycel_credits::PublicKeys::from_infos(&doc.keys)
             .map_err(|e| Error::Other(format!("clés des crédits : {e}")))?;
         let fp = keys

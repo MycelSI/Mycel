@@ -72,7 +72,8 @@ enum CreditsAction {
         /// Montant en dollars (au centime).
         amount_usd: f64,
     },
-    /// Dépose tous les jetons gardés sur un compte neuf (par défaut) ou sur MYCEL_TOKEN.
+    /// Dépose tous les jetons gardés sur un compte neuf (par défaut) ou sur MYCEL_TOKEN. Pas
+    /// besoin d'un compte existant pour un compte neuf.
     Redeem {
         /// Dépose sur le compte de MYCEL_TOKEN au lieu d'un compte neuf (moins anonyme).
         #[arg(long)]
@@ -448,42 +449,77 @@ async fn run(cli: Cli) -> Result<()> {
 /// Fichier des jetons : de l'argent au porteur, à garder comme un portefeuille.
 fn credits_path() -> std::path::PathBuf {
     std::env::var("MYCEL_CREDITS_FILE")
-        .unwrap_or_else(|_| "mycel-credits.json".into())
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "mycel-credits.json".into())
         .into()
 }
 
-/// Contenu du fichier des jetons. `fingerprint` est l'empreinte des clés vue au premier
-/// retrait : si la passerelle change de clés, le CLI refuse (elle pourrait marquer les jetons).
-#[derive(Default)]
+/// Variable d'environnement renseignée (absente ou vide, c'est pareil).
+fn env_set(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Retrait envoyé mais pas encore terminé : de quoi le finir après une coupure (le compte est
+/// peut-être déjà débité). Contient les secrets d'aveuglement.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct PendingWithdrawal {
+    request_id: String,
+    blinded: Vec<mycel_core::credits::BlindRequest>,
+    pending: Vec<mycel_core::credits::Pending>,
+}
+
+/// Contenu du fichier des jetons.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct CreditsFile {
+    /// Empreinte des clés vue au premier retrait : si la passerelle change de clés, le CLI
+    /// refuse (elle pourrait marquer les jetons).
+    #[serde(default)]
     fingerprint: Option<String>,
+    #[serde(default)]
     tokens: Vec<mycel_core::credits::Token>,
+    /// Retrait en cours, enregistré avant l'envoi.
+    #[serde(default)]
+    withdrawal: Option<PendingWithdrawal>,
+    /// Compte sur lequel un dépôt est en cours, enregistré avant le premier envoi : si le dépôt
+    /// s'interrompt, ce qui a déjà été crédité reste joignable.
+    #[serde(default)]
+    redeem_into: Option<String>,
 }
 
 fn load_credits() -> Result<CreditsFile> {
     let path = credits_path();
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(CreditsFile::default()),
-        Err(e) => return Err(e).with_context(|| format!("{}", path.display())),
-    };
-    let v: serde_json::Value =
-        serde_json::from_str(&text).context("fichier des jetons illisible")?;
-    Ok(CreditsFile {
-        fingerprint: v["fingerprint"].as_str().map(String::from),
-        tokens: serde_json::from_value(v["tokens"].clone()).context("jetons illisibles")?,
-    })
+    match std::fs::read_to_string(&path) {
+        Ok(t) => serde_json::from_str(&t).context("fichier des jetons illisible"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(CreditsFile::default()),
+        Err(e) => Err(e).with_context(|| format!("{}", path.display())),
+    }
 }
 
-/// Écrit d'abord un fichier temporaire puis le renomme : une coupure ne perd pas les jetons.
+/// Écrit d'abord un fichier temporaire (lisible par toi seul) puis le renomme : une coupure ne
+/// perd pas les jetons.
 fn save_credits(f: &CreditsFile) -> Result<()> {
+    use std::io::Write;
     let path = credits_path();
     let tmp = path.with_extension("json.tmp");
-    let text = serde_json::to_string_pretty(&serde_json::json!({
-        "fingerprint": f.fingerprint,
-        "tokens": f.tokens,
-    }))?;
-    std::fs::write(&tmp, text).with_context(|| format!("{}", tmp.display()))?;
+    let text = serde_json::to_string_pretty(f)?;
+    let _ = std::fs::remove_file(&tmp);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut out = opts
+        .open(&tmp)
+        .with_context(|| format!("{}", tmp.display()))?;
+    out.write_all(text.as_bytes())?;
+    out.sync_all()?;
+    drop(out);
     std::fs::rename(&tmp, &path).with_context(|| format!("{}", path.display()))?;
     Ok(())
 }
@@ -491,10 +527,12 @@ fn save_credits(f: &CreditsFile) -> Result<()> {
 /// Vérifie que les clés de la passerelle sont celles attendues : l'empreinte publiée
 /// (`MYCEL_CREDIT_KEYS_FINGERPRINT`) si elle est donnée, et celle vue au premier retrait.
 fn check_fingerprint(seen: &str, file: &CreditsFile) -> Result<()> {
-    if let Ok(expected) = std::env::var("MYCEL_CREDIT_KEYS_FINGERPRINT")
-        && !expected.trim().eq_ignore_ascii_case(seen)
-    {
-        bail!("clés des crédits inattendues ({seen}) : la passerelle pourrait marquer tes jetons");
+    match env_set("MYCEL_CREDIT_KEYS_FINGERPRINT") {
+        Some(expected) if !expected.eq_ignore_ascii_case(seen) => bail!(
+            "clés des crédits inattendues ({seen}) : la passerelle pourrait marquer tes jetons"
+        ),
+        Some(_) => {}
+        None => eprintln!("Empreinte des clés : {seen} (compare-la à celle publiée par Mycel)"),
     }
     if let Some(known) = &file.fingerprint
         && known != seen
@@ -515,55 +553,109 @@ fn refused_token_index(body: &str, n: usize) -> Option<usize> {
         .filter(|&i| i < n)
 }
 
+/// Erreur passagère (réseau, passerelle surchargée ou derrière un proxy) : on peut réessayer.
+fn transient(e: &Error) -> bool {
+    match e {
+        Error::Http(_) => true,
+        Error::Api { status, .. } => *status == 429 || *status >= 500,
+        _ => false,
+    }
+}
+
+fn gateway_url() -> String {
+    env_set("MYCEL_GATEWAY_URL").unwrap_or_else(|| DEFAULT_GATEWAY.into())
+}
+
+/// Envoie (ou renvoie) le retrait enregistré et le termine. La même demande peut être renvoyée
+/// sans risque : la passerelle ne débite qu'une fois et rend les mêmes signatures.
+async fn finish_withdrawal(client: &Client, file: &mut CreditsFile) -> Result<()> {
+    let Some(w) = file.withdrawal.clone() else {
+        return Ok(());
+    };
+    let (keys, fp) = client.credit_keys().await?;
+    check_fingerprint(&fp, file)?;
+    let mut attempt = 0;
+    let sigs = loop {
+        match client.credits_issue(&w.request_id, &w.blinded).await {
+            Ok(s) => break s,
+            Err(e) if transient(&e) && attempt < 4 => {
+                attempt += 1;
+                eprintln!("Passerelle injoignable ({e}), nouvel essai…");
+                tokio::time::sleep(std::time::Duration::from_secs(3 * attempt)).await;
+            }
+            // Refus définitif (solde insuffisant, demande invalide…) : la passerelle n'a rien
+            // débité, le retrait est abandonné.
+            Err(e) if matches!(e, Error::Api { .. }) && !transient(&e) => {
+                file.withdrawal = None;
+                save_credits(file)?;
+                return Err(anyhow::Error::from(e).context("retrait refusé, rien n'a été débité"));
+            }
+            Err(e) => {
+                return Err(anyhow::Error::from(e).context(
+                    "retrait non terminé : il est gardé dans le fichier des jetons, \
+                     relance la commande pour le finir",
+                ));
+            }
+        }
+    };
+    let tokens = mycel_core::credits::finish(&keys, w.pending, &sigs)?;
+    file.fingerprint = Some(fp);
+    file.tokens.extend(tokens);
+    file.withdrawal = None;
+    save_credits(file)?;
+    Ok(())
+}
+
 async fn credits(action: CreditsAction) -> Result<()> {
-    let client = client(false)?;
+    let _ = dotenvy::dotenv();
     let mut file = load_credits()?;
+    let total = |f: &CreditsFile| mycel_core::credits::total_cents(&f.tokens) as f64 / 100.0;
     match action {
         CreditsAction::List => {
-            let cents = mycel_core::credits::total_cents(&file.tokens);
             println!(
                 "{} jeton(s), {:.2} $ ({})",
                 file.tokens.len(),
-                cents as f64 / 100.0,
+                total(&file),
                 credits_path().display()
             );
+            if file.withdrawal.is_some() {
+                println!("Un retrait est en cours : `mycel credits withdraw` le terminera.");
+            }
+            if let Some(b) = &file.redeem_into {
+                println!("Un dépôt est en cours vers MYCEL_TOKEN={b}");
+            }
         }
         CreditsAction::Withdraw { amount_usd } => {
+            let client = client(false)?;
+            // Un retrait interrompu passe d'abord : son compte est peut-être déjà débité.
+            if file.withdrawal.is_some() {
+                eprintln!("Fin du retrait interrompu…");
+                finish_withdrawal(&client, &mut file).await?;
+                println!(
+                    "Retrait interrompu terminé. Total gardé : {:.2} $",
+                    total(&file)
+                );
+            }
             if !amount_usd.is_finite() || amount_usd <= 0.0 {
                 bail!("montant invalide");
             }
             let cents = (amount_usd * 100.0).round() as u64;
             let (keys, fp) = client.credit_keys().await?;
             check_fingerprint(&fp, &file)?;
-            if std::env::var("MYCEL_CREDIT_KEYS_FINGERPRINT").is_err() {
-                eprintln!("Empreinte des clés : {fp} (compare-la à celle publiée par Mycel)");
-            }
             let (pending, blinded) = mycel_core::credits::prepare(&keys, cents)?;
-            let request_id = mycel_core::chutes::attestation_nonce()?[..32].to_string();
-            // Réponse perdue : même demande rejouée, la passerelle ne débite pas deux fois.
-            let mut sigs = None;
-            for attempt in 0..3 {
-                match client.credits_issue(&request_id, &blinded).await {
-                    Ok(s) => {
-                        sigs = Some(s);
-                        break;
-                    }
-                    Err(Error::Http(e)) if attempt < 2 => {
-                        eprintln!("Réseau ({e}), nouvel essai…");
-                        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-                    }
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            let sigs = sigs.context("pas de réponse de la passerelle")?;
-            let tokens = mycel_core::credits::finish(&keys, pending, &sigs)?;
             file.fingerprint = Some(fp);
-            file.tokens.extend(tokens);
+            file.withdrawal = Some(PendingWithdrawal {
+                request_id: mycel_core::chutes::attestation_nonce()?[..32].to_string(),
+                blinded,
+                pending,
+            });
+            // Enregistré avant l'envoi : rien n'est perdu si la réponse se perd.
             save_credits(&file)?;
+            finish_withdrawal(&client, &mut file).await?;
             println!(
                 "{:.2} $ retirés en jetons anonymes. Total gardé : {:.2} $ ({})",
                 cents as f64 / 100.0,
-                mycel_core::credits::total_cents(&file.tokens) as f64 / 100.0,
+                total(&file),
                 credits_path().display()
             );
         }
@@ -571,15 +663,28 @@ async fn credits(action: CreditsAction) -> Result<()> {
             if file.tokens.is_empty() {
                 bail!("aucun jeton dans {}", credits_path().display());
             }
+            let bearer = match (&file.redeem_into, into_current) {
+                // Dépôt interrompu : on continue vers le même compte.
+                (Some(b), _) => b.clone(),
+                (None, true) => env_set("MYCEL_TOKEN").context("MYCEL_TOKEN absent")?,
+                (None, false) => mycel_core::chutes::attestation_nonce()?,
+            };
+            if file.redeem_into.is_none() && !into_current {
+                file.redeem_into = Some(bearer.clone());
+                save_credits(&file)?;
+            }
+            if !into_current || file.redeem_into.is_some() {
+                println!("Compte qui reçoit les jetons (à garder secret) :");
+                println!("MYCEL_TOKEN={bearer}");
+            }
+            // Client neuf, au nom du compte qui reçoit : nouvelle connexion, et aucune trace du
+            // compte qui a payé dans ces requêtes.
+            let client = Client::with_gateway(&gateway_url(), bearer.clone())?;
             let (_, fp) = client.credit_keys().await?;
             check_fingerprint(&fp, &file)?;
-            let bearer = if into_current {
-                std::env::var("MYCEL_TOKEN").context("MYCEL_TOKEN absent")?
-            } else {
-                mycel_core::chutes::attestation_nonce()?
-            };
             let mut credited = 0.0;
             let mut balance = 0.0;
+            let mut attempt = 0;
             while !file.tokens.is_empty() {
                 let n = file
                     .tokens
@@ -592,6 +697,7 @@ async fn credits(action: CreditsAction) -> Result<()> {
                         balance = v["balance_usd"].as_f64().unwrap_or(0.0);
                         file.tokens.drain(..n);
                         save_credits(&file)?;
+                        attempt = 0;
                     }
                     // Un jeton déjà dépensé (copie du fichier utilisée ailleurs) : on l'écarte.
                     Err(Error::Api {
@@ -603,17 +709,25 @@ async fn credits(action: CreditsAction) -> Result<()> {
                         file.tokens.remove(i);
                         save_credits(&file)?;
                     }
-                    Err(e) => return Err(e.into()),
+                    Err(e) if transient(&e) && attempt < 4 => {
+                        attempt += 1;
+                        eprintln!("Passerelle injoignable ({e}), nouvel essai…");
+                        tokio::time::sleep(std::time::Duration::from_secs(3 * attempt)).await;
+                    }
+                    Err(e) => {
+                        return Err(anyhow::Error::from(e).context(
+                            "dépôt interrompu : relance la commande, il continuera vers le \
+                             même compte",
+                        ));
+                    }
                 }
             }
+            file.redeem_into = None;
+            save_credits(&file)?;
             if credited <= 0.0 {
                 bail!("aucun jeton valable : tous avaient déjà été dépensés");
             }
             println!("{credited:.2} $ déposés. Solde du compte : {balance:.2} $");
-            if !into_current {
-                println!("Nouveau compte, à mettre dans .env (et à garder secret) :");
-                println!("MYCEL_TOKEN={bearer}");
-            }
         }
     }
     Ok(())

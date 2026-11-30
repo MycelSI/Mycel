@@ -20,9 +20,10 @@ use std::collections::BTreeMap;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use blind_rsa_signatures::{
-    BlindSignature, BlindingResult, DefaultRng, KeyPairSha384PSSRandomized as KeyPair,
-    MessageRandomizer, PublicKeySha384PSSRandomized as PublicKey,
-    SecretKeySha384PSSRandomized as SecretKey, Signature,
+    BlindMessage, BlindSignature, BlindingResult, DefaultRng,
+    KeyPairSha384PSSRandomized as KeyPair, MessageRandomizer,
+    PublicKeySha384PSSRandomized as PublicKey, Secret, SecretKeySha384PSSRandomized as SecretKey,
+    Signature,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -269,11 +270,37 @@ impl SecretKeys {
     }
 }
 
-/// Jeton en préparation chez le client : le secret d'aveuglement ne quitte jamais le client.
+/// Jeton en préparation chez le client. Il contient le secret d'aveuglement, qui ne quitte
+/// jamais le client : on l'enregistre **avant** d'envoyer la demande, pour pouvoir finir le
+/// retrait même si la réponse se perd (le compte est déjà débité).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pending {
-    d: u64,
-    msg: [u8; MSG_LEN],
-    blinding: BlindingResult,
+    pub d: u64,
+    /// Message du futur jeton.
+    pub m: String,
+    /// Aléa de préparation du message.
+    pub r: String,
+    /// Secret d'aveuglement.
+    pub k: String,
+    /// Message aveuglé envoyé à la passerelle.
+    pub b: String,
+}
+
+impl Pending {
+    fn blinding(&self) -> Result<(Vec<u8>, BlindingResult), Error> {
+        let msg = unb64(&self.m, "message")?;
+        let r: [u8; 32] = unb64(&self.r, "aléa")?
+            .try_into()
+            .map_err(|_| err("aléa de taille inattendue"))?;
+        Ok((
+            msg,
+            BlindingResult {
+                blind_message: BlindMessage::new(unb64(&self.b, "message aveuglé")?),
+                secret: Secret::new(unb64(&self.k, "secret")?),
+                msg_randomizer: Some(MessageRandomizer::new(r)),
+            },
+        ))
+    }
 }
 
 /// Client : prépare les demandes de signature pour `cents` centimes.
@@ -297,11 +324,18 @@ pub fn prepare(keys: &PublicKeys, cents: u64) -> Result<(Vec<Pending>, Vec<Blind
         let blinding = pk
             .blind(&mut DefaultRng, msg)
             .map_err(|_| err("aveuglement impossible"))?;
+        let r = blinding.msg_randomizer.ok_or_else(|| err("aléa absent"))?;
         reqs.push(BlindRequest {
             d,
             b: b64(blinding.blind_message.as_ref()),
         });
-        pending.push(Pending { d, msg, blinding });
+        pending.push(Pending {
+            d,
+            m: b64(&msg),
+            r: b64(r.as_ref()),
+            k: b64(blinding.secret.as_ref()),
+            b: b64(blinding.blind_message.as_ref()),
+        });
     }
     Ok((pending, reqs))
 }
@@ -321,17 +355,14 @@ pub fn finish(
         .map(|(p, s)| {
             let pk = keys.0.get(&p.d).ok_or_else(|| err("clé disparue"))?;
             let blind_sig = BlindSignature::new(unb64(s, "signature aveugle")?);
+            let (msg, blinding) = p.blinding()?;
             let sig = pk
-                .finalize(&blind_sig, &p.blinding, p.msg)
+                .finalize(&blind_sig, &blinding, &msg)
                 .map_err(|_| err("signature reçue invalide"))?;
-            let r = p
-                .blinding
-                .msg_randomizer
-                .ok_or_else(|| err("aléa absent"))?;
             Ok(Token {
                 d: p.d,
-                m: b64(&p.msg),
-                r: b64(r.as_ref()),
+                m: p.m,
+                r: p.r,
                 s: b64(sig.as_ref()),
             })
         })
@@ -408,6 +439,20 @@ mod tests {
         // Une signature reçue fausse est détectée par le client.
         let (p3, _) = prepare(&pk, 16).unwrap();
         assert!(finish(&pk, p3, &sigs).is_err());
+    }
+
+    #[test]
+    fn a_saved_withdrawal_can_be_finished_later() {
+        let sk = SecretKeys::generate(&[16]).unwrap();
+        let pk = sk.public().unwrap();
+        let (pending, reqs) = prepare(&pk, 16).unwrap();
+        // Enregistré avant l'envoi, relu après une coupure : seuls les champs texte comptent.
+        let saved = pending.clone();
+        drop(pending);
+        let sigs: Vec<String> = reqs.iter().map(|r| sk.sign(r).unwrap()).collect();
+        let tokens = finish(&pk, saved, &sigs).unwrap();
+        assert_eq!(total_cents(&tokens), 16);
+        assert!(tokens.iter().all(|t| pk.verify(t).is_ok()));
     }
 
     #[test]
