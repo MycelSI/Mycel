@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react'
-import { articles } from '../content/articles'
 import { Link } from '../router'
-import { APP_URL, Logo } from './Nav'
+import { groups, Logo } from './Nav'
 
 export const API_URL = 'https://api.mycels.xyz'
 
@@ -12,6 +11,8 @@ export type Model = {
   input_modalities: string[]
   features: string[]
   quantization: string
+  root?: string
+  output_modalities?: string[]
   price_usd_per_million: { input: number; output: number }
 }
 
@@ -103,34 +104,34 @@ export function PageHead({ label, title, children }: { label: string; title: str
 export function Footer() {
   return (
     <footer className="mt-32 border-t border-rule">
-      <div className="mx-auto grid max-w-6xl gap-10 px-6 py-14 sm:grid-cols-[1.4fr_1fr_1.6fr]">
+      <div className="mx-auto grid max-w-[1400px] gap-10 px-6 py-14 sm:grid-cols-2 lg:grid-cols-[1.3fr_1fr_1.6fr_1fr] lg:px-10">
         <div>
           <Logo />
           <p className="mt-4 max-w-xs text-sm leading-relaxed text-faint">
             Encrypted on your device · Computed in GPU enclaves · Relayed by Mycel
           </p>
         </div>
-        <div>
-          <p className="label">Product</p>
-          <ul className="mt-4 space-y-2 text-[14px] text-mute">
-            <li><a href={APP_URL} className="hover:text-ink">Open the app</a></li>
-            <li><Link href="/api" className="hover:text-ink">API</Link></li>
-            <li><Link href="/models" className="hover:text-ink">Models</Link></li>
-            <li><Link href="/soon" className="hover:text-ink">Coming soon</Link></li>
-          </ul>
-        </div>
-        <div>
-          <p className="label">Learn</p>
-          <ul className="mt-4 space-y-2 text-[14px] text-mute">
-            {articles.map((a) => (
-              <li key={a.slug}>
-                <Link href={`/learn/${a.slug}`} className="hover:text-ink">{a.title}</Link>
-              </li>
-            ))}
-          </ul>
-        </div>
+        {groups.map((g) => (
+          <div key={g.label}>
+            <p className="label">{g.label}</p>
+            <ul className="mt-4 space-y-2 text-[14px] text-mute">
+              {g.items.map((it) => (
+                <li key={it.href}>
+                  {it.href.startsWith('/') ? (
+                    <Link href={it.href} className="hover:text-ink">{it.title}</Link>
+                  ) : (
+                    <a href={it.href} className="hover:text-ink">{it.title}</a>
+                  )}
+                </li>
+              ))}
+              {g.label === 'Product' && (
+                <li><Link href="/pricing" className="hover:text-ink">Pricing</Link></li>
+              )}
+            </ul>
+          </div>
+        ))}
       </div>
-      <div className="mx-auto max-w-6xl px-6 pb-10 font-mono text-[12px] text-faint">
+      <div className="mx-auto max-w-[1400px] px-6 pb-10 font-mono text-[12px] text-faint lg:px-10">
         © 2026 Mycel · No analytics, no cookies, no third-party scripts on this site.
       </div>
     </footer>

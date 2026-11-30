@@ -1,18 +1,26 @@
 import Nav from './components/Nav'
 import { Footer } from './components/parts'
 import Api from './pages/Api'
+import { About, Security, Status } from './pages/Company'
 import Home from './pages/Home'
-import { ArticlePage, Learn, Models, NotFound, Soon } from './pages/Other'
+import { ModelPage, Models } from './pages/ModelsPages'
+import { ArticlePage, Learn, NotFound, Soon } from './pages/Other'
+import Pricing from './pages/Pricing'
 import { usePath } from './router'
 
 function Page({ path }: { path: string }) {
-  const p = path.replace(/\/+$/, '') || '/'
+  const p = decodeURIComponent(path).replace(/\/+$/, '') || '/'
   if (p === '/') return <Home />
   if (p === '/api') return <Api />
   if (p === '/models') return <Models />
+  if (p.startsWith('/models/')) return <ModelPage id={p.slice('/models/'.length)} />
+  if (p === '/pricing') return <Pricing />
   if (p === '/soon') return <Soon />
   if (p === '/learn') return <Learn />
   if (p.startsWith('/learn/')) return <ArticlePage slug={p.slice('/learn/'.length)} />
+  if (p === '/about') return <About />
+  if (p === '/security') return <Security />
+  if (p === '/status') return <Status />
   return <NotFound />
 }
 

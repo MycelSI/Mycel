@@ -1040,6 +1040,9 @@ async fn public_models(State(state): State<Shared>) -> Result<Response, ApiError
                 "input_modalities": m["input_modalities"],
                 "features": m["supported_features"],
                 "quantization": m["quantization"],
+                // Dépôt des poids ouverts (Hugging Face).
+                "root": m["root"],
+                "output_modalities": m["output_modalities"],
                 "price_usd_per_million": {
                     "input": per_m(price.chutes_in),
                     "output": per_m(price.chutes_out),

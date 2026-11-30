@@ -1,78 +1,7 @@
 import { articles, findArticle } from '../content/articles'
-import { PageHead, splitId, tags, usd, useModels } from '../components/parts'
+import { PageHead } from '../components/parts'
 import { APP_URL } from '../components/Nav'
 import { Link, useTitle } from '../router'
-
-export function Models() {
-  useTitle('Models')
-  const { models, failed } = useModels()
-  return (
-    <>
-      <PageHead label="Product · Models" title="Every model here runs inside an enclave.">
-        <p>
-          Open-weight models served on confidential GPUs. The list and prices are live. Prices are
-          per million tokens, in US dollars, paid from a prepaid balance.
-        </p>
-      </PageHead>
-      <div className="mx-auto max-w-6xl px-6">
-        {failed && <p className="text-mute">The model list is unavailable right now. Try again in a minute.</p>}
-        {!failed && (
-          <div className="overflow-x-auto rounded-xl border border-rule">
-            <table className="w-full min-w-[760px] text-left">
-              <thead>
-                <tr className="border-b border-rule bg-deep/60">
-                  {['Model', 'Context', 'Input', 'Output', ''].map((h) => (
-                    <th key={h} className="label px-4 py-3 font-normal">
-                      {h}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {(models ?? []).map((m) => (
-                  <tr key={m.id} className="border-b border-rule/70 last:border-0">
-                    <td className="px-4 py-4">
-                      <span className="block font-mono text-[11px] text-faint">{splitId(m.id).org}</span>
-                      <span className="text-[15px] text-ink">{splitId(m.id).name}</span>
-                    </td>
-                    <td className="px-4 py-4 font-mono text-[13px] text-mute">{Math.round(m.context_length / 1024)}k</td>
-                    <td className="px-4 py-4 font-mono text-[13px] text-mute">{usd(m.price_usd_per_million.input)}</td>
-                    <td className="px-4 py-4 font-mono text-[13px] text-mute">{usd(m.price_usd_per_million.output)}</td>
-                    <td className="px-4 py-4">
-                      <span className="flex flex-wrap gap-1.5">
-                        {tags(m).map((t) => (
-                          <span key={t} className="rounded border border-rule px-1.5 py-0.5 font-mono text-[10px] text-faint">
-                            {t}
-                          </span>
-                        ))}
-                      </span>
-                    </td>
-                  </tr>
-                ))}
-                {!models &&
-                  Array.from({ length: 8 }, (_, i) => (
-                    <tr key={i} className="border-b border-rule/70">
-                      <td colSpan={5} className="px-4 py-4">
-                        <div className="h-8 animate-pulse rounded bg-deep" />
-                      </td>
-                    </tr>
-                  ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-        <p className="mt-6 max-w-3xl text-sm leading-relaxed text-faint">
-          “Uncensored” models are community fine-tunes with fewer refusals; they run under the same
-          encryption and attestation as the others. Text and code only for now —{' '}
-          <Link href="/soon" className="underline decoration-faint underline-offset-4 hover:text-ink">
-            images, voice and video are coming
-          </Link>
-          .
-        </p>
-      </div>
-    </>
-  )
-}
 
 const soon: [status: string, title: string, text: string][] = [
   ['Live', 'Text and code', 'Chat, reasoning and coding models, end-to-end encrypted to verified enclaves.'],

@@ -1,6 +1,7 @@
 import Thread from '../components/Thread'
 import { APP_URL } from '../components/Nav'
 import { SeenTable, splitId, tags, usd, useModels } from '../components/parts'
+import { ModelLogo, modelHref } from '../lib/models'
 import { Link, useTitle } from '../router'
 
 function Hero() {
@@ -67,28 +68,31 @@ function Models() {
         </Link>
       </div>
       <div className="mt-8 grid gap-px overflow-hidden rounded-xl border border-rule bg-rule sm:grid-cols-2 lg:grid-cols-3">
-        {(models ?? Array.from({ length: 6 }, () => null)).slice(0, 6).map((m, i) => (
-          <div key={m?.id ?? i} className="bg-night p-5">
-            {m ? (
-              <>
-                <p className="font-mono text-[11px] text-faint">{splitId(m.id).org}</p>
-                <p className="mt-1 text-[16px] text-ink">{splitId(m.id).name}</p>
-                <p className="mt-3 font-mono text-[12px] text-mute">
-                  {usd(m.price_usd_per_million.input)} in · {usd(m.price_usd_per_million.output)} out / 1M tokens
-                </p>
-                <p className="mt-2 flex flex-wrap gap-1.5">
+        {(models ?? Array.from({ length: 6 }, () => null)).slice(0, 6).map((m, i) =>
+          m ? (
+            <Link key={m.id} href={modelHref(m.id)} className="group flex gap-4 bg-night p-5 transition hover:bg-deep/70">
+              <ModelLogo id={m.id} />
+              <span className="min-w-0">
+                <span className="block font-mono text-[11px] text-faint">{splitId(m.id).org}</span>
+                <span className="block truncate text-[16px] text-ink group-hover:text-glow">{splitId(m.id).name}</span>
+                <span className="mt-2 block font-mono text-[12px] text-mute">
+                  {usd(m.price_usd_per_million.input)} in · {usd(m.price_usd_per_million.output)} out / 1M
+                </span>
+                <span className="mt-2 flex flex-wrap gap-1.5">
                   {tags(m).map((t) => (
                     <span key={t} className="rounded border border-rule px-1.5 py-0.5 font-mono text-[10px] text-faint">
                       {t}
                     </span>
                   ))}
-                </p>
-              </>
-            ) : (
+                </span>
+              </span>
+            </Link>
+          ) : (
+            <div key={i} className="bg-night p-5">
               <div className="h-[86px] animate-pulse rounded bg-deep" />
-            )}
-          </div>
-        ))}
+            </div>
+          ),
+        )}
       </div>
     </section>
   )
