@@ -428,6 +428,19 @@ fn authorize_owner(state: &AppState, headers: &HeaderMap) -> Result<AccountId, A
     Ok(account)
 }
 
+/// Comme [`authorize_any`] (le compte peut ne pas exister encore), mais seulement avec le
+/// secret du compte lui-même, jamais une clé d'API.
+fn authorize_owner_any(state: &AppState, headers: &HeaderMap) -> Result<AccountId, ApiError> {
+    let account = authorize_any(state, headers)?;
+    if billing::account_id(bearer(headers)) != account {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "une clé d'API ne peut pas faire ça : utiliser le compte lui-même",
+        ));
+    }
+    Ok(account)
+}
+
 /// Comme [`authorize`], mais le compte peut ne pas exister encore : il sera créé par son premier
 /// crédit (dépôt payé, jetons déposés). C'est ainsi qu'un nouvel utilisateur ouvre un compte,
 /// sans rien donner d'autre qu'un jeton aléatoire qu'il a tiré lui-même.
@@ -1068,7 +1081,7 @@ async fn autorefill_info(
     State(state): State<Shared>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let account = authorize_owner(&state, &headers)?;
+    let account = authorize_owner_any(&state, &headers)?;
     let ex = autorefill_executor(&state)?;
     Ok(Json(serde_json::json!({
         "contract": ex.cfg.autorefill.map(|a| a.to_string()),
@@ -1091,7 +1104,7 @@ async fn autorefill_link(
     headers: HeaderMap,
     Json(req): Json<LinkRequest>,
 ) -> Result<Response, ApiError> {
-    let account = authorize_owner(&state, &headers)?;
+    let account = authorize_owner_any(&state, &headers)?;
     autorefill_executor(&state)?;
     let wallet = parse_wallet(&req.wallet)?;
     let sig: alloy::primitives::Signature = req
@@ -1125,7 +1138,7 @@ async fn autorefill_unlink(
     headers: HeaderMap,
     Json(req): Json<WalletOnly>,
 ) -> Result<Response, ApiError> {
-    let account = authorize_owner(&state, &headers)?;
+    let account = authorize_owner_any(&state, &headers)?;
     let wallet = parse_wallet(&req.wallet)?;
     let removed = state.ledger.unlink_autorefill(&wallet.0.0, &account);
     Ok(Json(serde_json::json!({ "unlinked": removed })).into_response())
@@ -1144,7 +1157,7 @@ async fn autorefill_pull(
     headers: HeaderMap,
     Json(req): Json<PullRequest>,
 ) -> Result<Response, ApiError> {
-    let account = authorize_owner(&state, &headers)?;
+    let account = authorize_owner_any(&state, &headers)?;
     let ex = autorefill_executor(&state)?;
     let cfg = state
         .invoices
