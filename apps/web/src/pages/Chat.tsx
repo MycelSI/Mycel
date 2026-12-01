@@ -9,6 +9,9 @@ import { Link, navigate, usePath } from '../router'
 const MAX_TOKENS = 4096
 /** Messages précédents envoyés avec une question (le contexte de la conversation). */
 const HISTORY = 24
+/** Une vérification à l'avance par modèle au plus toutes les 4 min (une preuve partagée vit 5 min). */
+const PREPARE_EVERY = 4 * 60_000
+const prepared = new Map<string, number>()
 
 function VerifiedBadge({ v, dev }: { v: Verification; dev: boolean }) {
   const [open, setOpen] = useState(false)
@@ -41,7 +44,7 @@ function VerifiedBadge({ v, dev }: { v: Verification; dev: boolean }) {
             </span>
           )}
           <span className="block">
-            Machines verified: {v.verified}/{v.total}
+            Machines serving this model: {v.total} ({v.verified} verified before sending)
           </span>
           {dev && (
             <pre className="scroll-thin mt-3 max-h-48 overflow-auto rounded bg-night p-2 font-mono text-[10px] text-faint">
@@ -164,6 +167,20 @@ export default function Chat() {
   useEffect(() => {
     bottom.current?.scrollIntoView({ block: 'end' })
   }, [conv?.messages.length, conv?.messages.at(-1)?.content])
+
+  // Vérification à l'avance du modèle qui servira (à l'ouverture, puis pendant la frappe) :
+  // à l'envoi, les preuves sont déjà vérifiées et le message part tout de suite.
+  useEffect(() => {
+    if (models.length === 0 || busy) return
+    const t = window.setTimeout(() => {
+      const target = pick(models, data.settings, model, draft).model
+      if (target && Date.now() - (prepared.get(target.id) ?? 0) > PREPARE_EVERY) {
+        prepared.set(target.id, Date.now())
+        chat.prepare(target.id).catch(() => prepared.delete(target.id))
+      }
+    }, 700)
+    return () => window.clearTimeout(t)
+  }, [models, draft, model, busy, chat, data.settings])
 
   const save = (c: Conversation) => {
     if (c.ephemeral) {

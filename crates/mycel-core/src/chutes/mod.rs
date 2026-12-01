@@ -132,10 +132,44 @@ pub struct Client {
     /// Empreintes de référence des images Chutes, gardées une heure.
     references:
         std::sync::Mutex<Option<(web_time::Instant, std::sync::Arc<measurements::References>)>>,
+    /// Catalogue des modèles, gardé quelques minutes (il était relu à chaque message).
+    models_cache: std::sync::Mutex<Option<(web_time::Instant, Vec<Model>)>>,
+    /// Preuves déjà vérifiées, par empreinte de la preuve et de ce qu'elle doit lier. La preuve
+    /// partagée de la passerelle ne change que toutes les quelques minutes : la revérifier à
+    /// chaque message refaisait les mêmes appels à Intel (Phala) et à NVIDIA. La fraîcheur
+    /// (drand) reste contrôlée à chaque message.
+    verified_cache: std::sync::Mutex<
+        std::collections::HashMap<[u8; 32], (web_time::Instant, attestation::AttestationReport)>,
+    >,
 }
 
 /// Durée de conservation de la liste des empreintes de référence.
 const REFERENCES_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
+/// Durée de conservation du catalogue des modèles.
+const MODELS_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+/// Durée de validité d'une vérification déjà faite (une preuve partagée vit 5 min).
+const VERIFIED_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Empreinte d'une preuve d'instance et de ce qu'elle doit lier (nonce, clé E2EE) : deux
+/// entrées identiques donnent forcément le même verdict.
+fn evidence_key(nonce_hex: &str, e2e_pubkey: &str, ev: &InstanceEvidence) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for part in [
+        nonce_hex,
+        e2e_pubkey,
+        &ev.instance_id,
+        &ev.quote,
+        &ev.certificate,
+        ev.signature.as_deref().unwrap_or(""),
+        ev.attested_body.as_deref().unwrap_or(""),
+    ] {
+        h.update((part.len() as u64).to_le_bytes());
+        h.update(part.as_bytes());
+    }
+    h.update(serde_json::to_vec(&ev.gpu_evidence).unwrap_or_default());
+    h.finalize().into()
+}
 
 /// Génère un nonce d'attestation : 32 octets aléatoires, en hex.
 pub fn attestation_nonce() -> Result<String, Error> {
@@ -181,6 +215,8 @@ impl Client {
             llm_base,
             via_gateway,
             references: std::sync::Mutex::new(None),
+            models_cache: std::sync::Mutex::new(None),
+            verified_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -214,9 +250,18 @@ impl Client {
         struct List {
             data: Vec<Model>,
         }
+        if let Ok(cache) = self.models_cache.lock()
+            && let Some((at, models)) = cache.as_ref()
+            && at.elapsed() < MODELS_TTL
+        {
+            return Ok(models.clone());
+        }
         let list: List = self
             .get_json(format!("{}/v1/models", self.llm_base))
             .await?;
+        if let Ok(mut cache) = self.models_cache.lock() {
+            *cache = Some((web_time::Instant::now(), list.data.clone()));
+        }
         Ok(list.data)
     }
 
@@ -288,15 +333,37 @@ impl Client {
     /// partagée : son nonce doit dériver d'un tour drand récent, vérifié ici. Sinon, rien ne
     /// passe.
     pub async fn attest(&self, model: &Model) -> Result<Attestation, Error> {
-        let instances = self.e2e_instances(&model.chute_id).await?;
-        let (nonce, evidence, freshness) = if self.via_gateway {
-            let shared = self.shared_evidence(&model.chute_id).await?;
+        self.attest_inner(model, false).await
+    }
+
+    /// Comme [`Self::attest`], mais s'arrête dès qu'une instance munie de nonces a passé toutes
+    /// les vérifications : l'envoi n'attend pas la plus lente (ou une qui échoue chez NVIDIA).
+    /// Chaque instance retenue reste entièrement vérifiée ; seules les autres sont abandonnées.
+    async fn attest_first(&self, model: &Model) -> Result<Attestation, Error> {
+        self.attest_inner(model, true).await
+    }
+
+    async fn attest_inner(&self, model: &Model, first_usable: bool) -> Result<Attestation, Error> {
+        use futures_util::StreamExt;
+        let (instances, nonce, evidence, freshness) = if self.via_gateway {
+            // Les deux appels ne dépendent pas l'un de l'autre : en même temps.
+            let (instances, shared) = futures_util::join!(
+                self.e2e_instances(&model.chute_id),
+                self.shared_evidence(&model.chute_id)
+            );
+            let (instances, shared) = (instances?, shared?);
             let fresh = shared.beacon.verify_now()?;
-            (fresh.nonce_hex.clone(), shared.evidence, Some(fresh))
+            (
+                instances,
+                fresh.nonce_hex.clone(),
+                shared.evidence,
+                Some(fresh),
+            )
         } else {
+            let instances = self.e2e_instances(&model.chute_id).await?;
             let nonce = attestation_nonce()?;
             let evidence = self.evidence(&model.chute_id, &nonce).await?;
-            (nonce, evidence, None)
+            (instances, nonce, evidence, None)
         };
 
         let refs = self.references().await;
@@ -309,20 +376,35 @@ impl Client {
                 .find(|e| e.instance_id == inst.instance_id)
             {
                 // Matériel authentique, puis logiciel officiel : les deux sont exigés.
-                Some(ev) => attestation::verify_instance(
-                    &self.http,
-                    &self.nras_url(),
-                    // Le relais de la passerelle est réservé aux comptes.
-                    self.via_gateway.then_some(self.token.as_str()),
-                    ev,
-                    &nonce,
-                    &inst.e2e_pubkey,
-                )
-                .await
-                .and_then(|mut report| {
-                    report.reference = Some(refs.require(&report.mr_td, &report.rtmrs)?);
-                    Ok(report)
-                }),
+                Some(ev) => {
+                    let key = evidence_key(&nonce, &inst.e2e_pubkey, ev);
+                    let cached = self.verified_cache.lock().ok().and_then(|c| {
+                        c.get(&key)
+                            .filter(|(at, _)| at.elapsed() < VERIFIED_TTL)
+                            .map(|(_, r)| r.clone())
+                    });
+                    match cached {
+                        Some(report) => Ok(report),
+                        None => attestation::verify_instance(
+                            &self.http,
+                            &self.nras_url(),
+                            // Le relais de la passerelle est réservé aux comptes.
+                            self.via_gateway.then_some(self.token.as_str()),
+                            ev,
+                            &nonce,
+                            &inst.e2e_pubkey,
+                        )
+                        .await
+                        .and_then(|mut report| {
+                            report.reference = Some(refs.require(&report.mr_td, &report.rtmrs)?);
+                            if let Ok(mut c) = self.verified_cache.lock() {
+                                c.retain(|_, (at, _)| at.elapsed() < VERIFIED_TTL);
+                                c.insert(key, (web_time::Instant::now(), report.clone()));
+                            }
+                            Ok(report)
+                        }),
+                    }
+                }
                 None if evidence.failed_instance_ids.contains(&inst.instance_id) => {
                     Err(Error::Attestation(
                         "Chutes n'a pas pu récupérer la preuve de cette instance".into(),
@@ -334,12 +416,35 @@ impl Client {
             };
             (inst.instance_id.clone(), outcome)
         });
-        let results = futures_util::future::join_all(checks).await;
+        let mut pending: futures_util::stream::FuturesUnordered<_> = checks.collect();
+        let mut results = Vec::new();
+        while let Some((id, outcome)) = pending.next().await {
+            let usable = first_usable
+                && outcome.is_ok()
+                && instances
+                    .instances
+                    .iter()
+                    .any(|i| i.instance_id == id && !i.nonces.is_empty());
+            results.push((id, outcome));
+            if usable {
+                break;
+            }
+        }
+        drop(pending);
         Ok(Attestation {
             instances,
             results,
             freshness,
         })
+    }
+
+    /// Vérifie à l'avance les instances d'un modèle, sans rien envoyer : le message suivant
+    /// trouve les preuves déjà vérifiées. Renvoie (instances vérifiées, proposées).
+    pub async fn prepare(&self, model: &str) -> Result<(usize, usize), Error> {
+        let model = self.resolve_confidential(model).await?;
+        let att = self.attest(&model).await?;
+        let ok = att.results.iter().filter(|(_, r)| r.is_ok()).count();
+        Ok((ok, att.results.len()))
     }
 
     /// Envoie une requête chiffrée à une instance précise et déchiffre la réponse.
@@ -387,7 +492,7 @@ impl Client {
         max_tokens: u32,
     ) -> Result<SecureReply, Error> {
         let model = self.resolve_confidential(model).await?;
-        let sel = choose_instance(self.attest(&model).await?)?;
+        let sel = choose_instance(self.attest_first(&model).await?)?;
         let payload = serde_json::json!({
             "model": model.id,
             "messages": messages,
@@ -426,7 +531,7 @@ impl Client {
         use futures_util::StreamExt;
 
         let model = self.resolve_confidential(model).await?;
-        let sel = choose_instance(self.attest(&model).await?)?;
+        let sel = choose_instance(self.attest_first(&model).await?)?;
         let payload = serde_json::json!({
             "model": model.id,
             "messages": messages,
@@ -714,7 +819,9 @@ struct Selected {
 /// Choisit une instance dont l'attestation vient de passer. Échoue si aucune ne convient :
 /// rien n'est alors envoyé.
 fn choose_instance(att: Attestation) -> Result<Selected, Error> {
-    let total = att.results.len();
+    // Toutes les instances proposées, y compris celles dont la vérification a été abandonnée
+    // parce qu'une autre était déjà prête (voir `attest_first`).
+    let total = att.instances.instances.len();
     let mut verified = Vec::new();
     let mut refusals = Vec::new();
     for (id, outcome) in att.results {

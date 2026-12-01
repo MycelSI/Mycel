@@ -289,6 +289,16 @@ mod js {
             })
         }
 
+        /// Vérifie à l'avance les machines d'un modèle (pendant que l'utilisateur écrit), pour
+        /// que l'envoi parte sans attendre Intel et NVIDIA. Rien n'est envoyé au modèle.
+        pub fn prepare(&self, model: String) -> js_sys::Promise {
+            let c = self.inner.clone();
+            future_to_promise(async move {
+                let (verified, total) = c.prepare(&model).await.map_err(err)?;
+                to_js(&serde_json::json!({ "verified": verified, "total": total }))
+            })
+        }
+
         /// Solde du compte.
         pub fn balance(&self) -> js_sys::Promise {
             let c = self.inner.clone();

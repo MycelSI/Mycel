@@ -130,6 +130,7 @@ export function pick(models: Model[], settings: Settings, chosen: string, text: 
 
 export function usd(n: number) {
   if (n === 0) return '$0'
+  if (n < 0.0001) return '<$0.0001'
   if (n < 0.01) return `$${n.toFixed(4)}`
   return `$${n.toFixed(2)}`
 }
