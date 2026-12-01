@@ -9,6 +9,14 @@ import { Link, navigate, usePath } from '../router'
 const MAX_TOKENS = 4096
 /** Messages précédents envoyés avec une question (le contexte de la conversation). */
 const HISTORY = 24
+/** Consignes envoyées avec chaque conversation (chiffrées comme le reste). */
+const SYSTEM_PROMPT = [
+  'You are Mycel, a private AI assistant. The conversation is end-to-end encrypted.',
+  "Always reply in the user's language.",
+  'Be clear and well organized: short paragraphs, Markdown headings, lists and tables when they help, code in fenced blocks with the language.',
+  'Never use LaTeX or $...$ math: write symbols directly (→, ×, ≤, ², √, π) and plain-text formulas.',
+  'Be concise unless the user asks for detail.',
+].join(' ')
 /** Une vérification à l'avance par modèle au plus toutes les 4 min (une preuve partagée vit 5 min). */
 const PREPARE_EVERY = 4 * 60_000
 const prepared = new Map<string, number>()
@@ -276,11 +284,14 @@ export default function Chat() {
     if (ephemeral || base.ephemeral) setScratch(current)
     save(current)
 
-    const history = current.messages
-      .slice(0, -1)
-      .filter((x) => !x.error && x.content)
-      .slice(-HISTORY)
-      .map((x) => ({ role: x.role, content: x.content }))
+    const history = [
+      { role: 'system', content: SYSTEM_PROMPT },
+      ...current.messages
+        .slice(0, -1)
+        .filter((x) => !x.error && x.content)
+        .slice(-HISTORY)
+        .map((x) => ({ role: x.role, content: x.content })),
+    ]
 
     // Une vérification à l'avance de ce modèle est en cours : on l'attend (au plus 15 s), ses
     // preuves vérifiées servent à l'envoi.

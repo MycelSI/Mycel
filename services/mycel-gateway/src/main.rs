@@ -89,7 +89,15 @@ const PER_TOKEN_CONCURRENT_STREAMS: usize = 4;
 /// Marge avant l'expiration des nonces annoncée par Chutes.
 const NONCE_SAFETY_MARGIN: Duration = Duration::from_secs(10);
 /// Durée de vie minimale d'un nonce distribué : le temps de vérifier l'attestation et d'envoyer.
-const MIN_NONCE_LIFETIME: Duration = Duration::from_secs(25);
+/// Le client vérifie maintenant en parallèle et garde ses vérifications : quelques secondes.
+const MIN_NONCE_LIFETIME: Duration = Duration::from_secs(12);
+/// Un modèle demandé dans ce délai garde un stock de nonces prêt (rempli en arrière-plan).
+const POOL_HOT_FOR: Duration = Duration::from_secs(5 * 60);
+/// Remplissages en arrière-plan au plus par minute : le reste de la limite Chutes
+/// (`INSTANCES_PER_MINUTE`) reste aux demandes des clients.
+const POOL_REFILLS_PER_MINUTE: usize = 6;
+/// On remplit un stock un peu avant qu'il ne devienne inutilisable.
+const POOL_REFILL_AHEAD: Duration = Duration::from_secs(5);
 const MODELS_CACHE_TTL: Duration = Duration::from_secs(60);
 /// Durée de vie d'une preuve partagée. Le client refuse un tour drand de plus de 10 min.
 const SHARED_EVIDENCE_TTL: Duration = Duration::from_secs(5 * 60);
@@ -307,6 +315,9 @@ struct AppState {
     prices: Arc<Prices>,
     http: reqwest::Client,
     pools: Mutex<HashMap<String, NoncePool>>,
+    /// Modèles demandés récemment (dernière demande) : leur stock est gardé plein.
+    hot_pools: std::sync::Mutex<HashMap<String, Instant>>,
+    refill_window: Mutex<Window>,
     instances_window: Mutex<Window>,
     evidence_window: Mutex<Window>,
     models_cache: Mutex<Option<(Instant, Bytes)>>,
@@ -1517,6 +1528,9 @@ async fn e2e_instances(
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid chute_id"));
     }
 
+    if let Ok(mut hot) = state.hot_pools.lock() {
+        hot.insert(chute_id.clone(), Instant::now());
+    }
     let mut pools = state.pools.lock().await;
     if !pools.get(&chute_id).is_some_and(NoncePool::usable) {
         state
@@ -1525,30 +1539,12 @@ async fn e2e_instances(
             .await
             .try_hit()
             .map_err(ApiError::rate_limited)?;
-        let resp = state
-            .http
-            .get(format!("{CHUTES_API}/e2e/instances/{chute_id}"))
-            .bearer_auth(&state.cfg.chutes_api_key)
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            return passthrough(resp).await;
+        match fetch_pool(&state, &chute_id).await? {
+            Ok(pool) => {
+                pools.insert(chute_id.clone(), pool);
+            }
+            Err(resp) => return passthrough(resp).await,
         }
-        let upstream: UpstreamInstances = resp.json().await.map_err(|_| {
-            ApiError::new(
-                StatusCode::BAD_GATEWAY,
-                "unreadable compute provider response",
-            )
-        })?;
-        let ttl = Duration::from_secs(upstream.nonce_expires_in.unwrap_or(55))
-            .saturating_sub(NONCE_SAFETY_MARGIN);
-        pools.insert(
-            chute_id.clone(),
-            NoncePool {
-                instances: upstream.instances,
-                expires_at: Instant::now() + ttl,
-            },
-        );
     }
 
     // Chaque client reçoit au plus un nonce par instance : un nonce n'est jamais donné deux fois.
@@ -1573,6 +1569,72 @@ async fn e2e_instances(
         "nonce_expires_in": expires_in,
     }))
     .into_response())
+}
+
+/// Demande à Chutes un stock neuf de nonces pour `chute_id`. `Err(réponse)` : Chutes a refusé
+/// (la réponse est relayée telle quelle au client).
+async fn fetch_pool(
+    state: &AppState,
+    chute_id: &str,
+) -> Result<Result<NoncePool, reqwest::Response>, ApiError> {
+    let resp = state
+        .http
+        .get(format!("{CHUTES_API}/e2e/instances/{chute_id}"))
+        .bearer_auth(&state.cfg.chutes_api_key)
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        return Ok(Err(resp));
+    }
+    let upstream: UpstreamInstances = resp.json().await.map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "unreadable compute provider response",
+        )
+    })?;
+    let ttl = Duration::from_secs(upstream.nonce_expires_in.unwrap_or(55))
+        .saturating_sub(NONCE_SAFETY_MARGIN);
+    Ok(Ok(NoncePool {
+        instances: upstream.instances,
+        expires_at: Instant::now() + ttl,
+    }))
+}
+
+/// Tâche de fond : garde plein le stock de nonces des modèles demandés récemment, pour qu'un
+/// message n'attende pas Chutes (1 à 2 s). Ne garde rien sur les utilisateurs : seulement
+/// l'heure de la dernière demande par modèle.
+async fn keep_pools_warm(state: Shared) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let hot: Vec<String> = match state.hot_pools.lock() {
+            Ok(mut h) => {
+                h.retain(|_, at| at.elapsed() < POOL_HOT_FOR);
+                h.keys().cloned().collect()
+            }
+            Err(_) => continue,
+        };
+        for chute_id in hot {
+            let soon_stale = {
+                let pools = state.pools.lock().await;
+                pools.get(&chute_id).is_none_or(|p| {
+                    Instant::now() + MIN_NONCE_LIFETIME + POOL_REFILL_AHEAD >= p.expires_at
+                        || p.instances.iter().all(|i| i.nonces.is_empty())
+                })
+            };
+            if !soon_stale {
+                continue;
+            }
+            // Budget à part pour l'arrière-plan, puis la limite Chutes commune.
+            if state.refill_window.lock().await.try_hit().is_err()
+                || state.instances_window.lock().await.try_hit().is_err()
+            {
+                break;
+            }
+            if let Ok(Ok(pool)) = fetch_pool(&state, &chute_id).await {
+                state.pools.lock().await.insert(chute_id, pool);
+            }
+        }
+    }
 }
 
 /// Dernier tour drand quicknet. La passerelle ne le vérifie pas : c'est le client qui le fait.
@@ -2164,6 +2226,8 @@ async fn main() {
         prices,
         http,
         pools: Mutex::new(HashMap::new()),
+        hot_pools: std::sync::Mutex::new(HashMap::new()),
+        refill_window: Mutex::new(Window::new(POOL_REFILLS_PER_MINUTE)),
         instances_window: Mutex::new(Window::new(INSTANCES_PER_MINUTE)),
         evidence_window: Mutex::new(Window::new(EVIDENCE_PER_MINUTE)),
         models_cache: Mutex::new(None),
@@ -2171,6 +2235,8 @@ async fn main() {
         shared_evidence: Mutex::new(HashMap::new()),
         meter,
     });
+
+    tokio::spawn(keep_pools_warm(state.clone()));
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await

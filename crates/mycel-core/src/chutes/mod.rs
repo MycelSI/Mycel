@@ -132,6 +132,11 @@ pub struct Client {
     /// Empreintes de référence des images Chutes, gardées une heure.
     references:
         std::sync::Mutex<Option<(web_time::Instant, std::sync::Arc<measurements::References>)>>,
+    /// Preuves partagées de la passerelle, gardées deux minutes : elles ne changent que toutes
+    /// les cinq minutes et pèsent plus d'un mégaoctet. Leur fraîcheur (drand) est revérifiée à
+    /// chaque utilisation.
+    shared_cache:
+        std::sync::Mutex<std::collections::HashMap<String, (web_time::Instant, SharedEvidence)>>,
     /// Catalogue des modèles, gardé quelques minutes (il était relu à chaque message).
     models_cache: std::sync::Mutex<Option<(web_time::Instant, Vec<Model>)>>,
     /// Preuves déjà vérifiées, par empreinte de la preuve et de ce qu'elle doit lier. La preuve
@@ -145,6 +150,8 @@ pub struct Client {
 
 /// Durée de conservation de la liste des empreintes de référence.
 const REFERENCES_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
+/// Durée de conservation d'une preuve partagée côté client.
+const SHARED_TTL: std::time::Duration = std::time::Duration::from_secs(120);
 /// Durée de conservation du catalogue des modèles.
 const MODELS_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 /// Durée de validité d'une vérification déjà faite (une preuve partagée vit 5 min).
@@ -216,6 +223,7 @@ impl Client {
             via_gateway,
             references: std::sync::Mutex::new(None),
             models_cache: std::sync::Mutex::new(None),
+            shared_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             verified_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
@@ -322,8 +330,19 @@ impl Client {
     /// Preuve partagée de la passerelle (une preuve par modèle, renouvelée toutes les
     /// quelques minutes).
     pub async fn shared_evidence(&self, chute_id: &str) -> Result<SharedEvidence, Error> {
-        self.get_json(format!("{}/mycel/attestation/{chute_id}", self.api_base))
-            .await
+        if let Ok(cache) = self.shared_cache.lock()
+            && let Some((at, ev)) = cache.get(chute_id)
+            && at.elapsed() < SHARED_TTL
+        {
+            return Ok(ev.clone());
+        }
+        let ev: SharedEvidence = self
+            .get_json(format!("{}/mycel/attestation/{chute_id}", self.api_base))
+            .await?;
+        if let Ok(mut cache) = self.shared_cache.lock() {
+            cache.insert(chute_id.to_string(), (web_time::Instant::now(), ev.clone()));
+        }
+        Ok(ev)
     }
 
     /// Atteste toutes les instances E2EE d'un modèle. Renvoie, pour chaque instance, l'attestation
