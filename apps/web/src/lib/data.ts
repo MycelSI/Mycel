@@ -1,0 +1,83 @@
+// Données de l'app gardées sur l'appareil (chiffrées) : conversations, usage, réglages.
+
+export type Role = 'user' | 'assistant'
+
+export type Verification = {
+  verified: number
+  total: number
+  tcb: string
+  image: string | null
+  gpus: string[]
+  drandRound?: number
+  ageSecs?: number
+  raw?: unknown
+}
+
+export type Message = {
+  role: Role
+  content: string
+  ts: number
+  model?: string
+  cost?: number
+  tokens?: { input: number; output: number }
+  verification?: Verification
+  error?: string
+}
+
+export type Conversation = {
+  id: string
+  title: string
+  model: string
+  messages: Message[]
+  updated: number
+  /** Conversation éphémère : jamais enregistrée. */
+  ephemeral?: boolean
+}
+
+export type UsageEntry = { ts: number; model: string; cost: number; input: number; output: number; api?: boolean }
+
+export type Task = 'quick' | 'writing' | 'coding' | 'analysis'
+
+export type Settings = {
+  devMode: boolean
+  /** Modèle choisi par tâche en mode Auto (sinon : choix par défaut). */
+  routing: Partial<Record<Task, string>>
+  /** Plafond de dépense par jour, en dollars (0 : aucun). */
+  dailyCap: number
+  refill: { mode: 'off' | 'reminder' | 'auto'; below: number; amount: number; method: string }
+  defaultModel: string
+}
+
+export type LocalData = {
+  conversations: Conversation[]
+  usage: UsageEntry[]
+  settings: Settings
+  /** Crédits anonymes retirés mais pas encore déposés (repris au prochain passage). */
+  pendingTokens: unknown[]
+  /** Recharges en attente de confirmation. */
+  topups: { invoice: string; credit: number; method: string; created: number }[]
+}
+
+export const emptyData: LocalData = {
+  conversations: [],
+  usage: [],
+  pendingTokens: [],
+  topups: [],
+  settings: {
+    devMode: false,
+    routing: {},
+    dailyCap: 0,
+    refill: { mode: 'reminder', below: 1, amount: 10, method: 'ethereum:usdc' },
+    defaultModel: 'auto',
+  },
+}
+
+export function newId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, '0')).join('')
+}
+
+export function spentToday(usage: UsageEntry[]) {
+  const start = new Date()
+  start.setHours(0, 0, 0, 0)
+  return usage.filter((u) => u.ts >= start.getTime()).reduce((s, u) => s + u.cost, 0)
+}

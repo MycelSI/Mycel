@@ -1,0 +1,446 @@
+import QRCode from 'qrcode'
+import { useCallback, useEffect, useState } from 'react'
+import { useApp } from '../lib/app'
+import { API_URL, errorStatus, errorText } from '../lib/core'
+import { moveToPrivate, redeemTokens } from '../lib/credits'
+import { spentToday, type Settings } from '../lib/data'
+import { usd } from '../lib/models'
+import { erc20TransferData, sendTransaction } from '../lib/wallet'
+import { findWallet, switchChain } from '../lib/wallet-find'
+
+type Method = {
+  method: string
+  symbol: string
+  chain_id?: number
+  token?: string
+  via?: string
+  max_swap_fee_share?: number
+}
+type Info = { methods: Method[]; min_credit_usd: number; max_credit_usd: number }
+
+type Quote = {
+  invoice: string
+  method: string
+  chain_id: number
+  token: string
+  symbol: string
+  address: string
+  send_units: string
+  send_amount: string
+  credit_usd: number
+  total_fee_usd: number
+  expires_at: number
+  confirmations: number
+  pay_with?: {
+    provider: string
+    deposit_address: string
+    deposit_memo: string | null
+    amount: string
+    swap_fee_usd: number | null
+    pay_before: number
+  }
+}
+
+const methodLabels: Record<string, string> = {
+  'ethereum:usdc': 'USDC · Ethereum',
+  'robinhood:usdg': 'USDG · Robinhood Chain',
+  'zcash:zec': 'Zcash (ZEC)',
+  'monero:xmr': 'Monero (XMR)',
+}
+
+/** Montants ronds : un montant exact relierait le retrait au dépôt. */
+const ROUND = [5, 10, 20, 50, 100, 200, 500]
+
+function Countdown({ until }: { until: number }) {
+  const [now, setNow] = useState(Date.now() / 1000)
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now() / 1000), 1000)
+    return () => clearInterval(t)
+  }, [])
+  const left = Math.max(0, Math.floor(until - now))
+  if (left === 0) return <span className="text-red-300">expired</span>
+  return (
+    <span className="font-mono">
+      {Math.floor(left / 60)}:{String(left % 60).padStart(2, '0')}
+    </span>
+  )
+}
+
+function Copy({ text }: { text: string }) {
+  const [done, setDone] = useState(false)
+  return (
+    <button
+      type="button"
+      className="shrink-0 text-[12px] text-faint transition hover:text-ink"
+      onClick={() => {
+        navigator.clipboard.writeText(text)
+        setDone(true)
+        setTimeout(() => setDone(false), 1500)
+      }}
+    >
+      {done ? 'Copied' : 'Copy'}
+    </button>
+  )
+}
+
+function QuoteCard({ q, onClose }: { q: Quote; onClose: () => void }) {
+  const { session, toast } = useApp()
+  const swap = q.pay_with
+  const address = swap?.deposit_address ?? q.address
+  const amount = swap?.amount ?? q.send_amount
+  const symbol = swap ? (q.method === 'zcash:zec' ? 'ZEC' : 'XMR') : q.symbol
+  const deadline = swap?.pay_before ?? q.expires_at
+  const [qr, setQr] = useState('')
+  const [paying, setPaying] = useState(false)
+
+  useEffect(() => {
+    QRCode.toDataURL(address, { margin: 1, width: 200, color: { dark: '#05080c', light: '#eef2f1' } }).then(setQr)
+  }, [address])
+
+  const payWithWallet = async () => {
+    setPaying(true)
+    try {
+      const w = await findWallet(session.walletName)
+      if (!w || !session.address) throw new Error('Wallet not found in this browser.')
+      await switchChain(w, q.chain_id)
+      await sendTransaction(w.provider, {
+        from: session.address,
+        to: q.token,
+        data: erc20TransferData(q.address, BigInt(q.send_units)),
+      })
+      toast('Payment sent. It is credited after confirmation.')
+    } catch (e) {
+      toast(errorText(e).includes('rejected') ? 'Payment cancelled in the wallet.' : errorText(e))
+    } finally {
+      setPaying(false)
+    }
+  }
+
+  return (
+    <div className="card mt-6 p-6">
+      <div className="flex items-start justify-between gap-4">
+        <div>
+          <p className="label">Send exactly</p>
+          <p className="mt-2 font-mono text-2xl text-ink">
+            {amount} {symbol}
+          </p>
+          <p className="mt-1 text-[13px] text-faint">
+            For {usd(q.credit_usd)} of credit · fees {usd(q.total_fee_usd + (swap?.swap_fee_usd ?? 0))} · expires in{' '}
+            <Countdown until={deadline} />
+          </p>
+        </div>
+        <button type="button" className="text-[13px] text-faint hover:text-ink" onClick={onClose}>
+          Close
+        </button>
+      </div>
+      <div className="mt-6 flex flex-wrap items-start gap-6">
+        {qr && <img src={qr} alt="Deposit address" className="size-[150px] rounded-lg" />}
+        <div className="min-w-0 flex-1 space-y-3 text-[14px]">
+          <div>
+            <p className="label">One-time address{swap ? ` (${swap.provider})` : ''}</p>
+            <div className="mt-1.5 flex items-center gap-3 rounded-lg border border-rule bg-night px-3 py-2">
+              <span className="min-w-0 flex-1 break-all font-mono text-[13px] text-ink">{address}</span>
+              <Copy text={address} />
+            </div>
+          </div>
+          {swap?.deposit_memo && (
+            <div>
+              <p className="label">Memo (required)</p>
+              <div className="mt-1.5 flex items-center gap-3 rounded-lg border border-rule bg-night px-3 py-2">
+                <span className="flex-1 font-mono text-[13px] text-ink">{swap.deposit_memo}</span>
+                <Copy text={swap.deposit_memo} />
+              </div>
+            </div>
+          )}
+          <p className="text-[13px] leading-relaxed text-faint">
+            This address is used for this deposit only. Send the exact amount in one transaction;
+            {swap
+              ? ` ${swap.provider} converts it to USDC and pays Mycel. Mycel never sees your ${symbol} address.`
+              : ` it is credited after ${q.confirmations} confirmations.`}
+          </p>
+          {!swap && session.kind === 'wallet' && (
+            <button type="button" className="btn" disabled={paying} onClick={payWithWallet}>
+              {paying ? 'Confirm in your wallet…' : `Pay with ${session.walletName ?? 'wallet'}`}
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+export default function Billing() {
+  const app = useApp()
+  const { data, update, pay, chat, accounts, balances, refreshBalances, toast } = app
+  const [info, setInfo] = useState<Info | null>(null)
+  const [method, setMethod] = useState(data.settings.refill.method)
+  const [amount, setAmount] = useState(String(data.settings.refill.amount))
+  const [refund, setRefund] = useState('')
+  const [quote, setQuote] = useState<Quote | null>(null)
+  const [busy, setBusy] = useState('')
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    fetch(`${API_URL}/mycel/deposit/info`)
+      .then((r) => (r.ok ? r.json() : Promise.reject()))
+      .then(setInfo)
+      .catch(() => setInfo({ methods: [], min_credit_usd: 5, max_credit_usd: 1000 }))
+  }, [])
+
+  // Recharges en attente : on demande leur état jusqu'au crédit.
+  const poll = useCallback(async () => {
+    for (const t of data.topups) {
+      try {
+        const s = await pay.depositStatus(t.invoice)
+        if (s.status === 'credited') {
+          update((d) => ({ ...d, topups: d.topups.filter((x) => x.invoice !== t.invoice) }))
+          toast(`${usd(t.credit)} credited to your funding balance.`)
+          refreshBalances()
+        }
+      } catch (e) {
+        if (errorStatus(e) === 404 || Date.now() - t.created > 48 * 3600_000) {
+          update((d) => ({ ...d, topups: d.topups.filter((x) => x.invoice !== t.invoice) }))
+        }
+      }
+    }
+  }, [data.topups, pay, update, toast, refreshBalances])
+
+  useEffect(() => {
+    if (data.topups.length === 0) return
+    poll()
+    const t = setInterval(poll, 15_000)
+    return () => clearInterval(t)
+  }, [data.topups.length, poll])
+
+  // Jetons retirés mais pas déposés (coupure) : on les dépose, un par un pour écarter ceux
+  // déjà dépensés.
+  useEffect(() => {
+    if (data.pendingTokens.length === 0) return
+    ;(async () => {
+      for (const t of data.pendingTokens) {
+        try {
+          await redeemTokens(chat, accounts.chat, [t])
+        } catch (e) {
+          if (errorStatus(e) !== 409) continue
+        }
+        update((d) => ({ ...d, pendingTokens: d.pendingTokens.filter((x) => JSON.stringify(x) !== JSON.stringify(t)) }))
+      }
+      refreshBalances()
+    })()
+    // Une seule reprise par ouverture de la page.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  const selected = info?.methods.find((m) => m.method === method)
+  const needsRefund = method === 'zcash:zec'
+
+  const getQuote = async () => {
+    setError('')
+    setBusy('quote')
+    try {
+      const q: Quote = await pay.depositQuote(method, Number(amount), needsRefund ? refund.trim() : null)
+      setQuote(q)
+      update((d) => ({
+        ...d,
+        topups: [...d.topups, { invoice: q.invoice, credit: q.credit_usd, method, created: Date.now() }],
+        settings: { ...d.settings, refill: { ...d.settings.refill, method } },
+      }))
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const move = async (dollars: number) => {
+    setBusy('move')
+    try {
+      await moveToPrivate(pay, chat, accounts.chat, dollars * 100, update)
+      toast(`${usd(dollars)} moved to your private balance.`)
+    } catch (e) {
+      toast(`Not moved: ${errorText(e)}`)
+    } finally {
+      setBusy('')
+      refreshBalances()
+    }
+  }
+
+  const setSettings = (f: (s: Settings) => Settings) => update((d) => ({ ...d, settings: f(d.settings) }))
+  const refill = data.settings.refill
+  const reminder = refill.mode === 'reminder' && balances.chat < refill.below
+  const movable = ROUND.filter((n) => n <= balances.pay)
+
+  return (
+    <div className="scroll-thin h-full overflow-y-auto">
+      <div className="mx-auto max-w-[900px] px-6 py-10">
+        <p className="label">Billing</p>
+        <h1 className="mt-3 text-3xl font-medium tracking-tight">Prepaid, no card, no name.</h1>
+
+        {reminder && (
+          <div className="mt-6 rounded-xl border border-slate/60 bg-slate-dim/30 px-4 py-3 text-[14px] text-mute">
+            Your balance is below {usd(refill.below)}. Top up {usd(refill.amount)} below to keep going.
+          </div>
+        )}
+
+        <div className="mt-8 grid gap-px overflow-hidden rounded-xl border border-rule bg-rule sm:grid-cols-3">
+          <div className="bg-night p-5">
+            <p className="label">Private balance</p>
+            <p className="mt-2 font-mono text-2xl text-ink">{usd(balances.chat)}</p>
+            <p className="mt-1 text-[12px] text-faint">What your chats and API keys spend.</p>
+          </div>
+          <div className="bg-night p-5">
+            <p className="label">Funding balance</p>
+            <p className="mt-2 font-mono text-2xl text-ink">{usd(balances.pay)}</p>
+            <p className="mt-1 text-[12px] text-faint">Where deposits land.</p>
+          </div>
+          <div className="bg-night p-5">
+            <p className="label">Spent today</p>
+            <p className="mt-2 font-mono text-2xl text-ink">{usd(spentToday(data.usage))}</p>
+            <p className="mt-1 text-[12px] text-faint">{data.settings.dailyCap ? `Cap ${usd(data.settings.dailyCap)}` : 'No daily cap'}</p>
+          </div>
+        </div>
+
+        <h2 className="mt-12 text-lg font-medium">Top up</h2>
+        <p className="mt-2 text-[14px] leading-relaxed text-mute">
+          Deposits go to your funding account. You then move round amounts to your private balance
+          with anonymous credits, so Mycel cannot link what you paid to what you chat about.
+        </p>
+        <div className="card mt-5 p-5">
+          <div className="grid gap-2 sm:grid-cols-2">
+            {(info?.methods ?? []).map((m) => (
+              <button
+                key={m.method}
+                type="button"
+                onClick={() => setMethod(m.method)}
+                className={`rounded-lg border px-4 py-3 text-left transition ${method === m.method ? 'border-slate bg-slate-dim/40' : 'border-rule hover:border-slate'}`}
+              >
+                <span className="block text-[14px] text-ink">{methodLabels[m.method] ?? m.symbol}</span>
+                <span className="block text-[12px] text-faint">
+                  {m.via ? `Swapped to USDC · fees capped at ${Math.round((m.max_swap_fee_share ?? 0.05) * 100)}%` : 'Direct, about 1–2% conversion fees'}
+                </span>
+              </button>
+            ))}
+            {info && info.methods.length === 0 && <p className="text-[14px] text-faint">Deposits are unavailable right now.</p>}
+          </div>
+          <div className="mt-5 flex flex-wrap items-end gap-3">
+            <label className="w-40">
+              <span className="label">Credit (USD)</span>
+              <input
+                type="number"
+                min={info?.min_credit_usd ?? 5}
+                max={info?.max_credit_usd ?? 1000}
+                value={amount}
+                onChange={(e) => setAmount(e.target.value)}
+                className="field mt-1.5 font-mono"
+              />
+            </label>
+            {needsRefund && (
+              <label className="min-w-[260px] flex-1">
+                <span className="label">Your ZEC refund address</span>
+                <input value={refund} onChange={(e) => setRefund(e.target.value)} className="field mt-1.5 font-mono" placeholder="t1… or u1…" spellCheck={false} />
+              </label>
+            )}
+            <button type="button" className="btn" disabled={!selected || !!busy || (needsRefund && !refund.trim())} onClick={getQuote}>
+              {busy === 'quote' ? 'Preparing…' : 'Get deposit address'}
+            </button>
+          </div>
+          <p className="mt-3 text-[12px] text-faint">
+            Between {usd(info?.min_credit_usd ?? 5)} and {usd(info?.max_credit_usd ?? 1000)} per deposit.
+            {method === 'monero:xmr' && ' Monero swaps cost about $2.50 + 1.5%, so they only go through from about $75.'}
+          </p>
+          {error && <p className="mt-4 rounded-lg border border-red-400/30 bg-red-400/5 px-4 py-3 text-[14px] text-red-300">{error}</p>}
+        </div>
+
+        {quote && <QuoteCard q={quote} onClose={() => setQuote(null)} />}
+
+        {data.topups.length > 0 && (
+          <div className="mt-4 text-[13px] text-faint">
+            {data.topups.map((t) => (
+              <p key={t.invoice} className="flex items-center gap-2">
+                <span className="size-1.5 animate-pulse rounded-full bg-mint" />
+                Waiting for {usd(t.credit)} by {methodLabels[t.method] ?? t.method} (since {new Date(t.created).toLocaleString()})
+                <button
+                  type="button"
+                  className="ml-2 hover:text-ink"
+                  onClick={() => update((d) => ({ ...d, topups: d.topups.filter((x) => x.invoice !== t.invoice) }))}
+                >
+                  Forget
+                </button>
+              </p>
+            ))}
+          </div>
+        )}
+
+        <h2 className="mt-12 text-lg font-medium">Move to private balance</h2>
+        <p className="mt-2 text-[14px] leading-relaxed text-mute">
+          Your funds become blind-signed credits on this device, then land on your chat account. For
+          the best privacy, wait a while after a deposit and move round amounts.
+        </p>
+        <div className="mt-4 flex flex-wrap gap-2">
+          {movable.map((n) => (
+            <button key={n} type="button" className="btn-ghost" disabled={!!busy} onClick={() => move(n)}>
+              {busy === 'move' ? 'Moving…' : `Move ${usd(n)}`}
+            </button>
+          ))}
+          {movable.length === 0 && <p className="text-[14px] text-faint">Nothing to move: your funding balance is under $5.</p>}
+        </div>
+
+        <h2 className="mt-12 text-lg font-medium">Limits and refills</h2>
+        <div className="card mt-4 divide-y divide-rule/70">
+          <label className="flex flex-wrap items-center gap-4 p-5">
+            <span className="flex-1">
+              <span className="block text-[14px] text-ink">Daily spending cap</span>
+              <span className="block text-[12px] text-faint">The app stops sending once you reach it. 0 means no cap.</span>
+            </span>
+            <input
+              type="number"
+              min={0}
+              step={0.5}
+              value={data.settings.dailyCap}
+              onChange={(e) => setSettings((s) => ({ ...s, dailyCap: Math.max(0, Number(e.target.value) || 0) }))}
+              className="field w-28 font-mono"
+            />
+          </label>
+          <div className="p-5">
+            <span className="block text-[14px] text-ink">When the balance runs low</span>
+            <div className="mt-3 flex flex-wrap gap-2">
+              {(
+                [
+                  ['off', 'Do nothing'],
+                  ['reminder', 'Remind me'],
+                  ['auto', 'Refill automatically (soon)'],
+                ] as const
+              ).map(([k, label]) => (
+                <button
+                  key={k}
+                  type="button"
+                  disabled={k === 'auto'}
+                  onClick={() => setSettings((s) => ({ ...s, refill: { ...s.refill, mode: k } }))}
+                  className={`rounded-full border px-4 py-1.5 text-[13px] transition disabled:cursor-not-allowed disabled:opacity-40 ${refill.mode === k ? 'border-slate bg-slate-dim text-ink' : 'border-rule text-mute hover:text-ink'}`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            {refill.mode !== 'off' && (
+              <div className="mt-4 flex flex-wrap gap-4 text-[13px] text-mute">
+                <label className="flex items-center gap-2">
+                  Below
+                  <input type="number" min={0} step={0.5} value={refill.below} onChange={(e) => setSettings((s) => ({ ...s, refill: { ...s.refill, below: Math.max(0, Number(e.target.value) || 0) } }))} className="field w-24 font-mono" />
+                </label>
+                <label className="flex items-center gap-2">
+                  suggest
+                  <input type="number" min={5} step={5} value={refill.amount} onChange={(e) => setSettings((s) => ({ ...s, refill: { ...s.refill, amount: Math.max(5, Number(e.target.value) || 5) } }))} className="field w-24 font-mono" />
+                </label>
+              </div>
+            )}
+            <p className="mt-3 text-[12px] leading-relaxed text-faint">
+              Automatic refills will pull from your wallet within limits you set. They link your wallet
+              to your funding account, so they stay off unless you turn them on.
+            </p>
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}

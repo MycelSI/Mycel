@@ -1,0 +1,191 @@
+import { useState } from 'react'
+import { useApp } from '../lib/app'
+import { client, errorStatus, errorText } from '../lib/core'
+import { redeemTokens, withdrawTokens } from '../lib/credits'
+import { emptyData } from '../lib/data'
+import { usd } from '../lib/models'
+import { accountsOf, wipeLocal } from '../lib/session'
+import { signWith } from '../lib/wallet'
+import { findWallet } from '../lib/wallet-find'
+
+function Row({ title, hint, children }: { title: string; hint: string; children: React.ReactNode }) {
+  return (
+    <div className="flex flex-wrap items-center gap-4 p-5">
+      <span className="min-w-[240px] flex-1">
+        <span className="block text-[14px] text-ink">{title}</span>
+        <span className="block text-[12px] leading-relaxed text-faint">{hint}</span>
+      </span>
+      {children}
+    </div>
+  )
+}
+
+export default function Settings() {
+  const app = useApp()
+  const { session, data, update, chat, pay, balances, setSession, logout, toast } = app
+  const [busy, setBusy] = useState('')
+  const [confirmText, setConfirmText] = useState('')
+  const [deleting, setDeleting] = useState(false)
+
+  const exportData = () => {
+    const blob = new Blob([JSON.stringify({ conversations: data.conversations, usage: data.usage, settings: data.settings }, null, 2)], {
+      type: 'application/json',
+    })
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(blob)
+    a.download = `mycel-${new Date().toISOString().slice(0, 10)}.json`
+    a.click()
+    URL.revokeObjectURL(a.href)
+  }
+
+  // Nouvelle identité de discussion : le solde passe par des crédits anonymes, donc
+  // l'ancienne et la nouvelle ne sont pas reliées côté Mycel.
+  const newIdentity = async () => {
+    if (!confirm('Start a new chat identity? Your balance moves with it through anonymous credits.')) return
+    setBusy('identity')
+    const next = { ...session, chatIndex: session.chatIndex + 1 }
+    try {
+      const cents = Math.floor(balances.chat * 100)
+      if (cents > 0) {
+        const tokens = await withdrawTokens(chat, cents)
+        update((d) => ({ ...d, pendingTokens: [...d.pendingTokens, ...tokens] }))
+        const nextChatToken = (await accountsOf(next)).chat
+        try {
+          await redeemTokens(await client(nextChatToken), nextChatToken, tokens)
+          update((d) => ({ ...d, pendingTokens: d.pendingTokens.filter((t) => !tokens.includes(t)) }))
+        } catch {
+          // Repris à la prochaine ouverture de Billing, sur la nouvelle identité.
+        }
+      }
+      setSession(next)
+      toast('New chat identity ready.')
+    } catch (e) {
+      toast(`Not changed: ${errorText(e)}`)
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const deleteAccount = async () => {
+    setBusy('delete')
+    try {
+      if (session.kind === 'wallet') {
+        const w = await findWallet(session.walletName)
+        if (!w) throw new Error('Wallet not found in this browser.')
+        const { address } = await signWith(w.provider, `Delete my Mycel account.\n\nThis cannot be undone.\n${new Date().toISOString()}`)
+        if (session.address && address.toLowerCase() !== session.address.toLowerCase()) {
+          throw new Error('Signed with a different wallet account.')
+        }
+      } else if (confirmText !== 'DELETE') {
+        throw new Error('Type DELETE to confirm.')
+      }
+      for (const c of [chat, pay]) {
+        try {
+          await c.deleteAccount()
+        } catch (e) {
+          // 401/404 : ce compte n'a jamais été créé.
+          const s = errorStatus(e)
+          if (s !== 401 && s !== 404) throw e
+        }
+      }
+      await wipeLocal(session.secret)
+      if (session.address) localStorage.removeItem('mycel.wallet.' + session.address.toLowerCase())
+      logout()
+    } catch (e) {
+      toast(errorText(e).includes('rejected') ? 'Signature cancelled.' : errorText(e))
+      setBusy('')
+    }
+  }
+
+  return (
+    <div className="scroll-thin h-full overflow-y-auto">
+      <div className="mx-auto max-w-[820px] px-6 py-10">
+        <p className="label">Settings</p>
+        <h1 className="mt-3 text-3xl font-medium tracking-tight">Your account lives on your side.</h1>
+
+        <h2 className="mt-10 text-lg font-medium">Account</h2>
+        <div className="card mt-4 divide-y divide-rule/70">
+          <Row
+            title={session.kind === 'wallet' ? `${session.walletName ?? 'Wallet'} · ${session.address?.slice(0, 6)}…${session.address?.slice(-4)}` : 'Recovery phrase'}
+            hint={
+              session.kind === 'wallet'
+                ? 'Your account key is derived from a signature. The address is never sent to Mycel.'
+                : 'Your 12 words are the only way back into this account.'
+            }
+          >
+            <button type="button" className="btn-ghost" onClick={logout}>
+              Log out
+            </button>
+          </Row>
+          <Row title={`Chat identity #${session.chatIndex}`} hint="Start an unlinked identity. Your balance follows through anonymous credits; your saved chats stay on this device.">
+            <button type="button" className="btn-ghost" disabled={!!busy} onClick={newIdentity}>
+              {busy === 'identity' ? 'Moving…' : 'New identity'}
+            </button>
+          </Row>
+        </div>
+
+        <h2 className="mt-10 text-lg font-medium">App</h2>
+        <div className="card mt-4 divide-y divide-rule/70">
+          <Row title="Developer mode" hint="Show token counts and the raw attestation report under each answer.">
+            <button
+              type="button"
+              role="switch"
+              aria-checked={data.settings.devMode}
+              onClick={() => update((d) => ({ ...d, settings: { ...d.settings, devMode: !d.settings.devMode } }))}
+              className={`relative h-6 w-11 rounded-full border transition ${data.settings.devMode ? 'border-mint/50 bg-mint/20' : 'border-rule bg-night'}`}
+            >
+              <span className={`absolute top-0.5 size-4.5 rounded-full transition-all ${data.settings.devMode ? 'left-[22px] bg-mint' : 'left-0.5 bg-faint'}`} />
+            </button>
+          </Row>
+          <Row title="Export your data" hint={`${data.conversations.length} chats and ${data.usage.length} usage entries, as JSON.`}>
+            <button type="button" className="btn-ghost" onClick={exportData}>
+              Export
+            </button>
+          </Row>
+          <Row title="Erase this device" hint="Removes saved chats, usage and settings from this browser. Your balance is not touched.">
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={() => {
+                if (confirm('Erase all chats and settings stored in this browser?')) update(() => emptyData)
+              }}
+            >
+              Erase
+            </button>
+          </Row>
+        </div>
+
+        <h2 className="mt-10 text-lg font-medium text-red-300">Delete account</h2>
+        <div className="mt-4 rounded-xl border border-red-400/25 p-5">
+          <p className="text-[14px] leading-relaxed text-mute">
+            Deletes your chat and funding accounts at Mycel, their API keys, and everything stored in
+            this browser. The remaining {usd(balances.chat + balances.pay)} is lost. Move it to a new
+            identity first if you want to keep it.
+          </p>
+          {!deleting ? (
+            <button type="button" className="btn-ghost mt-4 hover:border-red-400/50 hover:text-red-300" onClick={() => setDeleting(true)}>
+              Delete my account…
+            </button>
+          ) : (
+            <div className="mt-4 flex flex-wrap items-center gap-3">
+              {session.kind === 'phrase' && (
+                <input value={confirmText} onChange={(e) => setConfirmText(e.target.value)} placeholder="Type DELETE" className="field w-40 font-mono" />
+              )}
+              <button
+                type="button"
+                className="btn bg-red-300 hover:bg-red-200"
+                disabled={!!busy || (session.kind === 'phrase' && confirmText !== 'DELETE')}
+                onClick={deleteAccount}
+              >
+                {busy === 'delete' ? 'Deleting…' : session.kind === 'wallet' ? 'Sign to delete' : 'Delete forever'}
+              </button>
+              <button type="button" className="btn-ghost" onClick={() => setDeleting(false)}>
+                Cancel
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}
