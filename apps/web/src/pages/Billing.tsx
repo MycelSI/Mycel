@@ -156,7 +156,9 @@ function QuoteCard({ q, onClose }: { q: Quote; onClose: () => void }) {
             </div>
           )}
           <p className="text-[13px] leading-relaxed text-faint">
-            This address is used for this deposit only. Send the exact amount in one transaction;
+            <strong className="font-medium text-ink">Single use: never send to this address again.</strong>{' '}
+            For your next top-up, get a new address here; a payment sent to it after it expires is
+            not credited to your account. Send the exact amount in one transaction;
             {swap
               ? ` ${swap.provider} converts it to USDC and pays Mycel. Mycel never sees your ${symbol} address.`
               : ` it is credited after ${q.confirmations} confirmations.`}

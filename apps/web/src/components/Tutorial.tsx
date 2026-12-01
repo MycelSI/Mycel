@@ -34,6 +34,7 @@ const steps: Step[] = [
       'New accounts get a few free answers every two days.',
       'To keep going, add funds in Billing with USDC, USDG, Zcash or Monero. No card, no name.',
       'Your deposit is added to your balance by itself once the payment confirms. Behind the scenes it passes through anonymous credits, so Mycel cannot link what you paid to what you ask.',
+      'Important: each deposit address works once. Never send to an old address again, and never save it in your wallet. For every top-up, get a fresh address from Billing on this site; money sent to a used address after it expires is not credited to your account.',
     ],
     cta: { label: 'Open Billing', href: '/billing' },
   },
