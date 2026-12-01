@@ -381,6 +381,13 @@ impl Ledger {
                  expected_gwei INTEGER NOT NULL,
                  opened_at    INTEGER NOT NULL
              );
+             -- Recharge automatique (facultative) : wallet relié à un compte qui paie, par une
+             -- signature du wallet. C'est le seul endroit où Mycel connaît une adresse de wallet.
+             CREATE TABLE IF NOT EXISTS autorefill (
+                 wallet    BLOB PRIMARY KEY,
+                 account   BLOB NOT NULL,
+                 linked_at INTEGER NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS epochs (
                  epoch    INTEGER PRIMARY KEY,
                  requests INTEGER NOT NULL,
@@ -492,6 +499,48 @@ impl Ledger {
         )?;
         keys.insert(*key_hash, *account);
         Ok(true)
+    }
+
+    /// Recharge automatique : relie un wallet (prouvé par sa signature) à un compte. Un wallet
+    /// n'est relié qu'à un seul compte : le dernier qui l'a prouvé.
+    pub fn link_autorefill(&self, wallet: &[u8; 20], account: &AccountId) -> rusqlite::Result<()> {
+        let db = self.db.lock().map_err(|_| poisoned())?;
+        db.execute(
+            "INSERT INTO autorefill (wallet, account, linked_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(wallet) DO UPDATE SET account = excluded.account,
+                                               linked_at = excluded.linked_at",
+            params![
+                wallet.as_slice(),
+                account.as_slice(),
+                crate::invoices::unix_now() as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Le compte auquel ce wallet est relié pour la recharge automatique.
+    pub fn autorefill_account(&self, wallet: &[u8; 20]) -> Option<AccountId> {
+        let db = self.db.lock().ok()?;
+        let v: Vec<u8> = db
+            .query_row(
+                "SELECT account FROM autorefill WHERE wallet = ?1",
+                params![wallet.as_slice()],
+                |r| r.get(0),
+            )
+            .ok()?;
+        v.try_into().ok()
+    }
+
+    /// Retire le lien d'un wallet, s'il appartient à ce compte. Vrai si un lien a été retiré.
+    pub fn unlink_autorefill(&self, wallet: &[u8; 20], account: &AccountId) -> bool {
+        let Ok(db) = self.db.lock() else {
+            return false;
+        };
+        db.execute(
+            "DELETE FROM autorefill WHERE wallet = ?1 AND account = ?2",
+            params![wallet.as_slice(), account.as_slice()],
+        )
+        .is_ok_and(|n| n > 0)
     }
 
     /// Clés d'un compte : (identifiant court, nom, date de création). Ni la clé, ni son usage.
@@ -638,6 +687,10 @@ impl Ledger {
             )?;
             tx.execute(
                 "DELETE FROM free_grants WHERE account = ?1",
+                params![id.as_slice()],
+            )?;
+            tx.execute(
+                "DELETE FROM autorefill WHERE account = ?1",
                 params![id.as_slice()],
             )?;
             Ok(())

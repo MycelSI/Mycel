@@ -1,7 +1,10 @@
 // État partagé de l'application : session, comptes, soldes, données locales.
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
-import { client, type Client } from './core'
+import { pullRefill } from './autorefill'
+import { client, errorStatus, errorText, type Client } from './core'
+import { moveToPrivate } from './credits'
 import { emptyData, type LocalData } from './data'
+import { usd } from './models'
 import { accountsOf, clearSession, loadLocal, saveLocal, saveSession, type Accounts, type Session } from './session'
 
 export type Balances = { chat: number; pay: number; freeNextAt: number }
@@ -101,6 +104,68 @@ export function AppProvider({
     setToastText(text)
     window.setTimeout(() => setToastText(''), 3500)
   }, [])
+
+  // Recharges : suivi des dépôts en attente (quelle que soit la page), et recharge automatique
+  // si l'utilisateur l'a activée. Les valeurs récentes passent par une référence, pour que la
+  // boucle ne redémarre pas à chaque rendu.
+  const latest = useRef({ data, balances })
+  useEffect(() => {
+    latest.current = { data, balances }
+  })
+  const looping = useRef(false)
+  useEffect(() => {
+    if (!state) return
+    const loop = async () => {
+      if (looping.current) return
+      looping.current = true
+      try {
+        const { data: d, balances: b } = latest.current
+        if (!d) return
+        for (const t of d.topups) {
+          try {
+            const s = await state.pay.depositStatus(t.invoice)
+            if (s.status !== 'credited') continue
+            update((x) => ({ ...x, topups: x.topups.filter((y) => y.invoice !== t.invoice) }))
+            toast(`${usd(t.credit)} credited to your funding balance.`)
+          } catch (e) {
+            if (errorStatus(e) === 404 || Date.now() - t.created > 48 * 3600_000) {
+              update((x) => ({ ...x, topups: x.topups.filter((y) => y.invoice !== t.invoice) }))
+            }
+          }
+        }
+        const r = d.settings.refill
+        if (r.mode !== 'auto' || !r.wallet || b.chat >= r.below) return
+        const pay = Number((await state.pay.usage().catch(() => ({ balance_usd: 0 }))).balance_usd ?? 0)
+        if (pay >= 1) {
+          // Fonds arrivés : passage au solde privé, en dollars entiers.
+          await moveToPrivate(state.pay, state.chat, state.accounts.chat, Math.floor(pay) * 100, update)
+          toast(`Auto-refill: ${usd(Math.floor(pay))} added to your private balance.`)
+          await refreshBalances()
+          return
+        }
+        const waiting = d.topups.some((t) => t.auto)
+        if (waiting || Date.now() - (r.lastPullAt ?? 0) < 3600_000) return
+        update((x) => ({ ...x, settings: { ...x.settings, refill: { ...x.settings.refill, lastPullAt: Date.now() } } }))
+        try {
+          const q = await pullRefill(state.accounts.pay, r.wallet, r.amount)
+          update((x) => ({
+            ...x,
+            topups: [...x.topups, { invoice: q.invoice, credit: q.credit_usd, method: 'ethereum:usdc', created: Date.now(), auto: true }],
+          }))
+          toast(`Auto-refill: ${usd(q.credit_usd)} requested from your wallet.`)
+        } catch (e) {
+          toast(`Auto-refill failed: ${errorText(e)}`)
+        }
+      } catch {
+        /* nouvel essai au prochain tour */
+      } finally {
+        looping.current = false
+      }
+    }
+    loop()
+    const t = setInterval(loop, 30_000)
+    return () => clearInterval(t)
+  }, [state, update, toast, refreshBalances])
 
   if (!state || !data) {
     return (

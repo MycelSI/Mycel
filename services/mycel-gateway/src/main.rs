@@ -729,6 +729,7 @@ async fn deposit_info(State(state): State<Shared>) -> Result<Response, ApiError>
     }
     Ok(Json(serde_json::json!({
         "methods": methods,
+        "autorefill": state.treasury.as_ref().filter(|t| !t.cfg.dry_run).and_then(|t| t.cfg.autorefill).map(|a| a.to_string()),
         "min_credit_usd": invoices::MIN_CREDIT_USD,
         "max_credit_usd": invoices::MAX_CREDIT_USD,
     }))
@@ -941,9 +942,18 @@ async fn deposit_quote(
         method,
         req.credit_usd,
         ttl,
+        None,
     )
     .await
-    .map_err(|e| match e {
+    .map_err(quote_error)?;
+    let Some(asset) = swap else {
+        return Ok(Json(q).into_response());
+    };
+    deposit_quote_swap(&state, asset, q, req.refund_address.as_deref()).await
+}
+
+fn quote_error(e: invoices::QuoteError) -> ApiError {
+    match e {
         invoices::QuoteError::Disabled => ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "ce moyen de paiement n'est pas activé",
@@ -971,10 +981,16 @@ async fn deposit_quote(
             ),
             retry_after: Some(Duration::from_secs(invoices::QUOTE_TTL_SECS)),
         },
-    })?;
-    let Some(asset) = swap else {
-        return Ok(Json(q).into_response());
-    };
+    }
+}
+
+/// ZEC et XMR : le devis USDC est payé par un service d'échange.
+async fn deposit_quote_swap(
+    state: &AppState,
+    asset: swaps::Asset,
+    q: invoices::Quote,
+    refund_address: Option<&str>,
+) -> Result<Response, ApiError> {
     let units: u128 = q.send_units.parse().unwrap_or(0);
     let pay_with = swaps::create(
         &state.http,
@@ -982,7 +998,7 @@ async fn deposit_quote(
         asset,
         &q.address,
         units,
-        req.refund_address.as_deref(),
+        refund_address,
         q.expires_at,
     )
     .await;
@@ -1009,6 +1025,187 @@ async fn deposit_quote(
                     format!("échange {} indisponible : {m}", asset.symbol()),
                 ),
             })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recharge automatique (facultative)
+// ---------------------------------------------------------------------------
+
+/// Message que le wallet signe pour se relier à un compte qui paie. Il nomme le compte : une
+/// signature ne peut servir qu'à lui.
+fn autorefill_message(account: &AccountId) -> String {
+    format!(
+        "Mycel auto-refill\n\nAllow Mycel to top up this account from this wallet, only within \
+         the limits I set on the MycelAutoRefill contract.\n\nAccount: {}",
+        hex::encode(account)
+    )
+}
+
+/// L'exécuteur, s'il peut prélever (contrat configuré, pas en simulation).
+fn autorefill_executor(state: &AppState) -> Result<&Arc<executor::Executor>, ApiError> {
+    state
+        .treasury
+        .as_ref()
+        .filter(|t| t.cfg.autorefill.is_some() && !t.cfg.dry_run)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "recharge automatique indisponible",
+            )
+        })
+}
+
+fn parse_wallet(s: &str) -> Result<alloy::primitives::Address, ApiError> {
+    s.trim()
+        .parse()
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "adresse de wallet invalide"))
+}
+
+/// Ce qu'il faut pour configurer la recharge : contrat, jeton, et le message à signer.
+async fn autorefill_info(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let account = authorize_owner(&state, &headers)?;
+    let ex = autorefill_executor(&state)?;
+    Ok(Json(serde_json::json!({
+        "contract": ex.cfg.autorefill.map(|a| a.to_string()),
+        "chain_id": 1,
+        "token": invoices::Method::EthereumUsdc.token(),
+        "message": autorefill_message(&account),
+    }))
+    .into_response())
+}
+
+#[derive(Deserialize)]
+struct LinkRequest {
+    wallet: String,
+    /// Signature `personal_sign` de [`autorefill_message`].
+    signature: String,
+}
+
+async fn autorefill_link(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<LinkRequest>,
+) -> Result<Response, ApiError> {
+    let account = authorize_owner(&state, &headers)?;
+    autorefill_executor(&state)?;
+    let wallet = parse_wallet(&req.wallet)?;
+    let sig: alloy::primitives::Signature = req
+        .signature
+        .trim()
+        .parse()
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "signature invalide"))?;
+    let signer = sig
+        .recover_address_from_msg(autorefill_message(&account))
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "signature invalide"))?;
+    if signer != wallet {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "la signature ne vient pas de ce wallet",
+        ));
+    }
+    state
+        .ledger
+        .link_autorefill(&wallet.0.0, &account)
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "base des soldes"))?;
+    Ok(Json(serde_json::json!({ "linked": wallet.to_string() })).into_response())
+}
+
+#[derive(Deserialize)]
+struct WalletOnly {
+    wallet: String,
+}
+
+async fn autorefill_unlink(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<WalletOnly>,
+) -> Result<Response, ApiError> {
+    let account = authorize_owner(&state, &headers)?;
+    let wallet = parse_wallet(&req.wallet)?;
+    let removed = state.ledger.unlink_autorefill(&wallet.0.0, &account);
+    Ok(Json(serde_json::json!({ "unlinked": removed })).into_response())
+}
+
+#[derive(Deserialize)]
+struct PullRequest {
+    wallet: String,
+    credit_usd: f64,
+}
+
+/// Prélève une recharge sur le wallet relié, dans les limites de sa règle : un devis USDC
+/// ordinaire dont l'adresse est celle que le contrat impose, crédité comme les autres.
+async fn autorefill_pull(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<PullRequest>,
+) -> Result<Response, ApiError> {
+    let account = authorize_owner(&state, &headers)?;
+    let ex = autorefill_executor(&state)?;
+    let cfg = state
+        .invoices
+        .as_ref()
+        .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "dépôts désactivés"))?;
+    let wallet = parse_wallet(&req.wallet)?;
+    if state.ledger.autorefill_account(&wallet.0.0) != Some(account) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "ce wallet n'est pas relié à ce compte",
+        ));
+    }
+    // Un prélèvement à la fois : le sel de l'adresse avance à chaque prélèvement.
+    let _busy = tokio::time::timeout(Duration::from_secs(60), ex.busy.lock())
+        .await
+        .map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "occupé, réessayer"))?;
+    let (salt, available) = ex
+        .autorefill_state(wallet)
+        .await
+        .map_err(|m| ApiError::new(StatusCode::CONFLICT, m))?;
+    let q = invoices::quote(
+        &state.http,
+        cfg,
+        &state.rates,
+        &state.ledger,
+        &account,
+        invoices::Method::EthereumUsdc,
+        req.credit_usd,
+        invoices::QUOTE_TTL_SECS,
+        Some(salt),
+    )
+    .await
+    .map_err(quote_error)?;
+    let invoice: Option<[u8; 16]> = hex::decode(&q.invoice).ok().and_then(|b| b.try_into().ok());
+    let forget = || {
+        if let Some(id) = &invoice {
+            state.ledger.forget_invoice(id);
+        }
+    };
+    let units: alloy::primitives::U256 = q.send_units.parse().unwrap_or_default();
+    if units.is_zero() || units > available {
+        forget();
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "limite de la règle atteinte pour le moment (montant, intervalle ou plafond)",
+        ));
+    }
+    match ex.autorefill_pull(wallet, units).await {
+        Ok(tx) => {
+            let mut v = serde_json::to_value(&q)
+                .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "devis"))?;
+            v["tx"] = serde_json::json!(tx);
+            Ok(Json(v).into_response())
+        }
+        Err(m) => {
+            // Le sel n'a pas avancé : rien n'a été prélevé, le devis ne servira pas. S'il a
+            // avancé (réponse perdue), le devis reste surveillé et sera crédité.
+            if matches!(ex.autorefill_state(wallet).await, Ok((s, _)) if s == salt) {
+                forget();
+            }
+            Err(ApiError::new(StatusCode::BAD_GATEWAY, m))
         }
     }
 }
@@ -1788,6 +1985,10 @@ fn app(state: Shared) -> Router {
         .route("/mycel/credits/redeem", post(credit_redeem))
         .route("/mycel/deposit/quote", post(deposit_quote))
         .route("/mycel/deposit/quote/{id}", get(deposit_quote_status))
+        .route("/mycel/autorefill", get(autorefill_info))
+        .route("/mycel/autorefill/link", post(autorefill_link))
+        .route("/mycel/autorefill/unlink", post(autorefill_unlink))
+        .route("/mycel/autorefill/pull", post(autorefill_pull))
         .route("/e2e/invoke", post(invoke))
         .route(
             "/mycel/nras/gpu",
@@ -1966,6 +2167,24 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autorefill_signature_binds_wallet_to_one_account() {
+        use alloy::signers::SignerSync;
+        let signer = alloy::signers::local::PrivateKeySigner::random();
+        let mine = billing::account_id("mon-compte-qui-paie-0123456789abcdef");
+        let other = billing::account_id("un-autre-compte-0123456789abcdef0123");
+        let sig = signer
+            .sign_message_sync(autorefill_message(&mine).as_bytes())
+            .unwrap();
+        let recovered = |acc: &AccountId| {
+            sig.recover_address_from_msg(autorefill_message(acc))
+                .unwrap()
+        };
+        assert_eq!(recovered(&mine), signer.address());
+        // La même signature présentée pour un autre compte ne désigne pas ce wallet.
+        assert_ne!(recovered(&other), signer.address());
+    }
 
     #[test]
     fn upstream_errors_never_look_like_the_users_balance() {

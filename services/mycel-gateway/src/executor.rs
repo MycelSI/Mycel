@@ -54,6 +54,16 @@ sol! {
     }
 
     #[sol(rpc)]
+    interface IAutoRefill {
+        function operator() external view returns (address);
+        function factory() external view returns (address);
+        function rules(address user) external view returns (address token, uint64 period, uint64 minInterval, uint128 maxPerPull, uint128 periodCap, uint64 periodStart, uint64 lastPull, uint128 spentInPeriod);
+        function available(address user) external view returns (uint256);
+        function nextSalt(address user) external view returns (bytes32);
+        function pull(address user, uint256 amount) external;
+    }
+
+    #[sol(rpc)]
     interface IDepositWallet {
         function collector() external view returns (address);
     }
@@ -165,6 +175,9 @@ pub struct Config {
     changenow_key: Option<String>,
     /// Adresse SS58 miroir du portefeuille chaud : ce qui y arrive apparaît côté EVM.
     pub hot_ss58: String,
+    /// Contrat `MycelAutoRefill` sur Ethereum (`MYCEL_AUTOREFILL_ETHEREUM`) : recharge
+    /// automatique facultative, dont le portefeuille chaud est l'opérateur.
+    pub autorefill: Option<Address>,
 }
 
 impl Config {
@@ -218,6 +231,12 @@ impl Config {
                 .map(|k| k.trim().to_string())
                 .filter(|k| !k.is_empty()),
             hot_ss58: evm_mirror_ss58(hot),
+            autorefill: crate::env_set("MYCEL_AUTOREFILL_ETHEREUM")
+                .map(|a| {
+                    a.parse()
+                        .map_err(|_| "MYCEL_AUTOREFILL_ETHEREUM : adresse invalide".to_string())
+                })
+                .transpose()?,
         }))
     }
 
@@ -466,6 +485,26 @@ impl Executor {
                 ));
             }
         }
+        // Le contrat de recharge automatique doit prélever pour le portefeuille chaud, vers la
+        // fabrique Ethereum : sinon les prélèvements arriveraient où on ne les voit pas.
+        if let Some(contract) = self.cfg.autorefill {
+            let eth = deps
+                .chains
+                .iter()
+                .find(|c| c.method == Method::EthereumUsdc)
+                .ok_or("recharge automatique : pas de fabrique Ethereum")?;
+            let p = ProviderBuilder::new().connect_http(eth.rpc.parse().map_err(s)?);
+            let c = IAutoRefill::new(contract, &p);
+            let (operator, factory) = (
+                c.operator().call().await.map_err(s)?,
+                c.factory().call().await.map_err(s)?,
+            );
+            if operator != self.cfg.hot || factory != Address::from(eth.factory) {
+                return Err(format!(
+                    "recharge automatique : opérateur {operator} et fabrique {factory} inattendus"
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -690,6 +729,63 @@ impl Executor {
 
     /// Balayage forcé (admin) : termine le délai de grâce des dépôts dont le devis a expiré,
     /// puis balaie tout de suite au lieu d'attendre 24 h.
+    /// Recharge automatique, étape 1 : la règle du wallet sur le contrat. Renvoie le sel de la
+    /// prochaine adresse de dépôt et le montant qu'on peut prélever maintenant (unités USDC).
+    /// Erreur si le wallet n'a pas de règle en USDC Ethereum.
+    pub async fn autorefill_state(&self, user: Address) -> R<([u8; 32], U256)> {
+        let contract = self
+            .cfg
+            .autorefill
+            .ok_or("recharge automatique non configurée")?;
+        let p = ProviderBuilder::new().connect_http(self.cfg.rpc_ethereum.parse().map_err(s)?);
+        let c = IAutoRefill::new(contract, &p);
+        let rule = c.rules(user).call().await.map_err(s)?;
+        if rule.token != USDC_ETHEREUM {
+            return Err("aucune règle de recharge en USDC Ethereum pour ce wallet".into());
+        }
+        let available = c.available(user).call().await.map_err(s)?;
+        let salt = c.nextSalt(user).call().await.map_err(s)?;
+        Ok((salt.0, available))
+    }
+
+    /// Recharge automatique, étape 2 : prélève `amount` (unités USDC) vers l'adresse de dépôt du
+    /// sel lu juste avant. Le verrou de l'exécuteur doit être tenu entre les deux étapes : seul
+    /// l'opérateur fait avancer le sel.
+    pub async fn autorefill_pull(&self, user: Address, amount: U256) -> R<String> {
+        let contract = self
+            .cfg
+            .autorefill
+            .ok_or("recharge automatique non configurée")?;
+        if self.cfg.dry_run {
+            return Err("exécuteur en simulation : recharge automatique indisponible".into());
+        }
+        let p = ProviderBuilder::new()
+            .wallet(self.cfg.wallet())
+            .connect_http(self.cfg.rpc_ethereum.parse().map_err(s)?);
+        let receipt = IAutoRefill::new(contract, &p)
+            .pull(user, amount)
+            .send()
+            .await
+            .map_err(s)
+            .map_err(e("recharge automatique"))?
+            .with_timeout(Some(Duration::from_secs(300)))
+            .get_receipt()
+            .await
+            .map_err(s)?;
+        if !receipt.status() {
+            return Err("recharge automatique : transaction échouée".into());
+        }
+        let tx = format!("{:#x}", receipt.transaction_hash);
+        self.log(
+            "autorefill",
+            "ethereum:usdc",
+            &usd_str(nano(amount)),
+            Some(&tx),
+            "prélèvement d'une recharge automatique",
+        );
+        Ok(tx)
+    }
+
     pub async fn sweep_now(&self) -> R<usize> {
         let _busy = self.busy.try_lock().map_err(|_| BUSY.to_string())?;
         let n = self.ledger.end_grace(invoices::unix_now());

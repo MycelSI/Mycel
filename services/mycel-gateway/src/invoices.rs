@@ -566,6 +566,8 @@ pub async fn quote(
     method: Method,
     credit_usd: f64,
     ttl_secs: u64,
+    // Sel imposé (recharge automatique : le contrat choisit l'adresse). Sinon, tiré au hasard.
+    fixed_salt: Option<[u8; 32]>,
 ) -> Result<Quote, QuoteError> {
     let chain = cfg.chain(method).ok_or(QuoteError::Disabled)?;
     if !credit_usd.is_finite() || !(MIN_CREDIT_USD..=MAX_CREDIT_USD).contains(&credit_usd) {
@@ -578,7 +580,10 @@ pub async fn quote(
     let send = send_units(credit, &fees);
     let mut salt = [0u8; 32];
     let mut id = [0u8; 16];
-    getrandom::fill(&mut salt).map_err(|_| QuoteError::Storage)?;
+    match fixed_salt {
+        Some(s) => salt = s,
+        None => getrandom::fill(&mut salt).map_err(|_| QuoteError::Storage)?,
+    }
     getrandom::fill(&mut id).map_err(|_| QuoteError::Storage)?;
     let expires_at = unix_now() + ttl_secs;
     let created = ledger

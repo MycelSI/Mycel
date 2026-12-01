@@ -31,6 +31,8 @@ services:
       MYCEL_RPC_SUBTENSOR: ${MYCEL_RPC_SUBTENSOR:-https://lite.chain.opentensor.ai}
       # Facultatif : coupe-circuit, le TAO va à ce portefeuille (SS58) au lieu d'aller à Chutes.
       MYCEL_TAO_WALLET: ${MYCEL_TAO_WALLET:-}
+      # Contrat MycelAutoRefill sur Ethereum (recharge automatique facultative).
+      MYCEL_AUTOREFILL_ETHEREUM: ${MYCEL_AUTOREFILL_ETHEREUM:-}
       # Facultatif : paiement en XMR, secours ZEC, et 2e route de conversion USDC → TAO.
       CHANGENOW_API_KEY: ${CHANGENOW_API_KEY:-}
       # Facultatif : jeton NEAR Intents (1Click) pour le ZEC, sans lui les frais sont un peu plus hauts.

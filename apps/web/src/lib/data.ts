@@ -44,7 +44,16 @@ export type Settings = {
   routing: Partial<Record<Task, string>>
   /** Plafond de dépense par jour, en dollars (0 : aucun). */
   dailyCap: number
-  refill: { mode: 'off' | 'reminder' | 'auto'; below: number; amount: number; method: string }
+  refill: {
+    mode: 'off' | 'reminder' | 'auto'
+    below: number
+    amount: number
+    method: string
+    /** Recharge automatique : plafond par jour (dollars), wallet relié, dernier prélèvement. */
+    maxPerDay?: number
+    wallet?: string
+    lastPullAt?: number
+  }
   defaultModel: string
 }
 
@@ -55,7 +64,7 @@ export type LocalData = {
   /** Crédits anonymes retirés mais pas encore déposés (repris au prochain passage). */
   pendingTokens: unknown[]
   /** Recharges en attente de confirmation. */
-  topups: { invoice: string; credit: number; method: string; created: number }[]
+  topups: { invoice: string; credit: number; method: string; created: number; auto?: boolean }[]
 }
 
 export const emptyData: LocalData = {

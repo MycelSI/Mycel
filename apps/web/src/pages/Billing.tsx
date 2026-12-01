@@ -1,6 +1,7 @@
 import QRCode from 'qrcode'
-import { useCallback, useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useApp } from '../lib/app'
+import { disableAutoRefill, enableAutoRefill } from '../lib/autorefill'
 import { API_URL, errorStatus, errorText } from '../lib/core'
 import { moveToPrivate, redeemTokens } from '../lib/credits'
 import { spentToday, type Settings } from '../lib/data'
@@ -16,7 +17,7 @@ type Method = {
   via?: string
   max_swap_fee_share?: number
 }
-type Info = { methods: Method[]; min_credit_usd: number; max_credit_usd: number }
+type Info = { methods: Method[]; min_credit_usd: number; max_credit_usd: number; autorefill?: string | null }
 
 type Quote = {
   invoice: string
@@ -171,7 +172,7 @@ function QuoteCard({ q, onClose }: { q: Quote; onClose: () => void }) {
 
 export default function Billing() {
   const app = useApp()
-  const { data, update, pay, chat, accounts, balances, refreshBalances, toast } = app
+  const { data, update, pay, chat, accounts, balances, refreshBalances, toast, session } = app
   const [info, setInfo] = useState<Info | null>(null)
   const [method, setMethod] = useState(data.settings.refill.method)
   const [amount, setAmount] = useState(String(data.settings.refill.amount))
@@ -187,30 +188,7 @@ export default function Billing() {
       .catch(() => setInfo({ methods: [], min_credit_usd: 5, max_credit_usd: 1000 }))
   }, [])
 
-  // Recharges en attente : on demande leur état jusqu'au crédit.
-  const poll = useCallback(async () => {
-    for (const t of data.topups) {
-      try {
-        const s = await pay.depositStatus(t.invoice)
-        if (s.status === 'credited') {
-          update((d) => ({ ...d, topups: d.topups.filter((x) => x.invoice !== t.invoice) }))
-          toast(`${usd(t.credit)} credited to your funding balance.`)
-          refreshBalances()
-        }
-      } catch (e) {
-        if (errorStatus(e) === 404 || Date.now() - t.created > 48 * 3600_000) {
-          update((d) => ({ ...d, topups: d.topups.filter((x) => x.invoice !== t.invoice) }))
-        }
-      }
-    }
-  }, [data.topups, pay, update, toast, refreshBalances])
-
-  useEffect(() => {
-    if (data.topups.length === 0) return
-    poll()
-    const t = setInterval(poll, 15_000)
-    return () => clearInterval(t)
-  }, [data.topups.length, poll])
+  // Le suivi des recharges en attente tourne dans AppProvider, sur toutes les pages.
 
   // Jetons retirés mais pas déposés (coupure) : on les dépose, un par un pour écarter ceux
   // déjà dépensés.
@@ -267,6 +245,42 @@ export default function Billing() {
 
   const setSettings = (f: (s: Settings) => Settings) => update((d) => ({ ...d, settings: f(d.settings) }))
   const refill = data.settings.refill
+  const autoAvailable = !!info?.autorefill && session.kind === 'wallet' && !!session.address
+  const [autoSetup, setAutoSetup] = useState(false)
+  const [autoStep, setAutoStep] = useState('')
+
+  const turnOnAuto = async () => {
+    setBusy('auto')
+    setAutoStep('')
+    try {
+      const w = await findWallet(session.walletName)
+      if (!w || !session.address) throw new Error('Wallet not found in this browser.')
+      await enableAutoRefill(w, session.address, accounts.pay, refill.amount, refill.maxPerDay ?? refill.amount * 2, setAutoStep)
+      setSettings((s) => ({ ...s, refill: { ...s.refill, mode: 'auto', wallet: session.address, lastPullAt: 0 } }))
+      setAutoSetup(false)
+      toast('Automatic refill is on.')
+    } catch (e) {
+      toast(errorText(e).includes('rejected') ? 'Cancelled in the wallet.' : errorText(e))
+    } finally {
+      setBusy('')
+      setAutoStep('')
+    }
+  }
+
+  const turnOffAuto = async () => {
+    setBusy('auto')
+    try {
+      const w = await findWallet(session.walletName)
+      if (w && session.address) await disableAutoRefill(w, session.address, accounts.pay, setAutoStep)
+      setSettings((s) => ({ ...s, refill: { ...s.refill, mode: 'reminder', wallet: undefined } }))
+      toast('Automatic refill is off.')
+    } catch (e) {
+      toast(errorText(e).includes('rejected') ? 'Cancelled in the wallet.' : errorText(e))
+    } finally {
+      setBusy('')
+      setAutoStep('')
+    }
+  }
   const reminder = refill.mode === 'reminder' && balances.chat < refill.below
   const movable = ROUND.filter((n) => n <= balances.pay)
 
@@ -408,15 +422,25 @@ export default function Billing() {
                 [
                   ['off', 'Do nothing'],
                   ['reminder', 'Remind me'],
-                  ['auto', 'Refill automatically (soon)'],
+                  ['auto', autoAvailable ? 'Refill automatically' : 'Refill automatically (wallet only)'],
                 ] as const
               ).map(([k, label]) => (
                 <button
                   key={k}
                   type="button"
-                  disabled={k === 'auto'}
-                  onClick={() => setSettings((s) => ({ ...s, refill: { ...s.refill, mode: k } }))}
-                  className={`rounded-full border px-4 py-1.5 text-[13px] transition disabled:cursor-not-allowed disabled:opacity-40 ${refill.mode === k ? 'border-slate bg-slate-dim text-ink' : 'border-rule text-mute hover:text-ink'}`}
+                  disabled={!!busy || (k === 'auto' && !autoAvailable && refill.mode !== 'auto')}
+                  onClick={() => {
+                    if (k === 'auto') {
+                      if (refill.mode !== 'auto') setAutoSetup(true)
+                      return
+                    }
+                    if (refill.mode === 'auto') {
+                      if (confirm('Turn off automatic refill? Your wallet will ask you to remove the rule and the allowance.')) turnOffAuto()
+                      return
+                    }
+                    setSettings((s) => ({ ...s, refill: { ...s.refill, mode: k } }))
+                  }}
+                  className={`rounded-full border px-4 py-1.5 text-[13px] transition disabled:cursor-not-allowed disabled:opacity-40 ${refill.mode === k || (k === 'auto' && autoSetup) ? 'border-slate bg-slate-dim text-ink' : 'border-rule text-mute hover:text-ink'}`}
                 >
                   {label}
                 </button>
@@ -425,19 +449,80 @@ export default function Billing() {
             {refill.mode !== 'off' && (
               <div className="mt-4 flex flex-wrap gap-4 text-[13px] text-mute">
                 <label className="flex items-center gap-2">
-                  Below
+                  When below
                   <input type="number" min={0} step={0.5} value={refill.below} onChange={(e) => setSettings((s) => ({ ...s, refill: { ...s.refill, below: Math.max(0, Number(e.target.value) || 0) } }))} className="field w-24 font-mono" />
                 </label>
                 <label className="flex items-center gap-2">
-                  suggest
-                  <input type="number" min={5} step={5} value={refill.amount} onChange={(e) => setSettings((s) => ({ ...s, refill: { ...s.refill, amount: Math.max(5, Number(e.target.value) || 5) } }))} className="field w-24 font-mono" />
+                  {refill.mode === 'auto' || autoSetup ? 'refill' : 'suggest'}
+                  <input
+                    type="number"
+                    min={5}
+                    step={5}
+                    disabled={refill.mode === 'auto'}
+                    value={refill.amount}
+                    onChange={(e) => setSettings((s) => ({ ...s, refill: { ...s.refill, amount: Math.max(5, Number(e.target.value) || 5) } }))}
+                    className="field w-24 font-mono"
+                  />
                 </label>
+                {(refill.mode === 'auto' || autoSetup) && (
+                  <label className="flex items-center gap-2">
+                    at most per day
+                    <input
+                      type="number"
+                      min={5}
+                      step={5}
+                      disabled={refill.mode === 'auto'}
+                      value={refill.maxPerDay ?? refill.amount * 2}
+                      onChange={(e) => setSettings((s) => ({ ...s, refill: { ...s.refill, maxPerDay: Math.max(5, Number(e.target.value) || 5) } }))}
+                      className="field w-24 font-mono"
+                    />
+                  </label>
+                )}
               </div>
             )}
-            <p className="mt-3 text-[12px] leading-relaxed text-faint">
-              Automatic refills will pull from your wallet within limits you set. They link your wallet
-              to your funding account, so they stay off unless you turn them on.
-            </p>
+            {refill.mode === 'auto' && (
+              <p className="mt-3 text-[13px] text-mint">
+                On · pulls {usd(refill.amount)} in USDC from {refill.wallet?.slice(0, 6)}…{refill.wallet?.slice(-4)} when your balance drops, at most{' '}
+                {usd(refill.maxPerDay ?? refill.amount * 2)} a day and once an hour. Runs while the app is open.
+              </p>
+            )}
+            {autoSetup && refill.mode !== 'auto' && (
+              <div className="mt-4 rounded-lg border border-slate/60 bg-slate-dim/20 p-4 text-[13px] leading-relaxed text-mute">
+                <p>
+                  Your wallet will ask for two transactions on Ethereum (a few cents of gas) and one
+                  signature. The limits live in a public contract: Mycel can only send your USDC to
+                  its own deposit addresses, never more than {usd(refill.amount)} at a time,{' '}
+                  {usd(refill.maxPerDay ?? refill.amount * 2)} a day, or once an hour, even if its
+                  key were stolen. You can turn it off at any time.
+                </p>
+                <p className="mt-2 text-faint">
+                  Privacy: this links your wallet address to your funding account at Mycel, and the
+                  rule is visible on-chain. Refills move to your private balance right after they
+                  arrive, so their timing is easier to correlate. Your chats stay unlinkable.
+                </p>
+                {autoStep && (
+                  <p className="mt-3 flex items-center gap-2 text-ink">
+                    <span className="size-1.5 animate-pulse rounded-full bg-mint" /> {autoStep}
+                  </p>
+                )}
+                <div className="mt-4 flex gap-2">
+                  <button type="button" className="btn" disabled={!!busy} onClick={turnOnAuto}>
+                    {busy === 'auto' ? 'Setting up…' : 'Turn on'}
+                  </button>
+                  <button type="button" className="btn-ghost" disabled={!!busy} onClick={() => setAutoSetup(false)}>
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
+            {busy === 'auto' && refill.mode === 'auto' && autoStep && <p className="mt-3 text-[13px] text-ink">{autoStep}</p>}
+            {!autoAvailable && refill.mode !== 'auto' && (
+              <p className="mt-3 text-[12px] leading-relaxed text-faint">
+                {session.kind === 'wallet'
+                  ? 'Automatic refill is not available yet.'
+                  : 'Automatic refill needs a connected wallet (it pulls USDC from it).'}
+              </p>
+            )}
           </div>
         </div>
       </div>
