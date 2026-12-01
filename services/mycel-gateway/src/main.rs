@@ -283,7 +283,7 @@ impl TokenLimits {
 fn hit(window: &std::sync::Mutex<Window>) -> Result<(), ApiError> {
     window
         .lock()
-        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "état interne"))?
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal state error"))?
         .try_hit()
         .map_err(ApiError::rate_limited)
 }
@@ -340,7 +340,7 @@ impl ApiError {
     fn rate_limited(wait: Duration) -> Self {
         Self {
             status: StatusCode::TOO_MANY_REQUESTS,
-            message: "trop de requêtes, réessaie plus tard".into(),
+            message: "too many requests, try again later".into(),
             retry_after: Some(wait),
         }
     }
@@ -366,7 +366,7 @@ impl IntoResponse for ApiError {
 impl From<reqwest::Error> for ApiError {
     fn from(_: reqwest::Error) -> Self {
         // Pas de détail : l'erreur pourrait contenir l'URL ou des en-têtes.
-        Self::new(StatusCode::BAD_GATEWAY, "Chutes injoignable")
+        Self::new(StatusCode::BAD_GATEWAY, "compute provider unreachable")
     }
 }
 
@@ -403,13 +403,13 @@ fn bearer(headers: &HeaderMap) -> &str {
 fn authorize(state: &AppState, headers: &HeaderMap) -> Result<AccountId, ApiError> {
     let presented = bearer(headers);
     if presented.len() < 32 {
-        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "jeton invalide"));
+        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "invalid token"));
     }
     // Le jeton du compte, ou l'une de ses clés d'API : même compte, même solde.
     let account = state
         .ledger
         .resolve(&billing::account_id(presented))
-        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "jeton invalide"))?;
+        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "invalid token"))?;
     hit(&limits_of(state, &account)?.requests)?;
     Ok(account)
 }
@@ -422,7 +422,7 @@ fn authorize_owner(state: &AppState, headers: &HeaderMap) -> Result<AccountId, A
     if billing::account_id(bearer(headers)) != account {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "une clé d'API ne peut pas faire ça : utiliser le compte lui-même",
+            "an API key cannot do this: use the account itself",
         ));
     }
     Ok(account)
@@ -435,7 +435,7 @@ fn authorize_owner_any(state: &AppState, headers: &HeaderMap) -> Result<AccountI
     if billing::account_id(bearer(headers)) != account {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "une clé d'API ne peut pas faire ça : utiliser le compte lui-même",
+            "an API key cannot do this: use the account itself",
         ));
     }
     Ok(account)
@@ -449,7 +449,7 @@ fn authorize_any(state: &AppState, headers: &HeaderMap) -> Result<AccountId, Api
     if !(32..=256).contains(&presented.len()) {
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
-            "jeton invalide (32 à 256 caractères)",
+            "invalid token (32 to 256 characters)",
         ));
     }
     let hash = billing::account_id(presented);
@@ -469,7 +469,7 @@ fn limits_of(state: &AppState, account: &AccountId) -> Result<Arc<TokenLimits>, 
     let mut limits = state
         .limits
         .lock()
-        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "état interne"))?;
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal state error"))?;
     Ok(limits
         .entry(*account)
         .or_insert_with(|| Arc::new(TokenLimits::new()))
@@ -488,7 +488,7 @@ fn authorize_admin(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError
     } else {
         Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
-            "jeton d'admin invalide",
+            "invalid admin token",
         ))
     }
 }
@@ -518,22 +518,20 @@ async fn claim_free(State(state): State<Shared>, headers: HeaderMap) -> Result<R
         Err(billing::FreeError::NotYet(next)) => {
             return Err(ApiError {
                 status: StatusCode::TOO_MANY_REQUESTS,
-                message: format!(
-                    "essai gratuit déjà utilisé : de nouveau à {next} (secondes Unix)"
-                ),
+                message: format!("free trial already used: available again at {next} (Unix time)"),
                 retry_after: Some(Duration::from_secs(next.saturating_sub(now))),
             });
         }
         Err(billing::FreeError::Exhausted) => {
             return Err(ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "l'essai gratuit du jour est épuisé : revenir demain, ou recharger",
+                "today's free trial budget is used up: come back tomorrow, or top up",
             ));
         }
         Err(billing::FreeError::Internal) => {
             return Err(ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "base des soldes",
+                "balance database error",
             ));
         }
     };
@@ -568,22 +566,22 @@ async fn create_key(
     if label.is_empty() {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "donner un nom à la clé",
+            "give the key a name",
         ));
     }
     let mut raw = [0u8; 32];
     getrandom::fill(&mut raw)
-        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "aléa indisponible"))?;
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "randomness unavailable"))?;
     let key = format!("mk_{}", hex::encode(raw));
     let hash = billing::account_id(&key);
     let created = state
         .ledger
         .create_api_key(&account, &hash, &label, invoices::unix_now())
-        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "base des soldes"))?;
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "balance database error"))?;
     if !created {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
-            format!("{} clés au plus par compte", billing::MAX_API_KEYS),
+            format!("{} keys per account at most", billing::MAX_API_KEYS),
         ));
     }
     Ok(Json(serde_json::json!({
@@ -619,9 +617,9 @@ async fn revoke_key(
     let found = state
         .ledger
         .revoke_api_key(&account, &req.id)
-        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "base des soldes"))?;
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "balance database error"))?;
     if !found {
-        return Err(ApiError::new(StatusCode::NOT_FOUND, "clé introuvable"));
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "key not found"));
     }
     Ok(Json(serde_json::json!({ "revoked": req.id })).into_response())
 }
@@ -643,15 +641,17 @@ async fn delete_account(
     if req.confirm != "DELETE" {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "confirmer avec « DELETE »",
+            "confirm with \"DELETE\"",
         ));
     }
     let forfeited = state.ledger.delete_account(&account).map_err(|e| match e {
         HoldError::InsufficientBalance => {
-            ApiError::new(StatusCode::CONFLICT, "une réponse est en cours : réessayer")
+            ApiError::new(StatusCode::CONFLICT, "an answer is in progress: try again")
         }
-        HoldError::UnknownAccount => ApiError::new(StatusCode::NOT_FOUND, "compte introuvable"),
-        HoldError::Internal => ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "base des soldes"),
+        HoldError::UnknownAccount => ApiError::new(StatusCode::NOT_FOUND, "account not found"),
+        HoldError::Internal => {
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "balance database error")
+        }
     })?;
     Ok(Json(
         serde_json::json!({ "deleted": true, "forfeited_usd": billing::nano_to_usd(forfeited) }),
@@ -692,27 +692,25 @@ async fn admin_credit(
     let account: AccountId = hex::decode(&req.account)
         .ok()
         .and_then(|b| b.try_into().ok())
-        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "compte : 64 caractères hex"))?;
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "account: 64 hex characters"))?;
     if !req.amount_usd.is_finite() || req.amount_usd.abs() > 1_000_000.0 {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "montant invalide"));
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid amount"));
     }
     let amount = (req.amount_usd * billing::NANO as f64).round() as i64;
     let balance = state
         .ledger
         .credit(&account, amount)
-        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "base des soldes"))?;
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "balance database error"))?;
     Ok(Json(serde_json::json!({ "balance_usd": billing::nano_to_usd(balance) })).into_response())
 }
 
 /// Moyens de paiement acceptés et limites. Public : rien de personnel. Les adresses de dépôt
 /// sont créées à la demande, une par devis (`POST /mycel/deposit/quote`).
 async fn deposit_info(State(state): State<Shared>) -> Result<Response, ApiError> {
-    let cfg = state.invoices.as_ref().ok_or_else(|| {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "dépôts désactivés (MYCEL_DEPOSIT_FACTORY_* absent)",
-        )
-    })?;
+    let cfg = state
+        .invoices
+        .as_ref()
+        .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "deposits are disabled"))?;
     let mut methods: Vec<serde_json::Value> = cfg
         .chains
         .iter()
@@ -783,12 +781,12 @@ async fn credit_issue(
     let request_id: [u8; 16] = hex::decode(&req.request_id)
         .ok()
         .and_then(|v| v.try_into().ok())
-        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "request_id : 32 caractères hex"))?;
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "request_id: 32 hex characters"))?;
     if req.blinded.is_empty() || req.blinded.len() > mycel_credits::MAX_TOKENS_PER_REQUEST {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             format!(
-                "1 à {} jetons par retrait",
+                "1 to {} tokens per withdrawal",
                 mycel_credits::MAX_TOKENS_PER_REQUEST
             ),
         ));
@@ -800,7 +798,7 @@ async fn credit_issue(
     {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            format!("valeur inconnue : {}", b.d),
+            format!("unknown value: {}", b.d),
         ));
     }
     let cents: u64 = req.blinded.iter().map(|b| b.d).sum();
@@ -823,24 +821,24 @@ async fn credit_issue(
     .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "signature"))?;
     let response = res.map_err(|e| match e {
         billing::IssueError::UnknownAccount => {
-            ApiError::new(StatusCode::UNAUTHORIZED, "jeton invalide")
+            ApiError::new(StatusCode::UNAUTHORIZED, "invalid token")
         }
         billing::IssueError::InsufficientBalance => {
-            ApiError::new(StatusCode::PAYMENT_REQUIRED, "solde insuffisant")
+            ApiError::new(StatusCode::PAYMENT_REQUIRED, "insufficient balance")
         }
         billing::IssueError::Invalid => ApiError::new(
             StatusCode::CONFLICT,
-            "request_id déjà utilisé : en tirer un autre",
+            "request_id already used: draw a new one",
         ),
         billing::IssueError::Signing(m) => ApiError::new(StatusCode::BAD_REQUEST, m),
         billing::IssueError::Internal => {
-            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "base des soldes")
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "balance database error")
         }
     })?;
     let signatures: serde_json::Value = serde_json::from_str(&response).map_err(|_| {
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "réponse gardée illisible",
+            "unreadable cached response",
         )
     })?;
     let balance = state.ledger.balance(&account).map_or(0, |b| b.0);
@@ -868,7 +866,7 @@ async fn credit_redeem(
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             format!(
-                "1 à {} jetons par dépôt",
+                "1 to {} tokens per deposit",
                 mycel_credits::MAX_TOKENS_PER_REQUEST
             ),
         ));
@@ -882,7 +880,7 @@ async fn credit_redeem(
                 .credits
                 .public
                 .verify(t)
-                .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("jeton {i} : {e}")))
+                .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("token {i}: {e}")))
         })
         .collect::<Result<Vec<_>, _>>()?;
     let amount = mycel_credits::total_cents(&req.tokens) as i64 * mycel_credits::NANO_PER_CENT;
@@ -891,10 +889,10 @@ async fn credit_redeem(
         .redeem_credits(&account, &spent, amount)
         .map_err(|e| match e {
             billing::RedeemError::AlreadySpent(i) => {
-                ApiError::new(StatusCode::CONFLICT, format!("jeton {i} déjà dépensé"))
+                ApiError::new(StatusCode::CONFLICT, format!("token {i} already spent"))
             }
             billing::RedeemError::Internal => {
-                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "base des soldes")
+                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "balance database error")
             }
         })?;
     Ok(Json(serde_json::json!({
@@ -920,12 +918,10 @@ async fn deposit_quote(
     Json(req): Json<QuoteRequest>,
 ) -> Result<Response, ApiError> {
     let account = authorize_any(&state, &headers)?;
-    let cfg = state.invoices.as_ref().ok_or_else(|| {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "dépôts par adresse désactivés (MYCEL_DEPOSIT_FACTORY_* absent)",
-        )
-    })?;
+    let cfg = state
+        .invoices
+        .as_ref()
+        .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "deposits are disabled"))?;
     // ZEC et XMR : un devis USDC Ethereum ordinaire, payé par un service d'échange.
     let swap = swaps::Asset::parse(&req.method);
     let (method, ttl) = match (invoices::Method::parse(&req.method), swap) {
@@ -936,13 +932,13 @@ async fn deposit_quote(
         (None, Some(_)) => {
             return Err(ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "ce moyen de paiement n'est pas activé (CHANGENOW_API_KEY absent)",
+                "this payment method is not enabled",
             ));
         }
         (None, None) => {
             return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
-                "moyen inconnu : ethereum:usdc, robinhood:usdg, zcash:zec ou monero:xmr",
+                "unknown method: ethereum:usdc, robinhood:usdg, zcash:zec or monero:xmr",
             ));
         }
     };
@@ -969,27 +965,27 @@ fn quote_error(e: invoices::QuoteError) -> ApiError {
     match e {
         invoices::QuoteError::Disabled => ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
-            "ce moyen de paiement n'est pas activé",
+            "this payment method is not enabled",
         ),
         invoices::QuoteError::Invalid(_) => ApiError::new(
             StatusCode::BAD_REQUEST,
             format!(
-                "crédit entre {} et {} $",
+                "credit must be between ${} and ${}",
                 invoices::MIN_CREDIT_USD,
                 invoices::MAX_CREDIT_USD
             ),
         ),
         invoices::QuoteError::Rates => ApiError::new(
             StatusCode::BAD_GATEWAY,
-            "prix de conversion indisponibles, réessaie dans un instant",
+            "conversion prices unavailable, try again in a moment",
         ),
         invoices::QuoteError::Storage => {
-            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "base des soldes")
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "balance database error")
         }
         invoices::QuoteError::TooMany => ApiError {
             status: StatusCode::TOO_MANY_REQUESTS,
             message: format!(
-                "trop de devis ouverts ({} au plus par compte) : paie ou attends l'expiration",
+                "too many open quotes ({} per account at most): pay one or wait for it to expire",
                 billing::MAX_OPEN_QUOTES_PER_ACCOUNT
             ),
             retry_after: Some(Duration::from_secs(invoices::QUOTE_TTL_SECS)),
@@ -1018,9 +1014,9 @@ async fn deposit_quote_swap(
     match pay_with {
         Ok(p) => {
             let mut v = serde_json::to_value(&q)
-                .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "devis"))?;
+                .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "quote error"))?;
             v["pay_with"] = serde_json::to_value(&p)
-                .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "devis"))?;
+                .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "quote error"))?;
             Ok(Json(v).into_response())
         }
         Err(e) => {
@@ -1035,7 +1031,7 @@ async fn deposit_quote_swap(
                 swaps::SwapError::Invalid(m) => ApiError::new(StatusCode::BAD_REQUEST, m),
                 swaps::SwapError::Unavailable(m) => ApiError::new(
                     StatusCode::BAD_GATEWAY,
-                    format!("échange {} indisponible : {m}", asset.symbol()),
+                    format!("{} swap unavailable: {m}", asset.symbol()),
                 ),
             })
         }
@@ -1065,7 +1061,7 @@ fn autorefill_executor(state: &AppState) -> Result<&Arc<executor::Executor>, Api
         .ok_or_else(|| {
             ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "recharge automatique indisponible",
+                "automatic refill unavailable",
             )
         })
 }
@@ -1073,7 +1069,7 @@ fn autorefill_executor(state: &AppState) -> Result<&Arc<executor::Executor>, Api
 fn parse_wallet(s: &str) -> Result<alloy::primitives::Address, ApiError> {
     s.trim()
         .parse()
-        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "adresse de wallet invalide"))
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid wallet address"))
 }
 
 /// Ce qu'il faut pour configurer la recharge : contrat, jeton, et le message à signer.
@@ -1111,20 +1107,20 @@ async fn autorefill_link(
         .signature
         .trim()
         .parse()
-        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "signature invalide"))?;
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid signature"))?;
     let signer = sig
         .recover_address_from_msg(autorefill_message(&account))
-        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "signature invalide"))?;
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid signature"))?;
     if signer != wallet {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "la signature ne vient pas de ce wallet",
+            "the signature does not come from this wallet",
         ));
     }
     state
         .ledger
         .link_autorefill(&wallet.0.0, &account)
-        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "base des soldes"))?;
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "balance database error"))?;
     Ok(Json(serde_json::json!({ "linked": wallet.to_string() })).into_response())
 }
 
@@ -1162,18 +1158,18 @@ async fn autorefill_pull(
     let cfg = state
         .invoices
         .as_ref()
-        .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "dépôts désactivés"))?;
+        .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "deposits are disabled"))?;
     let wallet = parse_wallet(&req.wallet)?;
     if state.ledger.autorefill_account(&wallet.0.0) != Some(account) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "ce wallet n'est pas relié à ce compte",
+            "this wallet is not linked to this account",
         ));
     }
     // Un prélèvement à la fois : le sel de l'adresse avance à chaque prélèvement.
     let _busy = tokio::time::timeout(Duration::from_secs(60), ex.busy.lock())
         .await
-        .map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "occupé, réessayer"))?;
+        .map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "busy, try again"))?;
     let (salt, available) = ex
         .autorefill_state(wallet)
         .await
@@ -1202,13 +1198,13 @@ async fn autorefill_pull(
         forget();
         return Err(ApiError::new(
             StatusCode::CONFLICT,
-            "limite de la règle atteinte pour le moment (montant, intervalle ou plafond)",
+            "your auto-refill limits are reached for now (amount, interval or daily cap)",
         ));
     }
     match ex.autorefill_pull(wallet, units).await {
         Ok(tx) => {
             let mut v = serde_json::to_value(&q)
-                .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "devis"))?;
+                .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "quote error"))?;
             v["tx"] = serde_json::json!(tx);
             Ok(Json(v).into_response())
         }
@@ -1233,11 +1229,11 @@ async fn deposit_quote_status(
     let id: [u8; 16] = hex::decode(&id)
         .ok()
         .and_then(|b| b.try_into().ok())
-        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "identifiant invalide"))?;
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "invalid identifier"))?;
     let status = state
         .ledger
         .invoice_status(&id, &account)
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "dépôt inconnu"))?;
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown deposit"))?;
     let (balance, _) = state.ledger.balance(&account).unwrap_or_default();
     Ok(Json(serde_json::json!({
         "status": status,
@@ -1281,7 +1277,7 @@ async fn admin_treasury_sweep(
     let ex = state
         .treasury
         .as_ref()
-        .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "exécuteur arrêté"))?;
+        .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "executor stopped"))?;
     let n = ex
         .sweep_now()
         .await
@@ -1304,7 +1300,7 @@ async fn admin_treasury_convert(
     let ex = state
         .treasury
         .as_ref()
-        .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "exécuteur arrêté"))?;
+        .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "executor stopped"))?;
     let req = body.map(|b| b.0).unwrap_or_default();
     let amount = ex
         .convert_now(req.usd, req.max_bps)
@@ -1368,24 +1364,18 @@ fn upstream_error(code: u16) -> (StatusCode, &'static str) {
     match code {
         401..=403 => (
             StatusCode::SERVICE_UNAVAILABLE,
-            "service momentanément indisponible",
+            "service temporarily unavailable",
         ),
-        404 => (
-            StatusCode::NOT_FOUND,
-            "introuvable chez le fournisseur de calcul",
-        ),
+        404 => (StatusCode::NOT_FOUND, "not found at the compute provider"),
         429 => (
             StatusCode::TOO_MANY_REQUESTS,
-            "fournisseur de calcul saturé, réessayer",
+            "compute provider busy, try again",
         ),
         400..=499 => (
             StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
-            "requête refusée par le fournisseur de calcul",
+            "request refused by the compute provider",
         ),
-        _ => (
-            StatusCode::BAD_GATEWAY,
-            "fournisseur de calcul indisponible",
-        ),
+        _ => (StatusCode::BAD_GATEWAY, "compute provider unavailable"),
     }
 }
 
@@ -1421,7 +1411,7 @@ async fn catalog(state: &AppState) -> Result<Result<Bytes, Response>, ApiError> 
             Some(b) => Ok(Ok(b)),
             None => Err(ApiError::new(
                 StatusCode::BAD_GATEWAY,
-                "catalogue indisponible",
+                "model catalog unavailable",
             )),
         };
     }
@@ -1476,12 +1466,12 @@ async fn public_models(State(state): State<Shared>) -> Result<Response, ApiError
         Err(_) => {
             return Err(ApiError::new(
                 StatusCode::BAD_GATEWAY,
-                "catalogue indisponible",
+                "model catalog unavailable",
             ));
         }
     };
     let doc: serde_json::Value = serde_json::from_slice(&body)
-        .map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "catalogue illisible"))?;
+        .map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "unreadable model catalog"))?;
     let models: Vec<serde_json::Value> = doc["data"]
         .as_array()
         .into_iter()
@@ -1524,7 +1514,7 @@ async fn e2e_instances(
     let account = authorize(&state, &headers)?;
     hit(&limits_of(&state, &account)?.instances)?;
     if !is_uuid(&chute_id) {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "chute_id invalide"));
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid chute_id"));
     }
 
     let mut pools = state.pools.lock().await;
@@ -1544,10 +1534,12 @@ async fn e2e_instances(
         if !resp.status().is_success() {
             return passthrough(resp).await;
         }
-        let upstream: UpstreamInstances = resp
-            .json()
-            .await
-            .map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "réponse Chutes illisible"))?;
+        let upstream: UpstreamInstances = resp.json().await.map_err(|_| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "unreadable compute provider response",
+            )
+        })?;
         let ttl = Duration::from_secs(upstream.nonce_expires_in.unwrap_or(55))
             .saturating_sub(NONCE_SAFETY_MARGIN);
         pools.insert(
@@ -1599,14 +1591,14 @@ async fn latest_beacon(http: &reqwest::Client) -> Result<Beacon, ApiError> {
     }
     Err(ApiError::new(
         StatusCode::BAD_GATEWAY,
-        "beacon drand injoignable",
+        "drand beacon unreachable",
     ))
 }
 
 /// Nonce d'attestation dérivé d'un tour : `hex(SHA256(signature))`, comme côté client.
 fn beacon_nonce(b: &Beacon) -> Result<String, ApiError> {
     let sig = hex::decode(&b.signature)
-        .map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "beacon drand illisible"))?;
+        .map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "unreadable drand beacon"))?;
     Ok(hex::encode(Sha256::digest(&sig)))
 }
 
@@ -1634,13 +1626,18 @@ async fn fetch_shared_evidence(
     if !resp.status().is_success() {
         return Err(ApiError::new(
             StatusCode::BAD_GATEWAY,
-            format!("Chutes a refusé la preuve ({})", resp.status().as_u16()),
+            format!(
+                "the compute provider refused the proof ({})",
+                resp.status().as_u16()
+            ),
         ));
     }
-    let mut doc: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "réponse Chutes illisible"))?;
+    let mut doc: serde_json::Value = resp.json().await.map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "unreadable compute provider response",
+        )
+    })?;
     let instance_ids = doc["evidence"]
         .as_array()
         .map(|a| {
@@ -1649,12 +1646,15 @@ async fn fetch_shared_evidence(
                 .collect()
         })
         .unwrap_or_default();
-    let obj = doc
-        .as_object_mut()
-        .ok_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, "réponse Chutes illisible"))?;
+    let obj = doc.as_object_mut().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "unreadable compute provider response",
+        )
+    })?;
     obj.insert(
         "beacon".into(),
-        serde_json::to_value(&beacon).expect("beacon sérialisable"),
+        serde_json::to_value(&beacon).expect("beacon serialization error"),
     );
     let body = serde_json::to_vec(&doc).expect("JSON sérialisable");
     Ok(SharedEvidence {
@@ -1673,7 +1673,7 @@ async fn shared_attestation(
 ) -> Result<Response, ApiError> {
     authorize(&state, &headers)?;
     if !is_uuid(&chute_id) {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "chute_id invalide"));
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid chute_id"));
     }
 
     // Instances connues du stock de nonces : une preuve qui n'en couvre pas une est incomplète.
@@ -1714,7 +1714,7 @@ fn required_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str, Ap
     headers
         .get(name)
         .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, format!("en-tête {name} manquant")))
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, format!("missing header {name}")))
 }
 
 async fn invoke(
@@ -1736,21 +1736,21 @@ async fn invoke(
     {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "en-têtes E2EE invalides",
+            "invalid E2EE headers",
         ));
     }
     // Sans streaming, la réponse est un seul bloc chiffré : impossible d'estimer l'usage.
     if stream != "true" {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "streaming obligatoire (X-E2E-Stream: true) : l'usage ne se compte qu'en streaming",
+            "streaming is required (X-E2E-Stream: true)",
         ));
     }
 
     let price = state.prices.get(chute_id).ok_or_else(|| {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
-            "prix du modèle inconnu, réessaie dans un instant",
+            "model price unknown, try again in a moment",
         )
     })?;
     let stream_permit = limits_of(&state, &account)?
@@ -1760,7 +1760,7 @@ async fn invoke(
         .map_err(|_| {
             ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
-                "trop de réponses en cours pour ce jeton",
+                "too many answers in progress for this token",
             )
         })?;
     let request_bytes = body.len();
@@ -1775,10 +1775,12 @@ async fn invoke(
         )
         .map_err(|e| match e {
             HoldError::InsufficientBalance => {
-                ApiError::new(StatusCode::PAYMENT_REQUIRED, "solde insuffisant")
+                ApiError::new(StatusCode::PAYMENT_REQUIRED, "insufficient balance")
             }
-            HoldError::UnknownAccount => ApiError::new(StatusCode::UNAUTHORIZED, "jeton invalide"),
-            HoldError::Internal => ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "état interne"),
+            HoldError::UnknownAccount => ApiError::new(StatusCode::UNAUTHORIZED, "invalid token"),
+            HoldError::Internal => {
+                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal state error")
+            }
         })?;
     let bill = usage::Bill {
         ledger: state.ledger.clone(),
@@ -1928,11 +1930,11 @@ async fn nras_gpu(
     if body.len() > MAX_NRAS_BODY {
         return Err(ApiError::new(
             StatusCode::PAYLOAD_TOO_LARGE,
-            "preuve GPU trop grande",
+            "GPU evidence too large",
         ));
     }
     let v: serde_json::Value = serde_json::from_slice(&body)
-        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "preuve GPU illisible"))?;
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "unreadable GPU evidence"))?;
     let shape_ok = v.as_object().is_some_and(|o| o.len() <= 4)
         && v["nonce"].as_str().is_some_and(|n| n.len() == 64)
         && v["arch"].is_string()
@@ -1943,7 +1945,7 @@ async fn nras_gpu(
     if !shape_ok {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "preuve GPU de forme inattendue",
+            "unexpected GPU evidence format",
         ));
     }
     let resp = state
@@ -1953,12 +1955,19 @@ async fn nras_gpu(
         .timeout(Duration::from_secs(60))
         .send()
         .await
-        .map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "NRAS injoignable"))?;
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "NVIDIA attestation service unreachable",
+            )
+        })?;
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "réponse NRAS coupée"))?;
+    let bytes = resp.bytes().await.map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "NVIDIA attestation response cut off",
+        )
+    })?;
     Ok((
         status,
         [(

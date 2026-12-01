@@ -7,7 +7,7 @@ import { moveToPrivate, redeemTokens } from '../lib/credits'
 import { spentToday, type Settings } from '../lib/data'
 import { usd } from '../lib/models'
 import { erc20TransferData, sendTransaction } from '../lib/wallet'
-import { findWallet, switchChain } from '../lib/wallet-find'
+import { activeAccount, findWallet, switchChain } from '../lib/wallet-find'
 
 type Method = {
   method: string
@@ -102,16 +102,18 @@ function QuoteCard({ q, onClose }: { q: Quote; onClose: () => void }) {
     setPaying(true)
     try {
       const w = await findWallet(session.walletName)
-      if (!w || !session.address) throw new Error('Wallet not found in this browser.')
+      if (!w) throw new Error('Wallet not found in this browser. Is the extension unlocked?')
+      // Le compte actif du wallet paie (la recharge peut venir de n'importe quel compte).
+      const from = await activeAccount(w)
       await switchChain(w, q.chain_id)
       await sendTransaction(w.provider, {
-        from: session.address,
+        from,
         to: q.token,
         data: erc20TransferData(q.address, BigInt(q.send_units)),
       })
       toast('Payment sent. It is credited after confirmation.')
     } catch (e) {
-      toast(errorText(e).includes('rejected') ? 'Payment cancelled in the wallet.' : errorText(e))
+      toast(errorText(e))
     } finally {
       setPaying(false)
     }
@@ -254,13 +256,13 @@ export default function Billing() {
     setAutoStep('')
     try {
       const w = await findWallet(session.walletName)
-      if (!w || !session.address) throw new Error('Wallet not found in this browser.')
-      await enableAutoRefill(w, session.address, accounts.pay, refill.amount, refill.maxPerDay ?? refill.amount * 2, setAutoStep)
-      setSettings((s) => ({ ...s, refill: { ...s.refill, mode: 'auto', wallet: session.address, lastPullAt: 0 } }))
+      if (!w) throw new Error('Wallet not found in this browser. Is the extension unlocked?')
+      const wallet = await enableAutoRefill(w, accounts.pay, refill.amount, refill.maxPerDay ?? refill.amount * 2, setAutoStep)
+      setSettings((s) => ({ ...s, refill: { ...s.refill, mode: 'auto', wallet, lastPullAt: 0 } }))
       setAutoSetup(false)
       toast('Automatic refill is on.')
     } catch (e) {
-      toast(errorText(e).includes('rejected') ? 'Cancelled in the wallet.' : errorText(e))
+      toast(errorText(e))
     } finally {
       setBusy('')
       setAutoStep('')
@@ -271,11 +273,12 @@ export default function Billing() {
     setBusy('auto')
     try {
       const w = await findWallet(session.walletName)
-      if (w && session.address) await disableAutoRefill(w, session.address, accounts.pay, setAutoStep)
+      const wallet = refill.wallet ?? session.address
+      if (w && wallet) await disableAutoRefill(w, wallet, accounts.pay, setAutoStep)
       setSettings((s) => ({ ...s, refill: { ...s.refill, mode: 'reminder', wallet: undefined } }))
       toast('Automatic refill is off.')
     } catch (e) {
-      toast(errorText(e).includes('rejected') ? 'Cancelled in the wallet.' : errorText(e))
+      toast(errorText(e))
     } finally {
       setBusy('')
       setAutoStep('')

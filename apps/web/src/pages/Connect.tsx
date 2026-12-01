@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { core, errorText, SITE_URL } from '../lib/core'
 import { saveSession, type Session } from '../lib/session'
 import { discoverWallets, signWith, type WalletInfo } from '../lib/wallet'
+import { ThemeToggle } from '../lib/theme'
 
 async function sigFingerprint(sig: string) {
   const h = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('mycel-sig-check/' + sig.toLowerCase().slice(0, 130)))
@@ -43,7 +44,7 @@ export default function Connect({ onSession }: { onSession: (s: Session) => void
       setPending({ w, sig: signature, address })
       setStep('second')
     } catch (e) {
-      setError(errorText(e).includes('rejected') ? 'Signature cancelled in the wallet.' : errorText(e))
+      setError(errorText(e))
     } finally {
       setBusy('')
     }
@@ -91,6 +92,9 @@ export default function Connect({ onSession }: { onSession: (s: Session) => void
 
   return (
     <div className="grid min-h-full place-items-center px-6 py-16">
+      <div className="fixed bottom-4 left-4">
+        <ThemeToggle />
+      </div>
       <div className="w-full max-w-[440px]">
         <img src="/logo.png" alt="" className="size-10" />
         <h1 className="mt-6 text-3xl font-medium tracking-tight">The AI no one can read</h1>

@@ -92,7 +92,7 @@ export default function Settings() {
       if (session.address) localStorage.removeItem('mycel.wallet.' + session.address.toLowerCase())
       logout()
     } catch (e) {
-      toast(errorText(e).includes('rejected') ? 'Signature cancelled.' : errorText(e))
+      toast(errorText(e))
       setBusy('')
     }
   }

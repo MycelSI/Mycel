@@ -24,6 +24,31 @@
   color-scheme: dark;
 }
 
+/* Mode clair : mêmes rôles, valeurs inversées. Le vert s'assombrit pour rester lisible sur blanc. */
+:root[data-theme="light"] {
+  color-scheme: light;
+  --color-night: #f5f7f6;
+  --color-deep: #ffffff;
+  --color-slate: #9fb2c6;
+  --color-slate-dim: #e3eaf1;
+  --color-rule: #dbe2e8;
+  --color-ink: #0b1218;
+  --color-mute: #47525e;
+  --color-faint: #78838e;
+  --color-mint: #0b8f61;
+  --color-glow: #087251;
+}
+:root[data-theme="light"] .text-red-300 {
+  color: #b42318;
+}
+:root[data-theme="light"] .border-red-400\/30,
+:root[data-theme="light"] .border-red-400\/25 {
+  border-color: #f1b8b2;
+}
+:root[data-theme="light"] .shadow-2xl {
+  --tw-shadow-color: rgb(15 23 42 / 0.12);
+}
+
 body {
   @apply bg-night text-ink font-sans antialiased;
   font-feature-settings: "ss01", "cv11";
@@ -112,4 +137,9 @@ body,
 
 .card {
   @apply rounded-xl border border-rule bg-deep/40;
+}
+
+/* Le logo est blanc : en mode clair, on l'inverse pour qu'il reste visible. */
+:root[data-theme="light"] img[src="/logo.png"] {
+  filter: invert(1);
 }

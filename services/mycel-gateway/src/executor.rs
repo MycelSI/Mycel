@@ -697,7 +697,7 @@ impl Executor {
             Some(u) if u.is_finite() && u > 0.0 => {
                 (u.min(BATCH_MAX_USD as f64) * 100.0).round() as i64 * (NANO / 100)
             }
-            Some(_) => return Err("montant invalide".into()),
+            Some(_) => return Err("invalid amount".into()),
             None => due,
         }
         .clamp(FORCE_MIN_USD * NANO, BATCH_MAX_USD * NANO);
@@ -736,12 +736,12 @@ impl Executor {
         let contract = self
             .cfg
             .autorefill
-            .ok_or("recharge automatique non configurée")?;
+            .ok_or("automatic refill not configured")?;
         let p = ProviderBuilder::new().connect_http(self.cfg.rpc_ethereum.parse().map_err(s)?);
         let c = IAutoRefill::new(contract, &p);
         let rule = c.rules(user).call().await.map_err(s)?;
         if rule.token != USDC_ETHEREUM {
-            return Err("aucune règle de recharge en USDC Ethereum pour ce wallet".into());
+            return Err("no USDC auto-refill rule on Ethereum for this wallet".into());
         }
         let available = c.available(user).call().await.map_err(s)?;
         let salt = c.nextSalt(user).call().await.map_err(s)?;
@@ -755,9 +755,9 @@ impl Executor {
         let contract = self
             .cfg
             .autorefill
-            .ok_or("recharge automatique non configurée")?;
+            .ok_or("automatic refill not configured")?;
         if self.cfg.dry_run {
-            return Err("exécuteur en simulation : recharge automatique indisponible".into());
+            return Err("executor in dry-run mode: automatic refill unavailable".into());
         }
         let p = ProviderBuilder::new()
             .wallet(self.cfg.wallet())
@@ -773,7 +773,7 @@ impl Executor {
             .await
             .map_err(s)?;
         if !receipt.status() {
-            return Err("recharge automatique : transaction échouée".into());
+            return Err("automatic refill: transaction failed".into());
         }
         let tx = format!("{:#x}", receipt.transaction_hash);
         self.log(

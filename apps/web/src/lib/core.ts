@@ -21,15 +21,51 @@ export async function client(token: string): Promise<Client> {
   return new m.MycelClient(API_URL, token)
 }
 
-/** Message d'erreur lisible depuis une erreur du cœur (« réponse 402 de … : {"detail": …} »). */
+/** Texte brut d'une erreur : `Error`, erreur de wallet (objet `{code, message}`), ou autre. */
+function rawText(e: unknown): string {
+  if (e instanceof Error) return e.message
+  if (typeof e === 'string') return e
+  if (e && typeof e === 'object') {
+    const o = e as { message?: unknown; error?: { message?: unknown }; data?: { message?: unknown } }
+    const m = o.message ?? o.error?.message ?? o.data?.message
+    if (typeof m === 'string') return m
+    try {
+      return JSON.stringify(e)
+    } catch {
+      /* objet circulaire */
+    }
+  }
+  return String(e)
+}
+
+/** Vrai si l'utilisateur a refusé ou fermé la demande dans son wallet (EIP-1193 : 4001). */
+export function isRejection(e: unknown): boolean {
+  const code = (e as { code?: unknown } | null)?.code
+  if (code === 4001 || code === 'ACTION_REJECTED') return true
+  return /user (rejected|denied|cancel)|rejected the request|request rejected|denied|cancell?ed/i.test(rawText(e))
+}
+
+// Erreurs du cœur (en français dans la CLI) traduites pour l'app.
+const coreMessages: [RegExp, string][] = [
+  [/aucune instance attestée disponible/i, 'No verified machine is available for this model right now. Try again in a moment or pick another model.'],
+  [/attestation refusée/i, 'The machine failed verification, so nothing was sent. Try again in a moment.'],
+  [/requête HTTP|error sending request|Failed to fetch|NetworkError/i, 'Network error: check your connection and try again.'],
+  [/introuvable/i, 'This model is not available right now.'],
+  [/chiffrement/i, 'Encryption error: nothing was sent.'],
+]
+
+/** Message lisible, en anglais : détail renvoyé par la passerelle, sinon erreur connue du
+ *  cœur, sinon le texte brut. */
 export function errorText(e: unknown): string {
-  const raw = e instanceof Error ? e.message : String(e)
+  if (isRejection(e)) return 'Cancelled in your wallet.'
+  const raw = rawText(e)
   const detail = raw.match(/"detail":"([^"]+)"/)?.[1]
-  return detail ?? raw
+  if (detail) return detail.charAt(0).toUpperCase() + detail.slice(1) + (/[.!?]$/.test(detail) ? '' : '.')
+  for (const [re, text] of coreMessages) if (re.test(raw)) return text
+  return raw
 }
 
 export function errorStatus(e: unknown): number | undefined {
-  const raw = e instanceof Error ? e.message : String(e)
-  const m = raw.match(/réponse (\d{3})/)
+  const m = rawText(e).match(/réponse (\d{3})/)
   return m ? Number(m[1]) : undefined
 }

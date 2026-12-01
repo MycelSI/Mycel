@@ -179,7 +179,7 @@ fn check_refund(asset: Asset, refund: Option<&str>) -> Result<Option<String>, Sw
         Asset::Xmr => r.starts_with('4') || r.starts_with('8'),
     };
     if !ok_chars || !ok_prefix || !(26..=256).contains(&r.len()) {
-        return Err(SwapError::Invalid("adresse de remboursement invalide"));
+        return Err(SwapError::Invalid("invalid refund address"));
     }
     Ok(Some(r.to_string()))
 }

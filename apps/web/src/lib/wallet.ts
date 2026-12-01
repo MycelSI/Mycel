@@ -46,7 +46,7 @@ function utf8Hex(s: string) {
 export async function signWith(w: Eip1193, message: string): Promise<{ signature: string; address: string }> {
   const accounts = (await w.request({ method: 'eth_requestAccounts' })) as string[]
   const address = accounts?.[0]
-  if (!address) throw new Error('aucun compte dans ce wallet')
+  if (!address) throw new Error('No account in this wallet.')
   const signature = (await w.request({ method: 'personal_sign', params: [utf8Hex(message), address] })) as string
   return { signature, address }
 }

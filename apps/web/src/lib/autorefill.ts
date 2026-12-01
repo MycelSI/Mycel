@@ -3,7 +3,7 @@
 // signature. Mycel ne peut prélever que vers ses propres adresses de dépôt, dans ces limites.
 import { API_URL, errorText } from './core'
 import { signWith, type Eip1193 } from './wallet'
-import { switchChain } from './wallet-find'
+import { activeAccount, switchChain } from './wallet-find'
 import type { WalletInfo } from './wallet'
 
 type Info = { contract: string; chain_id: number; token: string; message: string }
@@ -51,13 +51,13 @@ async function sendAndWait(w: Eip1193, from: string, to: string, data: string) {
 /** Active la recharge : autorisation USDC, règle sur le contrat, puis lien signé. */
 export async function enableAutoRefill(
   w: WalletInfo,
-  address: string,
   payToken: string,
   perRefill: number,
   maxPerDay: number,
   step: (s: string) => void,
 ) {
   const info = await api<Info>(payToken, '/mycel/autorefill')
+  const address = await activeAccount(w)
   await switchChain(w, info.chain_id)
   const maxPerPull = unitsWithFees(perRefill)
   const periodCap = unitsWithFees(Math.max(maxPerDay, perRefill))
@@ -75,6 +75,7 @@ export async function enableAutoRefill(
   step('3/3 · Link this wallet to your funding account (signature, no fee)')
   const { signature } = await signWith(w.provider, info.message)
   await api(payToken, '/mycel/autorefill/link', { wallet: address, signature })
+  return address
 }
 
 /** Coupe tout : règle effacée sur le contrat, autorisation remise à zéro, lien retiré. */
