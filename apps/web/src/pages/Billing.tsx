@@ -300,6 +300,7 @@ export default function Billing() {
   }
   const reminder = refill.mode === 'reminder' && balances.chat < refill.below
   const movable = ROUND.filter((n) => n <= balances.pay)
+  const moveMode = data.settings.autoMove ?? 'instant'
 
   return (
     <div className="scroll-thin h-full overflow-y-auto">
@@ -313,12 +314,14 @@ export default function Billing() {
             <span className="min-w-[200px] flex-1">
               <span className="block text-[15px] text-ink">{usd(data.lastCredit.amount)} received</span>
               <span className="block text-[13px] text-mute">
-                {refill.mode === 'auto'
-                  ? 'It moves to your private balance automatically.'
-                  : 'It is on your funding balance. Move it to your private balance to chat with it.'}
+                {moveMode === 'instant'
+                  ? 'Adding it to your balance…'
+                  : moveMode === 'delayed'
+                    ? 'It joins your balance within 30 minutes (random delay, for privacy).'
+                    : 'It is on your funding balance. Move it to your balance to chat with it.'}
               </span>
             </span>
-            {refill.mode !== 'auto' && movable.length > 0 && (
+            {moveMode === 'manual' && movable.length > 0 && (
               <button type="button" className="btn" disabled={!!busy} onClick={() => move(movable[movable.length - 1])}>
                 {busy === 'move' ? 'Moving…' : `Move ${usd(movable[movable.length - 1])} to private`}
               </button>
@@ -337,14 +340,14 @@ export default function Billing() {
 
         <div className="mt-8 grid gap-px overflow-hidden rounded-xl border border-rule bg-rule sm:grid-cols-3">
           <div className="bg-night p-5">
-            <p className="label">Private balance</p>
+            <p className="label">Balance</p>
             <p className="mt-2 font-mono text-2xl text-ink">{usd(balances.chat)}</p>
             <p className="mt-1 text-[12px] text-faint">What your chats and API keys spend.</p>
           </div>
           <div className="bg-night p-5">
             <p className="label">Funding balance</p>
             <p className="mt-2 font-mono text-2xl text-ink">{usd(balances.pay)}</p>
-            <p className="mt-1 text-[12px] text-faint">Where deposits land.</p>
+            <p className="mt-1 text-[12px] text-faint">Deposits land here, then move to your balance.</p>
           </div>
           <div className="bg-night p-5">
             <p className="label">Spent today</p>
@@ -355,8 +358,8 @@ export default function Billing() {
 
         <h2 className="mt-12 text-lg font-medium">Top up</h2>
         <p className="mt-2 text-[14px] leading-relaxed text-mute">
-          Deposits go to your funding account. You then move round amounts to your private balance
-          with anonymous credits, so Mycel cannot link what you paid to what you chat about.
+          Pay in crypto, no account details needed. The amount is added to your balance once the
+          payment confirms (see “From deposit to balance” below).
         </p>
         <div className="card mt-5 p-5">
           <div className="grid gap-2 sm:grid-cols-2">
@@ -445,19 +448,42 @@ export default function Billing() {
           </div>
         )}
 
-        <h2 className="mt-12 text-lg font-medium">Move to private balance</h2>
-        <p className="mt-2 text-[14px] leading-relaxed text-mute">
-          Your funds become blind-signed credits on this device, then land on your chat account. For
-          the best privacy, wait a while after a deposit and move round amounts.
+        <h2 className="mt-12 text-lg font-medium">From deposit to balance</h2>
+        <p className="mt-2 max-w-2xl text-[14px] leading-relaxed text-mute">
+          Deposits land on a funding account, then move to the balance your chats use through
+          anonymous credits made on this device. Mycel sees money arrive and money being spent, but
+          cannot tell they belong to the same person.
         </p>
-        <div className="mt-4 flex flex-wrap gap-2">
-          {movable.map((n) => (
-            <button key={n} type="button" className="btn-ghost" disabled={!!busy} onClick={() => move(n)}>
-              {busy === 'move' ? 'Moving…' : `Move ${usd(n)}`}
+        <div className="mt-4 grid gap-2 sm:grid-cols-3">
+          {(
+            [
+              ['instant', 'Instantly', 'Ready to use as soon as the deposit confirms. Recommended.'],
+              ['delayed', 'After a random delay', '5 to 30 minutes, whole dollars only. Harder to link timing and amount.'],
+              ['manual', 'Manually', 'You choose when and how much to move.'],
+            ] as const
+          ).map(([k, label, hint]) => (
+            <button
+              key={k}
+              type="button"
+              onClick={() => setSettings((s) => ({ ...s, autoMove: k }))}
+              className={`rounded-lg border px-4 py-3 text-left transition ${moveMode === k ? 'border-slate bg-slate-dim/40' : 'border-rule hover:border-slate'}`}
+            >
+              <span className="block text-[14px] text-ink">{label}</span>
+              <span className="block text-[12px] text-faint">{hint}</span>
             </button>
           ))}
-          {movable.length === 0 && <p className="text-[14px] text-faint">Nothing to move: your funding balance is under $5.</p>}
         </div>
+        {(moveMode === 'manual' || balances.pay >= 5) && (
+          <div className="mt-4 flex flex-wrap items-center gap-2">
+            <span className="mr-2 text-[13px] text-faint">Funding balance {usd(balances.pay)}</span>
+            {movable.map((n) => (
+              <button key={n} type="button" className="btn-ghost" disabled={!!busy} onClick={() => move(n)}>
+                {busy === 'move' ? 'Moving…' : `Move ${usd(n)}`}
+              </button>
+            ))}
+            {movable.length === 0 && <span className="text-[13px] text-faint">Nothing to move yet (under $5).</span>}
+          </div>
+        )}
 
         <h2 className="mt-12 text-lg font-medium">Limits and refills</h2>
         <div className="card mt-4 divide-y divide-rule/70">

@@ -4,6 +4,7 @@ import { usd } from './lib/models'
 import { loadSession, type Session } from './lib/session'
 import { ThemeToggle } from './lib/theme'
 import { Link, usePath } from './router'
+import Tutorial from './components/Tutorial'
 import Billing from './pages/Billing'
 import Chat from './pages/Chat'
 import Connect from './pages/Connect'
@@ -65,12 +66,18 @@ function Sidebar() {
       <Link href="/billing" className="m-2.5 rounded-lg border border-rule p-3 transition hover:border-slate">
         <span className="hidden text-[11px] uppercase tracking-[0.14em] text-faint lg:block">Balance</span>
         <span className="block font-mono text-[13px] text-ink lg:mt-1 lg:text-[16px]">{usd(balances.chat)}</span>
+        {balances.pay > 0 && <span className="mt-0.5 hidden text-[12px] text-mint lg:block">+{usd(balances.pay)} arriving</span>}
         <span className="mt-1 hidden truncate text-[12px] text-faint lg:block">
           {session.kind === 'wallet' ? `${session.walletName ?? 'Wallet'} · ${session.address?.slice(0, 6)}…${session.address?.slice(-4)}` : 'Recovery phrase'}
         </span>
       </Link>
     </aside>
   )
+}
+
+function Tour() {
+  const { data } = useApp()
+  return data.tutorialDone ? null : <Tutorial />
 }
 
 function Page() {
@@ -96,6 +103,7 @@ export default function App() {
           <Page />
         </main>
       </div>
+      <Tour />
     </AppProvider>
   )
 }

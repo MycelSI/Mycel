@@ -55,12 +55,18 @@ export type Settings = {
     lastPullAt?: number
   }
   defaultModel: string
+  /** Passage des dépôts au solde privé : tout de suite, après un délai aléatoire, ou à la main. */
+  autoMove?: 'instant' | 'delayed' | 'manual'
 }
 
 export type LocalData = {
   conversations: Conversation[]
   usage: UsageEntry[]
   settings: Settings
+  /** Guide de démarrage déjà vu. */
+  tutorialDone?: boolean
+  /** Passage automatique au solde privé : pas avant cette date (délai aléatoire). */
+  moveAfter?: number
   /** Crédits anonymes retirés mais pas encore déposés (repris au prochain passage). */
   pendingTokens: unknown[]
   /** Recharges en attente de confirmation. */

@@ -137,25 +137,39 @@ export function AppProvider({
               ...x,
               topups: x.topups.filter((y) => y.invoice !== t.invoice),
               lastCredit: { amount: t.credit, at: Date.now() },
+              // Délai aléatoire de 5 à 30 min avant le passage au solde privé, si choisi.
+              moveAfter:
+                (x.settings.autoMove ?? 'instant') === 'delayed'
+                  ? Date.now() + (5 + Math.random() * 25) * 60_000
+                  : undefined,
             }))
             toast(`✓ ${usd(t.credit)} received.`)
             await refreshBalances()
+            // Passage au solde privé juste après, sans attendre le tour suivant.
+            window.setTimeout(loop, 2500)
           } catch (e) {
             if (errorStatus(e) === 404 || Date.now() - t.created > 48 * 3600_000) {
               update((x) => ({ ...x, topups: x.topups.filter((y) => y.invoice !== t.invoice) }))
             }
           }
         }
+        // Passage automatique au solde privé (par défaut : tout de suite). Avec le délai
+        // aléatoire, seulement des dollars entiers, pour que ni l'heure ni le montant ne relient
+        // le dépôt au compte de discussion.
+        const mode = d.settings.autoMove ?? 'instant'
+        if (mode !== 'manual' && b.pay > 0 && Date.now() >= (d.moveAfter ?? 0)) {
+          const pay = Number((await state.pay.usage().catch(() => ({ balance_usd: 0 }))).balance_usd ?? 0)
+          const cents = mode === 'delayed' ? Math.floor(pay) * 100 : Math.floor(pay * 100)
+          if (cents >= 1) {
+            await moveToPrivate(state.pay, state.chat, state.accounts.chat, cents, update)
+            update((x) => ({ ...x, lastCredit: undefined, moveAfter: undefined }))
+            toast(`✓ ${usd(cents / 100)} added to your balance.`)
+            await refreshBalances()
+            return
+          }
+        }
         const r = d.settings.refill
         if (r.mode !== 'auto' || !r.wallet || b.chat >= r.below) return
-        const pay = Number((await state.pay.usage().catch(() => ({ balance_usd: 0 }))).balance_usd ?? 0)
-        if (pay >= 1) {
-          // Fonds arrivés : passage au solde privé, en dollars entiers.
-          await moveToPrivate(state.pay, state.chat, state.accounts.chat, Math.floor(pay) * 100, update)
-          toast(`Auto-refill: ${usd(Math.floor(pay))} added to your private balance.`)
-          await refreshBalances()
-          return
-        }
         const waiting = d.topups.some((t) => t.auto)
         if (waiting || Date.now() - (r.lastPullAt ?? 0) < 3600_000) return
         update((x) => ({ ...x, settings: { ...x.settings, refill: { ...x.settings.refill, lastPullAt: Date.now() } } }))

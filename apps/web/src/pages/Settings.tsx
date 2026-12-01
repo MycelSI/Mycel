@@ -140,6 +140,11 @@ export default function Settings() {
               <span className={`absolute top-0.5 size-4.5 rounded-full transition-all ${data.settings.devMode ? 'left-[22px] bg-mint' : 'left-0.5 bg-faint'}`} />
             </button>
           </Row>
+          <Row title="Getting started guide" hint="Walk through how Mycel works again, from your account to your first deposit.">
+            <button type="button" className="btn-ghost" onClick={() => update((d) => ({ ...d, tutorialDone: false }))}>
+              Show guide
+            </button>
+          </Row>
           <Row title="Export your data" hint={`${data.conversations.length} chats and ${data.usage.length} usage entries, as JSON.`}>
             <button type="button" className="btn-ghost" onClick={exportData}>
               Export
