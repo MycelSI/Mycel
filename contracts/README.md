@@ -42,6 +42,9 @@ contrat à dépenser son USDC. Sous son seuil, l'opérateur de Mycel déclenche 
   recharge automatique de Mycel). C'est pourquoi l'option est facultative ; par défaut, l'app
   propose une recharge en un clic.
 
+**Déployé le 1er déc. 2026 sur Ethereum : `0x9bb13582a72aD085B4417993859FfB9d58525b64`** (opérateur et
+fabrique vérifiés sur la blockchain). La passerelle l'utilise avec `MYCEL_AUTOREFILL_ETHEREUM`.
+
 Déploiement (Ethereum), avec l'opérateur = portefeuille chaud et la fabrique Ethereum :
 
 ```sh
