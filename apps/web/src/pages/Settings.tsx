@@ -117,9 +117,12 @@ export default function Settings() {
               Log out
             </button>
           </Row>
-          <Row title={`Chat identity #${session.chatIndex}`} hint="Start an unlinked identity. Your balance follows through anonymous credits; your saved chats stay on this device.">
+          <Row
+            title={`Fresh start (optional) · identity #${session.chatIndex}`}
+            hint="Your chats are already billed to an account Mycel cannot link to your payments: nothing to do. Use this only if you want to cut ties with your past usage too (for example after sharing an API key). Your balance moves over through anonymous credits, your old API keys stop working, and your saved chats stay on this device."
+          >
             <button type="button" className="btn-ghost" disabled={!!busy} onClick={newIdentity}>
-              {busy === 'identity' ? 'Moving…' : 'New identity'}
+              {busy === 'identity' ? 'Moving…' : 'Start fresh'}
             </button>
           </Row>
         </div>

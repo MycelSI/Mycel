@@ -224,16 +224,28 @@ export default function Chat() {
     let buffer = ''
     let flush = 0
     try {
-      const r = await chat.chat(m.id, history, MAX_TOKENS, (t: string) => {
-        buffer += t
-        const now = performance.now()
-        if (now - flush > 50) {
-          flush = now
-          answer = { ...answer, content: buffer }
-          current = { ...current, messages: [...current.messages.slice(0, -1), answer] }
-          save(current)
-        }
+      // Garde-fou : si le cœur WebAssembly plante, sa promesse ne se termine jamais.
+      let lastActivity = Date.now()
+      let watchdog = 0
+      const stalled = new Promise<never>((_, reject) => {
+        watchdog = window.setInterval(() => {
+          if (Date.now() - lastActivity > 120_000) reject(new Error('No answer after 2 minutes. Reload the page and try again.'))
+        }, 5_000)
       })
+      const r = await Promise.race([
+        chat.chat(m.id, history, MAX_TOKENS, (t: string) => {
+          lastActivity = Date.now()
+          buffer += t
+          const now = performance.now()
+          if (now - flush > 50) {
+            flush = now
+            answer = { ...answer, content: buffer }
+            current = { ...current, messages: [...current.messages.slice(0, -1), answer] }
+            save(current)
+          }
+        }),
+        stalled,
+      ]).finally(() => window.clearInterval(watchdog))
       const input = Number(r.usage?.prompt_tokens ?? 0)
       const output = Number(r.usage?.completion_tokens ?? 0)
       const cost = costOf(m, input, output)

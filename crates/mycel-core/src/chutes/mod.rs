@@ -300,8 +300,9 @@ impl Client {
         };
 
         let refs = self.references().await;
-        let mut results = Vec::new();
-        for inst in &instances.instances {
+        // Les instances sont vérifiées en même temps : chacune attend Phala (collatéral Intel)
+        // et NVIDIA, et les vérifier l'une après l'autre prenait plusieurs secondes de plus.
+        let checks = instances.instances.iter().map(|inst| async {
             let outcome = match evidence
                 .evidence
                 .iter()
@@ -331,8 +332,9 @@ impl Client {
                     "aucune preuve fournie pour cette instance".into(),
                 )),
             };
-            results.push((inst.instance_id.clone(), outcome));
-        }
+            (inst.instance_id.clone(), outcome)
+        });
+        let results = futures_util::future::join_all(checks).await;
         Ok(Attestation {
             instances,
             results,

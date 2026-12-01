@@ -69,12 +69,20 @@ pub async fn verify_instance(
         .map_err(|e| fail(format!("quote base64 invalide : {e}")))?;
 
     // 1. Signature DCAP et statut TCB.
-    let verified =
+    // `fetch_and_verify` lit l'heure avec `std::time`, qui plante dans le navigateur (wasm32) :
+    // on récupère le collatéral puis on vérifie avec l'heure de `web_time`.
+    let collateral =
         dcap_qvl::collateral::CollateralClient::with_default_http(dcap_qvl::PHALA_PCCS_URL)
             .map_err(|e| fail(format!("client DCAP : {e:#}")))?
-            .fetch_and_verify(&quote)
+            .fetch(&quote)
             .await
-            .map_err(|e| fail(format!("vérification DCAP du quote TDX échouée : {e:#}")))?;
+            .map_err(|e| fail(format!("collatéral DCAP indisponible : {e:#}")))?;
+    let now = web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
+        .map_err(|_| fail("horloge locale avant 1970"))?
+        .as_secs();
+    let verified = dcap_qvl::verify::verify(&quote, &collateral, now)
+        .map_err(|e| fail(format!("vérification DCAP du quote TDX échouée : {e:#}")))?;
 
     if verified.status != REQUIRED_TCB_STATUS {
         return Err(fail(format!(
