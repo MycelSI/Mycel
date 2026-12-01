@@ -124,9 +124,22 @@ export function AppProvider({
         for (const t of d.topups) {
           try {
             const s = await state.pay.depositStatus(t.invoice)
-            if (s.status !== 'credited') continue
-            update((x) => ({ ...x, topups: x.topups.filter((y) => y.invoice !== t.invoice) }))
-            toast(`${usd(t.credit)} credited to your funding balance.`)
+            if (s.status !== 'credited') {
+              // Devis expiré sans paiement : retiré de la liste une heure après. Un paiement en
+              // retard reste crédité par Mycel (le solde le montrera).
+              const expiredFor = t.expires ? Date.now() / 1000 - t.expires : 0
+              if (expiredFor > 3600 || Date.now() - t.created > 48 * 3600_000) {
+                update((x) => ({ ...x, topups: x.topups.filter((y) => y.invoice !== t.invoice) }))
+              }
+              continue
+            }
+            update((x) => ({
+              ...x,
+              topups: x.topups.filter((y) => y.invoice !== t.invoice),
+              lastCredit: { amount: t.credit, at: Date.now() },
+            }))
+            toast(`✓ ${usd(t.credit)} received.`)
+            await refreshBalances()
           } catch (e) {
             if (errorStatus(e) === 404 || Date.now() - t.created > 48 * 3600_000) {
               update((x) => ({ ...x, topups: x.topups.filter((y) => y.invoice !== t.invoice) }))

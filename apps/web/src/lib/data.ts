@@ -64,7 +64,18 @@ export type LocalData = {
   /** Crédits anonymes retirés mais pas encore déposés (repris au prochain passage). */
   pendingTokens: unknown[]
   /** Recharges en attente de confirmation. */
-  topups: { invoice: string; credit: number; method: string; created: number; auto?: boolean }[]
+  topups: {
+    invoice: string
+    credit: number
+    method: string
+    created: number
+    auto?: boolean
+    /** Fin de validité du devis (secondes Unix) et devis complet, pour le réafficher. */
+    expires?: number
+    quote?: unknown
+  }[]
+  /** Dernier dépôt crédité, affiché dans Billing jusqu'à ce qu'on le ferme. */
+  lastCredit?: { amount: number; at: number }
 }
 
 export const emptyData: LocalData = {

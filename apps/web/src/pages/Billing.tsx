@@ -218,11 +218,24 @@ export default function Billing() {
     setError('')
     setBusy('quote')
     try {
+      // Une adresse encore valable pour le même moyen et le même montant : on la réaffiche au
+      // lieu d'en créer une autre (deux devis pour un seul paiement prêtaient à confusion).
+      const now = Date.now() / 1000
+      const same = data.topups.find(
+        (t) => t.method === method && t.credit === Number(amount) && t.quote && (t.expires ?? 0) - now > 120,
+      )
+      if (same) {
+        setQuote(same.quote as Quote)
+        return
+      }
       const q: Quote = await pay.depositQuote(method, Number(amount), needsRefund ? refund.trim() : null)
       setQuote(q)
       update((d) => ({
         ...d,
-        topups: [...d.topups, { invoice: q.invoice, credit: q.credit_usd, method, created: Date.now() }],
+        topups: [
+          ...d.topups,
+          { invoice: q.invoice, credit: q.credit_usd, method, created: Date.now(), expires: q.pay_with?.pay_before ?? q.expires_at, quote: q },
+        ],
         settings: { ...d.settings, refill: { ...d.settings.refill, method } },
       }))
     } catch (e) {
@@ -236,6 +249,7 @@ export default function Billing() {
     setBusy('move')
     try {
       await moveToPrivate(pay, chat, accounts.chat, dollars * 100, update)
+      update((d) => ({ ...d, lastCredit: undefined }))
       toast(`${usd(dollars)} moved to your private balance.`)
     } catch (e) {
       toast(`Not moved: ${errorText(e)}`)
@@ -292,6 +306,28 @@ export default function Billing() {
       <div className="mx-auto max-w-[900px] px-6 py-10">
         <p className="label">Billing</p>
         <h1 className="mt-3 text-3xl font-medium tracking-tight">Prepaid, no card, no name.</h1>
+
+        {data.lastCredit && (
+          <div className="mt-6 flex flex-wrap items-center gap-4 rounded-xl border border-mint/40 bg-mint/10 px-5 py-4">
+            <span className="grid size-9 place-items-center rounded-full bg-mint/20 text-[18px] text-mint">✓</span>
+            <span className="min-w-[200px] flex-1">
+              <span className="block text-[15px] text-ink">{usd(data.lastCredit.amount)} received</span>
+              <span className="block text-[13px] text-mute">
+                {refill.mode === 'auto'
+                  ? 'It moves to your private balance automatically.'
+                  : 'It is on your funding balance. Move it to your private balance to chat with it.'}
+              </span>
+            </span>
+            {refill.mode !== 'auto' && movable.length > 0 && (
+              <button type="button" className="btn" disabled={!!busy} onClick={() => move(movable[movable.length - 1])}>
+                {busy === 'move' ? 'Moving…' : `Move ${usd(movable[movable.length - 1])} to private`}
+              </button>
+            )}
+            <button type="button" className="text-[13px] text-faint hover:text-ink" onClick={() => update((d) => ({ ...d, lastCredit: undefined }))}>
+              Dismiss
+            </button>
+          </div>
+        )}
 
         {reminder && (
           <div className="mt-6 rounded-xl border border-slate/60 bg-slate-dim/30 px-4 py-3 text-[14px] text-mute">
@@ -373,9 +409,30 @@ export default function Billing() {
         {data.topups.length > 0 && (
           <div className="mt-4 text-[13px] text-faint">
             {data.topups.map((t) => (
-              <p key={t.invoice} className="flex items-center gap-2">
-                <span className="size-1.5 animate-pulse rounded-full bg-mint" />
-                Waiting for {usd(t.credit)} by {methodLabels[t.method] ?? t.method} (since {new Date(t.created).toLocaleString()})
+              <p key={t.invoice} className="flex flex-wrap items-center gap-2 py-0.5">
+                {t.expires && t.expires < Date.now() / 1000 ? (
+                  <>
+                    <span className="size-1.5 rounded-full bg-faint" />
+                    {usd(t.credit)} by {methodLabels[t.method] ?? t.method}: address expired, nothing received yet (a late payment is still credited)
+                  </>
+                ) : (
+                  <>
+                    <span className="size-1.5 animate-pulse rounded-full bg-mint" />
+                    Waiting for {usd(t.credit)} by {methodLabels[t.method] ?? t.method}
+                    {t.expires ? (
+                      <>
+                        {' '}· expires in <Countdown until={t.expires} />
+                      </>
+                    ) : (
+                      ` (since ${new Date(t.created).toLocaleString()})`
+                    )}
+                    {!!t.quote && (
+                      <button type="button" className="ml-1 hover:text-ink" onClick={() => setQuote(t.quote as Quote)}>
+                        Show address
+                      </button>
+                    )}
+                  </>
+                )}
                 <button
                   type="button"
                   className="ml-2 hover:text-ink"
