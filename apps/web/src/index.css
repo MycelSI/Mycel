@@ -143,3 +143,21 @@ body,
 :root[data-theme="light"] img[src="/logo.png"] {
   filter: invert(1);
 }
+
+/* Réponse en cours d'écriture : curseur fin qui clignote après le dernier mot. */
+.typing > div > :last-child::after {
+  content: "";
+  display: inline-block;
+  width: 2px;
+  height: 1.05em;
+  margin-left: 2px;
+  vertical-align: -0.15em;
+  border-radius: 1px;
+  background: var(--color-mint);
+  animation: caret 1s steps(1) infinite;
+}
+@keyframes caret {
+  50% {
+    opacity: 0;
+  }
+}

@@ -12,6 +12,18 @@ const HISTORY = 24
 /** Une vérification à l'avance par modèle au plus toutes les 4 min (une preuve partagée vit 5 min). */
 const PREPARE_EVERY = 4 * 60_000
 const prepared = new Map<string, number>()
+/** Vérifications à l'avance encore en cours : l'envoi les attend au lieu de tout refaire. */
+const preparing = new Map<string, Promise<unknown>>()
+
+/** Temps écoulé depuis `since`, mis à jour chaque seconde. */
+function Elapsed({ since }: { since: number }) {
+  const [now, setNow] = useState(Date.now())
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(t)
+  }, [])
+  return <span className="font-mono text-faint">{Math.max(0, Math.round((now - since) / 1000))}s</span>
+}
 
 function VerifiedBadge({ v, dev }: { v: Verification; dev: boolean }) {
   const [open, setOpen] = useState(false)
@@ -57,7 +69,44 @@ function VerifiedBadge({ v, dev }: { v: Verification; dev: boolean }) {
   )
 }
 
-function Bubble({ m, dev }: { m: Message; dev: boolean }) {
+/** Texte qui se déroule en douceur : à chaque image, on avance d'une part du retard (au moins
+ *  un caractère). Un gros paquet reçu d'un coup se déroule en ~0,2 s au lieu d'apparaître d'un
+ *  bloc, et la fin n'est jamais retardée de plus de quelques images. */
+function useSmoothText(target: string, live: boolean): string {
+  const [shown, setShown] = useState(live ? 0 : target.length)
+  const shownRef = useRef(shown)
+  const targetRef = useRef(target)
+  useEffect(() => {
+    targetRef.current = target
+  }, [target])
+  useEffect(() => {
+    let raf = 0
+    const tick = () => {
+      const goal = targetRef.current.length
+      const n = shownRef.current
+      if (n < goal) {
+        shownRef.current = Math.min(goal, n + Math.max(1, Math.ceil((goal - n) / 12)))
+        setShown(shownRef.current)
+      }
+      // Continue tant que la réponse arrive, puis jusqu'à avoir tout déroulé.
+      if (live || shownRef.current < targetRef.current.length) raf = requestAnimationFrame(tick)
+    }
+    raf = requestAnimationFrame(tick)
+    return () => cancelAnimationFrame(raf)
+  }, [live, target])
+  return target.slice(0, Math.min(shown, target.length))
+}
+
+function AnswerText({ text, live }: { text: string; live: boolean }) {
+  const shown = useSmoothText(text, live)
+  return (
+    <div className={live ? 'typing' : undefined}>
+      <Markdown text={shown} />
+    </div>
+  )
+}
+
+function Bubble({ m, dev, live = false }: { m: Message; dev: boolean; live?: boolean }) {
   if (m.role === 'user') {
     return (
       <div className="flex justify-end">
@@ -72,10 +121,10 @@ function Bubble({ m, dev }: { m: Message; dev: boolean }) {
       {m.error ? (
         <div className="rounded-xl border border-red-400/30 bg-red-400/5 px-4 py-3 text-[14px] text-red-300">{m.error}</div>
       ) : m.content ? (
-        <Markdown text={m.content} />
+        <AnswerText text={m.content} live={live} />
       ) : (
         <div className="flex items-center gap-2 text-[14px] text-faint">
-          <span className="size-1.5 animate-pulse rounded-full bg-mint" /> Verifying the enclave and encrypting…
+          <span className="size-1.5 animate-pulse rounded-full bg-mint" /> Verifying the enclave and encrypting… <Elapsed since={m.ts} />
         </div>
       )}
       {(m.verification || m.model) && (
@@ -176,7 +225,11 @@ export default function Chat() {
       const target = pick(models, data.settings, model, draft).model
       if (target && Date.now() - (prepared.get(target.id) ?? 0) > PREPARE_EVERY) {
         prepared.set(target.id, Date.now())
-        chat.prepare(target.id).catch(() => prepared.delete(target.id))
+        const p = chat
+          .prepare(target.id)
+          .catch(() => prepared.delete(target.id))
+          .finally(() => preparing.delete(target.id))
+        preparing.set(target.id, p)
       }
     }, 700)
     return () => window.clearTimeout(t)
@@ -228,6 +281,11 @@ export default function Chat() {
       .filter((x) => !x.error && x.content)
       .slice(-HISTORY)
       .map((x) => ({ role: x.role, content: x.content }))
+
+    // Une vérification à l'avance de ce modèle est en cours : on l'attend (au plus 15 s), ses
+    // preuves vérifiées servent à l'envoi.
+    const pending = preparing.get(m.id)
+    if (pending) await Promise.race([pending, new Promise((r) => setTimeout(r, 15_000))])
 
     // Solde à zéro : essai gratuit d'abord (s'il est disponible).
     if (balances.chat < 0.0005) {
@@ -376,7 +434,9 @@ export default function Chat() {
                 </div>
               </div>
             ) : (
-              conv!.messages.map((m, i) => <Bubble key={i} m={m} dev={data.settings.devMode} />)
+              conv!.messages.map((m, i, all) => (
+                <Bubble key={i} m={m} dev={data.settings.devMode} live={busy && i === all.length - 1} />
+              ))
             )}
             <div ref={bottom} />
           </div>
