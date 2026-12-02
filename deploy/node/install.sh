@@ -58,9 +58,9 @@ fetch tor/Dockerfile tor/Dockerfile
 fetch tor/torrc tor/torrc
 fetch node/Dockerfile node/Dockerfile
 fetch SHA256SUMS SHA256SUMS
-grep -q " mycel-node-$ARCH\$" SHA256SUMS || die "pas encore de nœud pour ce processeur ($ARCH) : x86_64 seulement pour l'instant"
+grep -Eq " [*]?mycel-node-$ARCH\$" SHA256SUMS || die "pas encore de nœud pour ce processeur ($ARCH) : x86_64 seulement pour l'instant"
 fetch "mycel-node-$ARCH" node/mycel-node
-EXPECTED="$(grep " mycel-node-$ARCH\$" SHA256SUMS | cut -d' ' -f1)"
+EXPECTED="$(grep -E " [*]?mycel-node-$ARCH\$" SHA256SUMS | cut -d' ' -f1)"
 ACTUAL="$(sha256sum node/mycel-node | cut -d' ' -f1)"
 [ -n "$EXPECTED" ] && [ "$EXPECTED" = "$ACTUAL" ] || die "le binaire téléchargé ne correspond pas à SHA256SUMS"
 chmod 755 node/mycel-node
