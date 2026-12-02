@@ -45,13 +45,88 @@ fn fail(msg: impl Into<String>) -> Error {
 #[derive(Deserialize)]
 struct Jwks {
     keys: Vec<Jwk>,
+    /// Clés venues d'ailleurs que de NVIDIA (la passerelle) : chacune doit alors être signée par
+    /// un intermédiaire NVIDIA fixé dans le code ([`NRAS_INTERMEDIATES`]).
+    #[serde(skip)]
+    pinned_only: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct Jwk {
     kid: String,
     #[serde(default)]
     x5c: Vec<String>,
+}
+
+/// Attestation NVIDIA jointe à la preuve par la passerelle : la réponse de NRAS pour la liaison
+/// `binding`, et les clés de ses jetons. La passerelle ne peut pas la falsifier : les jetons sont
+/// signés par NVIDIA, liés au nonce drand et à la clé de l'instance, et leurs clés doivent être
+/// signées par un intermédiaire NVIDIA fixé ici.
+#[derive(Debug, Clone, Deserialize)]
+pub struct NrasBundle {
+    binding: String,
+    response: Value,
+    #[serde(default)]
+    keys: Vec<Jwk>,
+}
+
+/// Intermédiaires NVIDIA qui signent les clés des jetons NRAS (« NVIDIA Attestation Service GPU
+/// Intermediate 004 » jusqu'en 2029 et « 005 » jusqu'en 2030), relevés le 2 décembre 2026 dans le
+/// JWKS de NVIDIA. NVIDIA change de clé de jeton plusieurs fois par jour, pas d'intermédiaire :
+/// avec eux, une clé reçue de la passerelle se vérifie sans demander quoi que ce soit à NVIDIA.
+const NRAS_INTERMEDIATES: &str = include_str!("nras_intermediates.pem");
+
+/// La clé d'un jeton est en cours de validité et signée par un intermédiaire fixé.
+fn check_pinned_chain(leaf: &x509_parser::certificate::X509Certificate<'_>) -> Result<(), Error> {
+    use p384::ecdsa::DerSignature;
+    use rsa::pkcs8::DecodePublicKey;
+    use rsa::signature::Verifier as _;
+    use x509_parser::time::ASN1Time;
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| fail("horloge système invalide"))?
+        .as_secs();
+    let at = ASN1Time::from_timestamp(now as i64).map_err(|_| fail("horloge système invalide"))?;
+    if !leaf.validity().is_valid_at(at) {
+        return Err(fail("clé de jeton NVIDIA hors de sa période de validité"));
+    }
+    let tbs: &[u8] = leaf.tbs_certificate.as_ref();
+    let sig = leaf.signature_value.data.as_ref();
+    let alg = leaf.signature_algorithm.algorithm.to_id_string();
+    for pem in x509_parser::pem::Pem::iter_from_buffer(NRAS_INTERMEDIATES.as_bytes()) {
+        let pem = pem.map_err(|_| fail("intermédiaires NVIDIA intégrés illisibles"))?;
+        let (_, int) = x509_parser::parse_x509_certificate(&pem.contents)
+            .map_err(|_| fail("intermédiaire NVIDIA intégré illisible"))?;
+        if int.subject().as_raw() != leaf.issuer().as_raw() || !int.validity().is_valid_at(at) {
+            continue;
+        }
+        let ok = match alg.as_str() {
+            // sha256WithRSAEncryption
+            "1.2.840.113549.1.1.11" => rsa::PublicKey::from_public_key_der(int.public_key().raw)
+                .ok()
+                .zip(rsa::pkcs1v15::Signature::try_from(sig).ok())
+                .is_some_and(|(pk, s)| {
+                    rsa::pkcs1v15::VerifyingKey::<Sha256>::new(pk)
+                        .verify(tbs, &s)
+                        .is_ok()
+                }),
+            // ecdsa-with-SHA384
+            "1.2.840.10045.4.3.3" => {
+                VerifyingKey::from_sec1_bytes(&int.public_key().subject_public_key.data)
+                    .ok()
+                    .zip(DerSignature::from_bytes(sig).ok())
+                    .is_some_and(|(k, s)| k.verify(tbs, &s).is_ok())
+            }
+            _ => false,
+        };
+        if ok {
+            return Ok(());
+        }
+    }
+    Err(fail(
+        "clé de jeton non signée par un intermédiaire NVIDIA connu",
+    ))
 }
 
 /// Clés publiques de NVIDIA, gardées une heure : elles changent rarement, et chaque
@@ -72,6 +147,7 @@ async fn nvidia_keys(http: &reqwest::Client, fresh: bool) -> Result<std::sync::A
     }
     let keys: std::sync::Arc<Jwks> =
         std::sync::Arc::new(http.get(NRAS_JWKS_URL).send().await?.json().await?);
+    debug_assert!(!keys.pinned_only);
     if let Ok(mut cache) = JWKS_CACHE.lock() {
         *cache = Some((web_time::Instant::now(), keys.clone()));
     }
@@ -114,6 +190,9 @@ fn verify_jwt(token: &str, jwks: &Jwks) -> Result<Value, Error> {
         .map_err(|_| fail("certificat x5c illisible"))?;
     let (_, cert) = x509_parser::parse_x509_certificate(&cert_der)
         .map_err(|e| fail(format!("certificat x5c invalide : {e}")))?;
+    if jwks.pinned_only {
+        check_pinned_chain(&cert)?;
+    }
     let key = VerifyingKey::from_sec1_bytes(&cert.public_key().subject_public_key.data)
         .map_err(|_| fail("clé de signature NVIDIA non P-384"))?;
 
@@ -254,6 +333,8 @@ fn verify_nras_response(
 }
 
 /// Fait attester par NRAS la preuve GPU d'une instance. `binding_hex` est le nonce attendu.
+/// `bundled` : l'attestation jointe par la passerelle. Si elle est valable, rien n'est demandé
+/// à NVIDIA ni au relais ; sinon, on fait comme sans elle.
 /// `nras_url` : NRAS lui-même, ou le relais de la passerelle (NRAS refuse les navigateurs, et le
 /// relais lui cache l'IP du client pour chaque vérification). Le relais ne peut pas tricher : les
 /// jetons sont vérifiés ici avec les clés publiques prises directement chez NVIDIA, au plus une
@@ -264,9 +345,25 @@ pub async fn verify_gpus(
     nras_bearer: Option<&str>,
     gpu_evidence: &[Value],
     binding_hex: &str,
+    bundled: Option<&NrasBundle>,
 ) -> Result<Vec<GpuReport>, Error> {
     if gpu_evidence.is_empty() {
         return Err(fail("aucune preuve GPU fournie"));
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| fail("horloge système invalide"))?
+        .as_secs();
+    if let Some(b) = bundled.filter(|b| b.binding == binding_hex) {
+        let jwks = Jwks {
+            keys: b.keys.clone(),
+            pinned_only: true,
+        };
+        if let Ok(r) =
+            verify_nras_response(&b.response, &jwks, binding_hex, gpu_evidence.len(), now)
+        {
+            return Ok(r);
+        }
     }
     let arch = gpu_evidence[0]["arch"]
         .as_str()
@@ -299,10 +396,6 @@ pub async fn verify_gpus(
         return Err(fail(format!("NRAS a répondu {status} : {text}")));
     }
     let resp: Value = serde_json::from_str(&text)?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| fail("horloge système invalide"))?
-        .as_secs();
     let keys = nvidia_keys(http, false).await?;
     match verify_nras_response(&resp, &keys, binding_hex, gpu_evidence.len(), now) {
         Ok(r) => Ok(r),
@@ -357,9 +450,33 @@ mod tests {
         assert!(check_common(&wrong_iss, "aa", 1500, "t").is_err());
     }
 
+    /// Une clé reçue de la passerelle doit être signée par un intermédiaire fixé. L'intermédiaire
+    /// lui-même (signé par la racine NVIDIA, pas par un intermédiaire) est donc refusé comme clé.
+    #[test]
+    fn key_not_signed_by_pinned_intermediate_is_rejected() {
+        let pem = x509_parser::pem::Pem::iter_from_buffer(NRAS_INTERMEDIATES.as_bytes())
+            .next()
+            .unwrap()
+            .unwrap();
+        let (_, cert) = x509_parser::parse_x509_certificate(&pem.contents).unwrap();
+        assert!(check_pinned_chain(&cert).is_err());
+    }
+
+    #[test]
+    fn pinned_intermediates_are_readable() {
+        let n = x509_parser::pem::Pem::iter_from_buffer(NRAS_INTERMEDIATES.as_bytes())
+            .map(|p| p.unwrap())
+            .filter(|p| x509_parser::parse_x509_certificate(&p.contents).is_ok())
+            .count();
+        assert_eq!(n, 2);
+    }
+
     #[test]
     fn forged_token_signature_is_rejected() {
-        let jwks = Jwks { keys: vec![] };
+        let jwks = Jwks {
+            keys: vec![],
+            pinned_only: false,
+        };
         let fake = format!(
             "{}.{}.{}",
             B64URL.encode(br#"{"alg":"ES384","kid":"x"}"#),

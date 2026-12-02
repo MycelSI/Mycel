@@ -78,6 +78,14 @@ pub struct InstanceEvidence {
     pub signature: Option<String>,
     #[serde(default)]
     pub attested_body: Option<String>,
+    /// Collatéral Intel joint par la passerelle (signé par Intel, vérifié ici). Absent en accès
+    /// direct, ou si la passerelle n'a pas pu le récupérer : on le demande alors à Phala.
+    #[serde(default)]
+    pub collateral: Option<serde_json::Value>,
+    /// Attestation NVIDIA des GPU jointe par la passerelle (jetons signés par NVIDIA, vérifiés
+    /// ici). Absente : on la demande nous-mêmes.
+    #[serde(default)]
+    pub nras: Option<gpu::NrasBundle>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -261,7 +261,8 @@ impl Window {
 struct SharedEvidence {
     fetched_at: Instant,
     instance_ids: Vec<String>,
-    body: Bytes,
+    /// Preuve complète (toutes les instances). Chaque client n'en reçoit que la part utile.
+    doc: Arc<serde_json::Value>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1600,6 +1601,41 @@ async fn fetch_pool(
     }))
 }
 
+/// On renouvelle en arrière-plan une preuve partagée qui a cet âge : Chutes met une trentaine
+/// de secondes à la produire, et elle est prête avant l'expiration de l'ancienne.
+const SHARED_EVIDENCE_REFRESH_AT: Duration = Duration::from_secs(210);
+
+/// Tâche de fond : garde prête la preuve partagée des modèles utilisés récemment. Sans elle, le
+/// premier message après quelques minutes attendait Chutes une trentaine de secondes.
+async fn keep_evidence_warm(state: Shared) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let hot: Vec<String> = match state.hot_pools.lock() {
+            Ok(h) => h
+                .iter()
+                .filter(|(_, at)| at.elapsed() < POOL_HOT_FOR)
+                .map(|(id, _)| id.clone())
+                .collect(),
+            Err(_) => continue,
+        };
+        for chute_id in hot {
+            let due = state
+                .shared_evidence
+                .lock()
+                .await
+                .get(&chute_id)
+                .is_none_or(|e| e.fetched_at.elapsed() >= SHARED_EVIDENCE_REFRESH_AT);
+            if !due {
+                continue;
+            }
+            // Le verrou n'est pas tenu pendant la demande : les clients lisent l'ancienne preuve.
+            if let Ok(fresh) = fetch_shared_evidence(&state, &chute_id).await {
+                state.shared_evidence.lock().await.insert(chute_id, fresh);
+            }
+        }
+    }
+}
+
 /// Tâche de fond : garde plein le stock de nonces des modèles demandés récemment, pour qu'un
 /// message n'attende pas Chutes (1 à 2 s). Ne garde rien sur les utilisateurs : seulement
 /// l'heure de la dernière demande par modèle.
@@ -1718,12 +1754,205 @@ async fn fetch_shared_evidence(
         "beacon".into(),
         serde_json::to_value(&beacon).expect("beacon serialization error"),
     );
-    let body = serde_json::to_vec(&doc).expect("JSON sérialisable");
+    enrich_evidence(state, chute_id, &nonce, &mut doc).await;
     Ok(SharedEvidence {
         fetched_at: Instant::now(),
         instance_ids,
-        body: Bytes::from(body),
+        doc: Arc::new(doc),
     })
+}
+
+/// Joint à chaque preuve ce que le client irait chercher ailleurs : le collatéral Intel (chez
+/// Phala) et l'attestation NVIDIA de ses GPU. Le navigateur n'a plus à contacter Phala ni
+/// NVIDIA (ils ne voient plus son IP), et le message part plus vite.
+///
+/// La passerelle ne peut rien falsifier : le collatéral est signé par Intel (le client le
+/// vérifie avec la racine Intel intégrée et refuse un collatéral de plus de 48 h), et les jetons
+/// NVIDIA sont signés par NVIDIA et liés au nonce drand et à la clé de l'instance. Ce qui manque
+/// ou ne passe pas, le client le refait lui-même.
+async fn enrich_evidence(
+    state: &AppState,
+    chute_id: &str,
+    nonce: &str,
+    doc: &mut serde_json::Value,
+) {
+    // Clés E2EE des instances (la liaison NVIDIA en dépend), prises dans le stock de nonces.
+    let mut pubkeys = pool_pubkeys(state, chute_id).await;
+    if pubkeys.is_empty()
+        && state.instances_window.lock().await.try_hit().is_ok()
+        && let Ok(Ok(pool)) = fetch_pool(state, chute_id).await
+    {
+        state.pools.lock().await.insert(chute_id.to_string(), pool);
+        pubkeys = pool_pubkeys(state, chute_id).await;
+    }
+    let Some(list) = doc["evidence"].as_array_mut() else {
+        return;
+    };
+    // Seules les instances du stock de nonces reçoivent des messages : c'est pour elles qu'on
+    // fait le travail (une quarantaine d'instances prendrait une quarantaine de secondes).
+    let useful = |ev: &serde_json::Value| {
+        pubkeys.is_empty()
+            || ev["instance_id"]
+                .as_str()
+                .is_some_and(|id| pubkeys.contains_key(id))
+    };
+    let jobs = list.iter().filter(|ev| useful(ev)).map(|ev| {
+        let quote = ev["quote"].as_str().map(String::from);
+        let gpu = ev["gpu_evidence"].as_array().cloned().unwrap_or_default();
+        let binding = ev["instance_id"]
+            .as_str()
+            .and_then(|id| pubkeys.get(id))
+            .map(|pk| hex::encode(Sha256::digest(format!("{nonce}{pk}").as_bytes())));
+        async move {
+            let collateral = match quote {
+                Some(q) => intel_collateral(&q).await,
+                None => None,
+            };
+            let nras = match binding {
+                Some(b) if !gpu.is_empty() => match nras_attest(&state.http, &gpu, &b).await {
+                    Some(response) => {
+                        let keys = nvidia_keys_for(&state.http, &response).await;
+                        Some(
+                            serde_json::json!({ "binding": b, "response": response, "keys": keys }),
+                        )
+                    }
+                    None => None,
+                },
+                _ => None,
+            };
+            (collateral, nras)
+        }
+    });
+    let results = futures_util::future::join_all(jobs).await;
+    for (ev, (collateral, nras)) in list.iter_mut().filter(|ev| useful(ev)).zip(results) {
+        if let Some(c) = collateral {
+            ev["collateral"] = c;
+        }
+        if let Some(n) = nras {
+            ev["nras"] = n;
+        }
+    }
+}
+
+async fn pool_pubkeys(state: &AppState, chute_id: &str) -> HashMap<String, String> {
+    state
+        .pools
+        .lock()
+        .await
+        .get(chute_id)
+        .map(|p| {
+            p.instances
+                .iter()
+                .map(|i| (i.instance_id.clone(), i.e2e_pubkey.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Collatéral Intel d'un quote TDX, chez le PCCS de Phala (celui qu'utilise le client).
+async fn intel_collateral(quote_b64: &str) -> Option<serde_json::Value> {
+    use base64::Engine;
+    let quote = base64::engine::general_purpose::STANDARD
+        .decode(quote_b64)
+        .ok()?;
+    let client =
+        dcap_qvl::collateral::CollateralClient::with_default_http(dcap_qvl::PHALA_PCCS_URL).ok()?;
+    let collateral = tokio::time::timeout(Duration::from_secs(20), client.fetch(&quote))
+        .await
+        .ok()?
+        .ok()?;
+    serde_json::to_value(&collateral).ok()
+}
+
+/// JWKS de NVIDIA (clé → entrée), gardé 10 minutes : NVIDIA ajoute des clés plusieurs fois par jour.
+static NVIDIA_JWKS: Mutex<Option<(Instant, HashMap<String, serde_json::Value>)>> =
+    Mutex::const_new(None);
+const NVIDIA_JWKS_URL: &str = "https://nras.attestation.nvidia.com/.well-known/jwks.json";
+
+async fn fetch_nvidia_jwks(http: &reqwest::Client) -> Option<HashMap<String, serde_json::Value>> {
+    let doc: serde_json::Value = http
+        .get(NVIDIA_JWKS_URL)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    Some(
+        doc["keys"]
+            .as_array()?
+            .iter()
+            .filter_map(|k| Some((k["kid"].as_str()?.to_string(), k.clone())))
+            .collect(),
+    )
+}
+
+/// Clés NVIDIA (kid et chaîne x5c) des jetons d'une réponse NRAS. Le client vérifie chacune
+/// jusqu'à un intermédiaire NVIDIA fixé dans son code : la passerelle n'en est que le porteur.
+async fn nvidia_keys_for(
+    http: &reqwest::Client,
+    response: &serde_json::Value,
+) -> Vec<serde_json::Value> {
+    use base64::Engine;
+    let mut tokens: Vec<&str> = response[0][1].as_str().into_iter().collect();
+    if let Some(detached) = response[1].as_object() {
+        tokens.extend(detached.values().filter_map(|v| v.as_str()));
+    }
+    let kids: Vec<String> = tokens
+        .iter()
+        .filter_map(|t| {
+            let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(t.split('.').next()?)
+                .ok()?;
+            let h: serde_json::Value = serde_json::from_slice(&header).ok()?;
+            Some(h["kid"].as_str()?.to_string())
+        })
+        .collect();
+    let mut cache = NVIDIA_JWKS.lock().await;
+    let stale = cache.as_ref().is_none_or(|(at, keys)| {
+        at.elapsed() > Duration::from_secs(600) || kids.iter().any(|k| !keys.contains_key(k))
+    });
+    if stale && let Some(keys) = fetch_nvidia_jwks(http).await {
+        *cache = Some((Instant::now(), keys));
+    }
+    let Some((_, keys)) = cache.as_ref() else {
+        return Vec::new();
+    };
+    let mut out: Vec<serde_json::Value> =
+        kids.iter().filter_map(|k| keys.get(k).cloned()).collect();
+    out.dedup_by(|a, b| a["kid"] == b["kid"]);
+    out
+}
+
+/// Attestation NVIDIA (NRAS) des GPU d'une instance, avec la liaison nonce-clé attendue.
+async fn nras_attest(
+    http: &reqwest::Client,
+    gpu: &[serde_json::Value],
+    binding_hex: &str,
+) -> Option<serde_json::Value> {
+    let arch = gpu.first()?["arch"].as_str()?.to_string();
+    let evidence_list: Vec<_> = gpu
+        .iter()
+        .map(|g| serde_json::json!({ "evidence": g["evidence"], "certificate": g["certificate"] }))
+        .collect();
+    let body = serde_json::json!({
+        "nonce": binding_hex,
+        "arch": arch,
+        "evidence_list": evidence_list,
+        "claims_version": "3.0",
+    });
+    let resp = http
+        .post(NRAS_GPU_URL)
+        .json(&body)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json().await.ok()
 }
 
 /// Preuve partagée : une seule demande à Chutes par modèle toutes les 5 minutes, quel que
@@ -1768,7 +1997,37 @@ async fn shared_attestation(
             },
         }
     }
-    let body = cache.get(&chute_id).expect("preuve en cache").body.clone();
+    let doc = cache.get(&chute_id).expect("preuve en cache").doc.clone();
+    drop(cache);
+    // Seulement les instances du stock de nonces (celles que le client peut utiliser) : quelques
+    // dizaines de Ko au lieu de deux Mo pour toutes les instances du modèle.
+    let usable: Vec<String> = pool_pubkeys(&state, &chute_id).await.into_keys().collect();
+    let body = match doc.as_object() {
+        Some(obj) if !usable.is_empty() => {
+            let part: serde_json::Map<String, serde_json::Value> = obj
+                .iter()
+                .map(|(k, v)| {
+                    let v = match (k.as_str(), v.as_array()) {
+                        ("evidence", Some(list)) => serde_json::Value::Array(
+                            list.iter()
+                                .filter(|ev| {
+                                    ev["instance_id"]
+                                        .as_str()
+                                        .is_some_and(|id| usable.iter().any(|u| u == id))
+                                })
+                                .cloned()
+                                .collect(),
+                        ),
+                        _ => v.clone(),
+                    };
+                    (k.clone(), v)
+                })
+                .collect();
+            serde_json::to_vec(&part)
+        }
+        _ => serde_json::to_vec(&*doc),
+    }
+    .expect("JSON sérialisable");
     Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
 }
 
@@ -2237,6 +2496,7 @@ async fn main() {
     });
 
     tokio::spawn(keep_pools_warm(state.clone()));
+    tokio::spawn(keep_evidence_warm(state.clone()));
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await

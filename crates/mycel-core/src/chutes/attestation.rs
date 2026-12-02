@@ -69,20 +69,38 @@ pub async fn verify_instance(
         .map_err(|e| fail(format!("quote base64 invalide : {e}")))?;
 
     // 1. Signature DCAP et statut TCB.
-    // `fetch_and_verify` lit l'heure avec `std::time`, qui plante dans le navigateur (wasm32) :
-    // on récupère le collatéral puis on vérifie avec l'heure de `web_time`.
-    let collateral =
-        dcap_qvl::collateral::CollateralClient::with_default_http(dcap_qvl::PHALA_PCCS_URL)
-            .map_err(|e| fail(format!("client DCAP : {e:#}")))?
-            .fetch(&quote)
-            .await
-            .map_err(|e| fail(format!("collatéral DCAP indisponible : {e:#}")))?;
     let now = web_time::SystemTime::now()
         .duration_since(web_time::UNIX_EPOCH)
         .map_err(|_| fail("horloge locale avant 1970"))?
         .as_secs();
-    let verified = dcap_qvl::verify::verify(&quote, &collateral, now)
-        .map_err(|e| fail(format!("vérification DCAP du quote TDX échouée : {e:#}")))?;
+    // Collatéral joint par la passerelle : signé par Intel, il ne peut pas être falsifié. On
+    // exige en plus qu'il soit récent, pour qu'une passerelle ne resserve pas d'anciennes
+    // données encore valables (d'avant une révocation). Sinon, ou s'il ne passe pas, on le
+    // demande nous-mêmes à Phala.
+    let provided = evidence
+        .collateral
+        .as_ref()
+        .and_then(|c| serde_json::from_value::<dcap_qvl::QuoteCollateralV3>(c.clone()).ok())
+        .filter(|c| collateral_is_recent(c, now));
+    let checked = match provided {
+        Some(c) => dcap_qvl::verify::verify(&quote, &c, now).ok(),
+        None => None,
+    };
+    let verified = match checked {
+        Some(v) => v,
+        None => {
+            // `fetch_and_verify` lit l'heure avec `std::time`, qui plante dans le navigateur
+            // (wasm32) : on récupère le collatéral puis on vérifie avec l'heure de `web_time`.
+            let collateral =
+                dcap_qvl::collateral::CollateralClient::with_default_http(dcap_qvl::PHALA_PCCS_URL)
+                    .map_err(|e| fail(format!("client DCAP : {e:#}")))?
+                    .fetch(&quote)
+                    .await
+                    .map_err(|e| fail(format!("collatéral DCAP indisponible : {e:#}")))?;
+            dcap_qvl::verify::verify(&quote, &collateral, now)
+                .map_err(|e| fail(format!("vérification DCAP du quote TDX échouée : {e:#}")))?
+        }
+    };
 
     if verified.status != REQUIRED_TCB_STATUS {
         return Err(fail(format!(
@@ -155,6 +173,7 @@ pub async fn verify_instance(
         nras_bearer,
         &evidence.gpu_evidence,
         &hex::encode(expected),
+        evidence.nras.as_ref(),
     )
     .await?;
 
@@ -175,9 +194,63 @@ pub async fn verify_instance(
     })
 }
 
+/// Âge maximal d'un collatéral fourni par la passerelle. Intel republie les informations TCB et
+/// l'identité du QE chaque jour : un collatéral honnête a moins de 48 h.
+const PROVIDED_COLLATERAL_MAX_AGE: u64 = 48 * 3600;
+
+/// Le collatéral (informations TCB et identité du QE) a été émis il y a moins de 48 h.
+fn collateral_is_recent(c: &dcap_qvl::QuoteCollateralV3, now: u64) -> bool {
+    let issued = |json: &str, field: &str| -> Option<u64> {
+        let v: serde_json::Value = serde_json::from_str(json).ok()?;
+        rfc3339_secs(v[field].as_str().or_else(|| v["tcbInfo"][field].as_str())?)
+    };
+    [
+        issued(&c.tcb_info, "issueDate"),
+        issued(&c.qe_identity, "issueDate"),
+    ]
+    .into_iter()
+    .all(|d| {
+        d.is_some_and(|t| t <= now + 300 && now.saturating_sub(t) <= PROVIDED_COLLATERAL_MAX_AGE)
+    })
+}
+
+/// `2026-12-01T10:01:18Z` → secondes Unix (UTC). Les fractions de seconde sont ignorées.
+fn rfc3339_secs(s: &str) -> Option<u64> {
+    let b = s.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || !s.ends_with('Z') {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+    let (y, m, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
+    let (hh, mm, ss) = (n(11..13)?, n(14..16)?, n(17..19)?);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
+        return None;
+    }
+    // Jours depuis 1970 (algorithme de Howard Hinnant, calendrier grégorien).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86_400 + hh * 3600 + mm * 60 + ss).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rfc3339_dates() {
+        assert_eq!(rfc3339_secs("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(rfc3339_secs("2026-12-01T10:01:18Z"), Some(1_796_119_278));
+        assert_eq!(
+            rfc3339_secs("2024-02-29T12:00:00.123Z"),
+            Some(1_709_208_000)
+        );
+        assert_eq!(rfc3339_secs("2026-13-01T00:00:00Z"), None);
+        assert_eq!(rfc3339_secs("hier"), None);
+    }
 
     /// La liaison suit exactement le Python de référence :
     /// `hashlib.sha256((nonce + e2e_pubkey).encode()).hexdigest()`.

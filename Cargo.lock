@@ -3698,8 +3698,10 @@ version = "0.1.0"
 dependencies = [
  "alloy",
  "axum",
+ "base64 0.23.1",
  "blake2",
  "bs58",
+ "dcap-qvl",
  "futures-util",
  "getrandom 0.4.3",
  "hex",
