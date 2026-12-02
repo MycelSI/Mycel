@@ -137,22 +137,9 @@ export class TorClientOptions {
 }
 
 /**
- * Mycel: the last verified Tor directory, compressed, for the page to keep until next time
- * (`undefined` if there is none yet).
- */
-export function exportDirectory(): Uint8Array | undefined;
-
-/**
  * Get version information for display in UI
  */
 export function getVersionInfo(): any;
-
-/**
- * Mycel: a directory kept from an earlier visit. It is verified again (signatures of the Tor
- * directory authorities, dates) before use; if it no longer passes, a fresh one is fetched
- * from the bridge. Returns false if the bytes are unreadable.
- */
-export function importDirectory(bytes: Uint8Array | number[]): boolean;
 
 /**
  * Initialize the WASM module
@@ -189,9 +176,7 @@ export interface InitOutput {
     readonly __wbg_jshttpresponse_free: (a: number, b: number) => void;
     readonly __wbg_torclient_free: (a: number, b: number) => void;
     readonly __wbg_torclientoptions_free: (a: number, b: number) => void;
-    readonly exportDirectory: () => [number, number];
     readonly getVersionInfo: () => any;
-    readonly importDirectory: (a: number, b: number) => number;
     readonly init: () => [number, number];
     readonly jscircuitstatus_creating_circuits: (a: number) => number;
     readonly jscircuitstatus_failed_circuits: (a: number) => number;
@@ -244,9 +229,9 @@ export interface InitOutput {
     readonly wasm_bindgen_b5c4bc6febee3560___convert__closures_____invoke___js_sys_18692476d2f3c2b9___Function_fn_wasm_bindgen_b5c4bc6febee3560___JsValue_____wasm_bindgen_b5c4bc6febee3560___sys__Undefined___js_sys_18692476d2f3c2b9___Function_fn_wasm_bindgen_b5c4bc6febee3560___JsValue_____wasm_bindgen_b5c4bc6febee3560___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
     readonly wasm_bindgen_b5c4bc6febee3560___convert__closures_____invoke___wasm_bindgen_b5c4bc6febee3560___JsValue__core_d941ad8722425d2e___result__Result_____wasm_bindgen_b5c4bc6febee3560___JsError___true_: (a: number, b: number, c: any) => [number, number];
     readonly wasm_bindgen_b5c4bc6febee3560___convert__closures_____invoke___web_sys_b21a377b6553a537___features__gen_CloseEvent__CloseEvent______true_: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen_b5c4bc6febee3560___convert__closures_____invoke___web_sys_b21a377b6553a537___features__gen_CloseEvent__CloseEvent______true__53: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen_b5c4bc6febee3560___convert__closures_____invoke___web_sys_b21a377b6553a537___features__gen_CloseEvent__CloseEvent______true__54: (a: number, b: number, c: any) => void;
     readonly wasm_bindgen_b5c4bc6febee3560___convert__closures_____invoke___web_sys_b21a377b6553a537___features__gen_CloseEvent__CloseEvent______true__55: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen_b5c4bc6febee3560___convert__closures_____invoke___web_sys_b21a377b6553a537___features__gen_CloseEvent__CloseEvent______true__56: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen_b5c4bc6febee3560___convert__closures_____invoke___web_sys_b21a377b6553a537___features__gen_CloseEvent__CloseEvent______true__57: (a: number, b: number, c: any) => void;
     readonly wasm_bindgen_b5c4bc6febee3560___convert__closures_____invoke_______true_: (a: number, b: number) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;

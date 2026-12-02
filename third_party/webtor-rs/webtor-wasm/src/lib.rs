@@ -87,54 +87,6 @@ thread_local! {
     static DEBUG_ENABLED: RefCell<bool> = RefCell::new(false);
 }
 
-/// Mycel: the last verified Tor directory, compressed, for the page to keep until next time
-/// (`undefined` if there is none yet).
-#[wasm_bindgen(js_name = exportDirectory)]
-pub fn export_directory() -> Option<Vec<u8>> {
-    use std::io::Write;
-    let (c, m, k) = webtor::directory::last_directory()?;
-    let mut raw = Vec::new();
-    for part in [&c, &m, &k] {
-        raw.extend_from_slice(&(part.len() as u32).to_le_bytes());
-        raw.extend_from_slice(part.as_bytes());
-    }
-    let mut out = Vec::new();
-    {
-        let mut w = brotli::CompressorWriter::new(&mut out, 1 << 16, 6, 22);
-        w.write_all(&raw).ok()?;
-    }
-    Some(out)
-}
-
-/// Mycel: a directory kept from an earlier visit. It is verified again (signatures of the Tor
-/// directory authorities, dates) before use; if it no longer passes, a fresh one is fetched
-/// from the bridge. Returns false if the bytes are unreadable.
-#[wasm_bindgen(js_name = importDirectory)]
-pub fn import_directory(bytes: Vec<u8>) -> bool {
-    use std::io::Read;
-    let mut raw = Vec::new();
-    if brotli::Decompressor::new(&bytes[..], 4096).read_to_end(&mut raw).is_err() {
-        return false;
-    }
-    let mut parts = Vec::new();
-    let mut at = 0usize;
-    for _ in 0..3 {
-        let Some(len) = raw.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize) else {
-            return false;
-        };
-        let Some(text) = raw.get(at + 4..at + 4 + len).and_then(|b| String::from_utf8(b.to_vec()).ok()) else {
-            return false;
-        };
-        parts.push(text);
-        at += 4 + len;
-    }
-    let k = parts.pop().unwrap_or_default();
-    let m = parts.pop().unwrap_or_default();
-    let c = parts.pop().unwrap_or_default();
-    webtor::directory::set_preloaded_directory((c, m, k));
-    true
-}
-
 /// Mycel: base URL of the consensus files (`consensus.txt.br`, `microdescriptors.txt.br`,
 /// `authority-certs.txt.br`). They are verified against the Tor directory authorities, so
 /// whoever serves them cannot choose our relays.
