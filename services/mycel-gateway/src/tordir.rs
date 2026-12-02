@@ -143,6 +143,8 @@ fn split_microdescs(text: &str) -> Vec<(String, String)> {
 /// Âge maximal d'une carte enregistrée reprise au démarrage (le navigateur refuse un consensus
 /// plus de 6 h après sa fin de validité, qui suit sa publication de 3 h).
 const SAVED_MAX_AGE: Duration = Duration::from_secs(6 * 3600);
+/// Les certificats des autorités valent des mois : ils ne sont re-téléchargés que rarement.
+const CERTS_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
 const NAMES: [&str; 3] = [
     "consensus.txt.br",
     "microdescriptors.txt.br",
@@ -152,7 +154,7 @@ const NAMES: [&str; 3] = [
 /// Reprend la dernière carte enregistrée : servie tout de suite après un redémarrage, au lieu
 /// de quelques minutes d'attente (l'application ne pouvait pas ouvrir Tor pendant ce temps).
 fn load_saved(store: &std::path::Path) -> Option<Files> {
-    let read = |name: &str| -> Option<Bytes> {
+    let read = |name: &str, max_age: Duration| -> Option<Bytes> {
         let path = store.join(name);
         let age = std::fs::metadata(&path)
             .ok()?
@@ -160,12 +162,12 @@ fn load_saved(store: &std::path::Path) -> Option<Files> {
             .ok()?
             .elapsed()
             .ok()?;
-        (age < SAVED_MAX_AGE).then(|| std::fs::read(&path).ok().map(Bytes::from))?
+        (age < max_age).then(|| std::fs::read(&path).ok().map(Bytes::from))?
     };
     Some(Files {
-        consensus: Some(read(NAMES[0])?),
-        microdescriptors: Some(read(NAMES[1])?),
-        certs: Some(read(NAMES[2])?),
+        consensus: Some(read(NAMES[0], SAVED_MAX_AGE)?),
+        microdescriptors: Some(read(NAMES[1], SAVED_MAX_AGE)?),
+        certs: Some(read(NAMES[2], CERTS_MAX_AGE)?),
     })
 }
 

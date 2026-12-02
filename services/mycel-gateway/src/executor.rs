@@ -668,9 +668,18 @@ impl Executor {
             // Pas assez d'USDC sur Ethereum : on ramène de l'USDG, au prochain tour on convertit.
             let usdg = self.stable_balance(Method::RobinhoodUsdg).await?;
             let missing = batch - nano(usdc);
-            let bridge = missing.min(nano(usdg));
+            // 2 % de plus que le manque : le pont garde jusqu'à 1 % de frais, sinon il resterait
+            // un écart trop petit pour être ponté et la conversion n'aurait jamais lieu.
+            let bridge = (missing.saturating_mul(102) / 100).min(nano(usdg));
             if bridge >= URGENT_MIN_USD * NANO {
                 return self.bridge_usdg(bridge).await;
+            }
+            // Écart de la taille des frais : on convertit l'USDC disponible.
+            if nano(usdc) >= URGENT_MIN_USD * NANO {
+                return self
+                    .convert_to_tao(nano(usdc), MAX_CONVERSION_BPS)
+                    .await
+                    .map(|_| ());
             }
             return Err(format!(
                 "pas assez de fonds pour convertir {} (USDC {}, USDG {})",

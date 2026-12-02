@@ -595,7 +595,9 @@ impl Ledger {
         if current >= FREE_GRANT {
             return Err(FreeError::NotNeeded);
         }
-        let grant = FREE_GRANT - current;
+        // Un compte en négatif (dernier morceau au-delà de l'estimation) reçoit l'essai, pas
+        // l'effacement de sa dette : sinon un seul compte vidait le budget quotidien commun.
+        let grant = FREE_GRANT - current.max(0);
         let mut db = self.db.lock().map_err(|_| FreeError::Internal)?;
         let tx = db.transaction().map_err(|_| FreeError::Internal)?;
         let last: Option<i64> = tx
@@ -622,7 +624,7 @@ impl Ledger {
         if today + grant > FREE_DAILY_CAP {
             return Err(FreeError::Exhausted);
         }
-        let balance = current + grant;
+        let balance = current.max(0) + grant;
         (|| -> rusqlite::Result<()> {
             tx.execute(
                 "INSERT INTO accounts (id, balance) VALUES (?1, ?2)
@@ -638,6 +640,14 @@ impl Ledger {
                 "INSERT INTO counters (name, value) VALUES (?1, ?2)
                  ON CONFLICT(name) DO UPDATE SET value = value + excluded.value",
                 params![day_key, grant],
+            )?;
+            // Comme pour un dépôt : la moitié est à convertir pour payer Chutes (sinon le coût
+            // des réponses gratuites partait en marge et le solde Chutes baissait sans rien
+            // de prévu pour le remplir).
+            tx.execute(
+                "INSERT INTO counters (name, value) VALUES (?1, ?2)
+                 ON CONFLICT(name) DO UPDATE SET value = value + excluded.value",
+                params![TO_CONVERT, grant / 2],
             )?;
             // Les vieux compteurs du jour ne servent plus.
             tx.execute(
@@ -788,6 +798,18 @@ impl Ledger {
             |r| r.get(0),
         )?;
         if mine >= MAX_OPEN_QUOTES_PER_ACCOUNT || open >= MAX_OPEN_INVOICES {
+            return Ok(false);
+        }
+        // Une adresse de dépôt (sel + moyen) n'est surveillée que par un seul devis à la fois :
+        // deux devis sur la même adresse verraient le même versement et le crédit serait
+        // doublé (recharge automatique dont le sel n'a pas pu être relu après un échec).
+        let same_address: bool = tx
+            .prepare(
+                "SELECT 1 FROM invoices WHERE salt = ?1 AND method = ?2
+                 AND ((status = 0 AND expires_at >= ?3) OR status = 2)",
+            )?
+            .exists(params![salt.as_slice(), method, now])?;
+        if same_address {
             return Ok(false);
         }
         // Un compte pas encore créé ne coûte rien à inventer : ces devis ont leur propre
@@ -1472,6 +1494,35 @@ fn poisoned() -> rusqlite::Error {
 mod tests {
     use super::*;
 
+    /// Un sel distinct par devis, comme en vrai (chaque devis tire le sien au hasard).
+    fn salt_for(invoice: &[u8; 16]) -> [u8; 32] {
+        let mut salt = [0u8; 32];
+        salt[..16].copy_from_slice(invoice);
+        salt
+    }
+
+    #[test]
+    fn one_open_quote_per_deposit_address() {
+        let l = Ledger::in_memory();
+        let id = account_id("jeton");
+        let exp = crate::invoices::unix_now() + 900;
+        let salt = [5u8; 32];
+        assert!(
+            l.create_invoice(&[1; 16], &salt, "ethereum:usdc", &id, 1, 1, 0, exp)
+                .unwrap()
+        );
+        // Même adresse (même sel, même moyen) encore surveillée : refusé.
+        assert!(
+            !l.create_invoice(&[2; 16], &salt, "ethereum:usdc", &id, 1, 1, 0, exp)
+                .unwrap()
+        );
+        // Autre moyen de paiement : autre adresse, accepté.
+        assert!(
+            l.create_invoice(&[3; 16], &salt, "robinhood:usdg", &id, 1, 1, 0, exp)
+                .unwrap()
+        );
+    }
+
     #[test]
     fn prices_follow_chutes_with_multiplier() {
         // Kimi K2.6 : 0,39 / 1,80 $ par million → ×2.
@@ -1618,10 +1669,28 @@ mod tests {
     fn grace_can_be_ended_early_for_expired_quotes() {
         let l = Ledger::in_memory();
         let id = account_id("jeton");
-        l.create_invoice(&[1; 16], &[0; 32], "ethereum:usdc", &id, 1, NANO, 0, 100)
-            .unwrap();
-        l.create_invoice(&[2; 16], &[0; 32], "ethereum:usdc", &id, 1, NANO, 0, 900)
-            .unwrap();
+        l.create_invoice(
+            &[1; 16],
+            &salt_for(&[1; 16]),
+            "ethereum:usdc",
+            &id,
+            1,
+            NANO,
+            0,
+            100,
+        )
+        .unwrap();
+        l.create_invoice(
+            &[2; 16],
+            &salt_for(&[2; 16]),
+            "ethereum:usdc",
+            &id,
+            1,
+            NANO,
+            0,
+            900,
+        )
+        .unwrap();
         l.credit_invoice(&[1; 16], NANO).unwrap();
         l.credit_invoice(&[2; 16], NANO).unwrap();
         // Seul le devis expiré (100 < 500) sort du délai de grâce.
@@ -1649,25 +1718,52 @@ mod tests {
         for i in 0..MAX_OPEN_QUOTES_PER_ACCOUNT {
             let inv = [i as u8; 16];
             assert!(
-                l.create_invoice(&inv, &[0; 32], "ethereum:usdc", &id, 1, 1, 0, exp)
+                l.create_invoice(&inv, &salt_for(&inv), "ethereum:usdc", &id, 1, 1, 0, exp)
                     .unwrap()
             );
         }
         assert!(
-            !l.create_invoice(&[9; 16], &[0; 32], "ethereum:usdc", &id, 1, 1, 0, exp)
-                .unwrap()
+            !l.create_invoice(
+                &[9; 16],
+                &salt_for(&[9; 16]),
+                "ethereum:usdc",
+                &id,
+                1,
+                1,
+                0,
+                exp
+            )
+            .unwrap()
         );
         // Un autre compte n'est pas gêné.
         let other = account_id("autre");
         assert!(
-            l.create_invoice(&[8; 16], &[0; 32], "ethereum:usdc", &other, 1, 1, 0, exp)
-                .unwrap()
+            l.create_invoice(
+                &[8; 16],
+                &salt_for(&[8; 16]),
+                "ethereum:usdc",
+                &other,
+                1,
+                1,
+                0,
+                exp
+            )
+            .unwrap()
         );
         // Un devis payé ne compte plus.
         l.credit_invoice(&[0; 16], NANO).unwrap();
         assert!(
-            l.create_invoice(&[7; 16], &[0; 32], "ethereum:usdc", &id, 1, 1, 0, exp)
-                .unwrap()
+            l.create_invoice(
+                &[7; 16],
+                &salt_for(&[7; 16]),
+                "ethereum:usdc",
+                &id,
+                1,
+                1,
+                0,
+                exp
+            )
+            .unwrap()
         );
     }
 
@@ -1856,22 +1952,40 @@ mod tests {
             inv[..8].copy_from_slice(&i.to_le_bytes());
             let who = account_id(&format!("inconnu-{i}"));
             assert!(
-                l.create_invoice(&inv, &[0; 32], "ethereum:usdc", &who, 1, 1, 0, exp)
+                l.create_invoice(&inv, &salt_for(&inv), "ethereum:usdc", &who, 1, 1, 0, exp)
                     .unwrap()
             );
         }
         // Plafond des nouveaux atteint…
         let who = account_id("encore-un-inconnu");
         assert!(
-            !l.create_invoice(&[0xee; 16], &[0; 32], "ethereum:usdc", &who, 1, 1, 0, exp)
-                .unwrap()
+            !l.create_invoice(
+                &[0xee; 16],
+                &salt_for(&[0xee; 16]),
+                "ethereum:usdc",
+                &who,
+                1,
+                1,
+                0,
+                exp
+            )
+            .unwrap()
         );
         // …mais un compte existant dépose toujours.
         let known = account_id("client-existant");
         l.credit(&known, NANO).unwrap();
         assert!(
-            l.create_invoice(&[0xff; 16], &[0; 32], "ethereum:usdc", &known, 1, 1, 0, exp)
-                .unwrap()
+            l.create_invoice(
+                &[0xff; 16],
+                &salt_for(&[0xff; 16]),
+                "ethereum:usdc",
+                &known,
+                1,
+                1,
+                0,
+                exp
+            )
+            .unwrap()
         );
     }
 

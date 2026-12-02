@@ -833,7 +833,9 @@ async fn credit_issue(
     headers: HeaderMap,
     Json(req): Json<IssueRequest>,
 ) -> Result<Response, ApiError> {
-    let account = authorize(&state, &headers)?;
+    // Le titulaire seulement : avec une clé d'API, on pourrait vider tout le compte en crédits
+    // anonymes intraçables (comme la gestion des clés et la suppression du compte).
+    let account = authorize_owner(&state, &headers)?;
     let request_id: [u8; 16] = hex::decode(&req.request_id)
         .ok()
         .and_then(|v| v.try_into().ok())
@@ -1596,13 +1598,18 @@ async fn e2e_instances(
         })
     };
 
-    let mut pools = state.pools.lock().await;
+    // Le verrou des stocks n'est jamais gardé pendant un appel à Chutes : il est commun à tous
+    // les modèles, et une réponse lente bloquerait tout le monde.
     let mut tries = 0;
     loop {
-        let usable = pools.get(&chute_id).is_some_and(NoncePool::usable);
-        let ok = pools
-            .get(&chute_id)
-            .is_some_and(|p| p.usable() && covered(p));
+        let (usable, ok) = {
+            let pools = state.pools.lock().await;
+            let pool = pools.get(&chute_id);
+            (
+                pool.is_some_and(NoncePool::usable),
+                pool.is_some_and(|p| p.usable() && covered(p)),
+            )
+        };
         if ok || (usable && tries > PROVEN_POOL_TRIES) {
             break;
         }
@@ -1616,7 +1623,7 @@ async fn e2e_instances(
         match fetch_pool(&state, &chute_id).await? {
             // Un stock qui couvre mieux remplace l'actuel ; sinon on garde celui qu'on a.
             Ok(pool) if covered(&pool) || !usable => {
-                pools.insert(chute_id.clone(), pool);
+                state.pools.lock().await.insert(chute_id.clone(), pool);
             }
             Ok(_) => {}
             Err(resp) if !usable => return passthrough(resp).await,
@@ -1626,6 +1633,7 @@ async fn e2e_instances(
             break;
         }
     }
+    let mut pools = state.pools.lock().await;
     let Some(pool) = pools.get_mut(&chute_id).filter(|p| p.usable()) else {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,

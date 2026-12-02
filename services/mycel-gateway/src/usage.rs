@@ -148,8 +148,13 @@ impl Meter {
     pub fn reconcile(&self, chute_id: &str, hour: u64, real: HourAgg) -> Option<Report> {
         let key = (chute_id.to_string(), hour);
         let ours = self.hourly.lock().ok()?.get(&key).copied()?;
-        if !self.reconciled.lock().ok()?.insert(key) {
-            return None;
+        {
+            let mut done = self.reconciled.lock().ok()?;
+            if !done.insert(key) {
+                return None;
+            }
+            // Les heures sorties de `hourly` ne seront plus rapprochées : inutile de s'en souvenir.
+            done.retain(|(_, hr)| hr + HOURLY_RETENTION >= hour);
         }
         let mut factors = self.input_factor.lock().ok()?;
         let factor = factors.entry(chute_id.to_string()).or_insert(1.0);
