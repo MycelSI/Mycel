@@ -60,10 +60,17 @@ impl TorClient {
 
         // Load cached consensus to populate relay manager
         // This is essential for WASM where we need relays before we can fetch fresh consensus
-        info!("Loading cached consensus...");
-        if let Err(e) = directory_manager.load_cached_consensus().await {
-            error!("Failed to load cached consensus: {}", e);
-            return Err(e);
+        // Mycel: with a consensus URL, the directory comes from there (fast); without one, it is
+        // fetched from the bridge once the channel is open (no server sees the user's address).
+        if !crate::directory::consensus_url_is_set() {
+            // Mycel: a directory the page kept from an earlier visit (verified again).
+            directory_manager.load_preloaded().await;
+        } else {
+            info!("Loading cached consensus...");
+            if let Err(e) = directory_manager.load_cached_consensus().await {
+                error!("Failed to load cached consensus: {}", e);
+                return Err(e);
+            }
         }
 
         let circuit_manager = Arc::new(RwLock::new(CircuitManager::new(
@@ -412,7 +419,12 @@ impl TorClient {
 
     /// Establish the Tor channel (called during construction if requested)
     async fn establish_channel(&self) -> Result<()> {
-        let timeout = self.options.connection_timeout_duration();
+        let mut timeout = self.options.connection_timeout_duration();
+        // Mycel: fetching the directory from the bridge (a few MB) needs more than the bare
+        // connection timeout.
+        if self.directory_manager.relay_manager.read().await.relays.is_empty() {
+            timeout = timeout.max(std::time::Duration::from_secs(120));
+        }
         with_timeout_and_cancellation(
             timeout,
             "establish_channel",
@@ -546,9 +558,17 @@ impl TorClient {
         };
 
         // Store the channel to keep it alive
-        *self.channel.write().await = Some(chan);
+        *self.channel.write().await = Some(chan.clone());
 
         self.log("Channel established", LogType::Success);
+
+        // Mycel: no directory yet (no consensus URL): fetch it from the bridge, verified.
+        if self.directory_manager.relay_manager.read().await.relays.is_empty() {
+            self.log("Fetching the Tor directory from the bridge...", LogType::Info);
+            self.directory_manager
+                .fetch_and_process_consensus(chan)
+                .await?;
+        }
 
         // Now create the actual circuit through the Tor network
         self.log("Creating circuit through Tor network...", LogType::Info);

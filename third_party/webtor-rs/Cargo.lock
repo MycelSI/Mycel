@@ -4784,6 +4784,7 @@ name = "webtor-wasm"
 version = "0.5.7"
 dependencies = [
  "anyhow",
+ "brotli",
  "console_error_panic_hook",
  "futures",
  "getrandom 0.2.16",

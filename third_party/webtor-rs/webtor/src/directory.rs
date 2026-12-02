@@ -16,12 +16,38 @@ use tor_netdoc::doc::netstatus::{MdConsensus, RelayWeight};
 use tor_netdoc::AllowAnnotations;
 use tor_proto::channel::Channel;
 use tor_proto::client::circuit::TimeoutEstimator;
-use tracing::{debug, error, info, warn};
+use tracing::{error, info, warn};
 
 /// Where the consensus files are served (Mycel: set by the page with `setConsensusUrl`).
 /// Whoever serves them cannot cheat: the consensus must carry valid signatures from a majority
 /// of the Tor directory authorities, and every microdescriptor must match a digest listed in it.
 static CONSENSUS_BASE_URL: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+/// Mycel: a directory as raw texts (consensus, microdescriptors, authority certificates).
+pub type DirectoryTexts = (String, String, String);
+
+/// Mycel: the last directory that passed verification (the page may keep it for next time),
+/// and one handed over by the page (verified again before use).
+static LAST_DIRECTORY: std::sync::RwLock<Option<DirectoryTexts>> = std::sync::RwLock::new(None);
+static PRELOADED: std::sync::RwLock<Option<DirectoryTexts>> = std::sync::RwLock::new(None);
+
+/// Mycel: the last verified directory, if any.
+pub fn last_directory() -> Option<DirectoryTexts> {
+    LAST_DIRECTORY.read().ok().and_then(|d| d.clone())
+}
+
+/// Mycel: a directory kept by the page from an earlier visit, to try before the bridge.
+pub fn set_preloaded_directory(texts: DirectoryTexts) {
+    if let Ok(mut p) = PRELOADED.write() {
+        *p = Some(texts);
+    }
+}
+
+/// Mycel: whether a consensus URL is configured. Without one, the directory is fetched from the
+/// bridge itself, over the Tor channel: no server learns the user's address.
+pub fn consensus_url_is_set() -> bool {
+    CONSENSUS_BASE_URL.read().map(|u| u.is_some()).unwrap_or(false)
+}
 
 /// Sets the base URL of `consensus.txt.br`, `microdescriptors.txt.br` and
 /// `authority-certs.txt.br`.
@@ -214,14 +240,20 @@ impl DirectoryManager {
     pub async fn fetch_and_process_consensus(&self, channel: Arc<Channel>) -> Result<()> {
         let consensus_body = self.fetch_consensus_body(channel.clone()).await?;
         let certs_body = self
-            .fetch_dir_document(channel.clone(), "/tor/keys/all")
+            .fetch_dir_document(channel.clone(), "/tor/keys/all.z")
             .await?;
 
         info!("Parsing full consensus");
         // Mycel: verified like the cached one (upstream only checked the dates).
         let consensus = validate_consensus(&consensus_body, &certs_body)?;
 
-        let digests: Vec<[u8; 32]> = consensus.relays().iter().map(|r| *r.md_digest()).collect();
+        // Only the relays we may use (Fast): the others are never chosen.
+        let digests: Vec<[u8; 32]> = consensus
+            .relays()
+            .iter()
+            .filter(|r| r.is_flagged_fast())
+            .map(|r| *r.md_digest())
+            .collect();
         info!("Got {} microdescriptor digests", digests.len());
 
         let microdescs_body = self.fetch_microdescriptors_body(channel, &digests).await?;
@@ -234,11 +266,40 @@ impl DirectoryManager {
         let count = relays.len();
         self.relay_manager.write().await.update_relays(relays);
         info!("Updated RelayManager with {} relays", count);
+        if let Ok(mut last) = LAST_DIRECTORY.write() {
+            *last = Some((consensus_body, microdescs_body, certs_body));
+        }
         Ok(())
     }
 
+    /// Mycel: uses the directory handed over by the page, if it still verifies (signatures,
+    /// dates, coverage). Returns false when there is none or it is no longer valid.
+    pub async fn load_preloaded(&self) -> bool {
+        let Some((consensus_body, microdescs_body, certs_body)) =
+            PRELOADED.write().ok().and_then(|mut p| p.take())
+        else {
+            return false;
+        };
+        let relays = match validate_consensus(&consensus_body, &certs_body)
+            .and_then(|c| relays_from_consensus(&c, &microdescs_body))
+        {
+            Ok(r) => r,
+            Err(e) => {
+                warn!("Saved Tor directory not usable, fetching a fresh one: {}", e);
+                return false;
+            }
+        };
+        let count = relays.len();
+        self.relay_manager.write().await.update_relays(relays);
+        info!("Loaded {} relays from the saved directory", count);
+        if let Ok(mut last) = LAST_DIRECTORY.write() {
+            *last = Some((consensus_body, microdescs_body, certs_body));
+        }
+        true
+    }
+
     async fn fetch_consensus_body(&self, channel: Arc<Channel>) -> Result<String> {
-        self.fetch_dir_document(channel, "/tor/status-vote/current/consensus-microdesc")
+        self.fetch_dir_document(channel, "/tor/status-vote/current/consensus-microdesc.z")
             .await
     }
 
@@ -317,80 +378,56 @@ impl DirectoryManager {
             .map(|i| i + 4)
             .unwrap_or(0);
 
-        let body = &response[body_start..];
-        Ok(String::from_utf8_lossy(body).to_string())
+        dir_body(&response[body_start..], path.ends_with(".z"))
     }
 
+    /// Mycel: microdescriptors from the bridge, compressed, over one directory circuit with one
+    /// request at a time (measured 2026-12-02: two circuits, several streams on one circuit, or
+    /// requests of more than 256 digests all made the Snowflake bridge drop the circuit).
     async fn fetch_microdescriptors_body(
         &self,
         channel: Arc<Channel>,
         digests: &[[u8; 32]],
     ) -> Result<String> {
+        use base64::Engine;
         const CHUNK_SIZE: usize = 256;
-        const MAX_PARALLEL_CHUNKS: usize = 3;
+        const CIRCUITS: usize = 1;
 
+        let paths: Vec<String> = digests
+            .chunks(CHUNK_SIZE)
+            .map(|chunk| {
+                let ids: Vec<String> = chunk
+                    .iter()
+                    .map(|d| base64::engine::general_purpose::STANDARD_NO_PAD.encode(d))
+                    .collect();
+                // Directory servers want base64 digests (upstream sent hex); compressed reply.
+                format!("/tor/micro/d/{}.z", ids.join("-"))
+            })
+            .collect();
         info!(
-            "Fetching {} microdescriptors in chunks of {} (max {} parallel)...",
+            "Fetching {} microdescriptors from the bridge ({} requests, {} circuits)...",
             digests.len(),
-            CHUNK_SIZE,
-            MAX_PARALLEL_CHUNKS
+            paths.len(),
+            CIRCUITS
         );
-
-        let chunks: Vec<&[[u8; 32]]> = digests.chunks(CHUNK_SIZE).collect();
-        let total_chunks = chunks.len();
-        let mut all_results = Vec::new();
-
-        // Process chunks in batches of MAX_PARALLEL_CHUNKS
-        for (batch_idx, batch) in chunks.chunks(MAX_PARALLEL_CHUNKS).enumerate() {
-            let batch_start = batch_idx * MAX_PARALLEL_CHUNKS;
-            info!(
-                "Fetching chunk batch {}/{} (chunks {}-{})",
-                batch_idx + 1,
-                (total_chunks + MAX_PARALLEL_CHUNKS - 1) / MAX_PARALLEL_CHUNKS,
-                batch_start + 1,
-                (batch_start + batch.len()).min(total_chunks)
-            );
-
-            let futures: Vec<_> = batch
-                .iter()
-                .enumerate()
-                .map(|(i, chunk)| {
-                    let chunk_idx = batch_start + i;
-                    self.fetch_microdescriptors_chunk(
-                        channel.clone(),
-                        chunk,
-                        chunk_idx,
-                        total_chunks,
-                    )
-                })
-                .collect();
-
-            let results = futures::future::try_join_all(futures).await?;
-            all_results.extend(results);
+        let mut shares: Vec<Vec<String>> = vec![Vec::new(); CIRCUITS];
+        for (i, path) in paths.into_iter().enumerate() {
+            shares[i % CIRCUITS].push(path);
         }
-
-        let combined = all_results.join("");
-        info!(
-            "Fetched all microdescriptors: {} bytes total",
-            combined.len()
-        );
+        let bodies = futures::future::try_join_all(
+            shares
+                .into_iter()
+                .map(|share| Self::fetch_dir_paths(channel.clone(), share)),
+        )
+        .await?;
+        let combined: String = bodies.concat();
+        info!("Fetched all microdescriptors: {} bytes total", combined.len());
         Ok(combined)
     }
 
-    async fn fetch_microdescriptors_chunk(
-        &self,
-        channel: Arc<Channel>,
-        digests: &[[u8; 32]],
-        chunk_idx: usize,
-        total_chunks: usize,
-    ) -> Result<String> {
-        debug!(
-            "Fetching chunk {}/{} with {} digests",
-            chunk_idx + 1,
-            total_chunks,
-            digests.len()
-        );
-
+    /// Mycel: fetches compressed directory documents one after the other over one new
+    /// directory circuit to the bridge.
+    async fn fetch_dir_paths(channel: Arc<Channel>, paths: Vec<String>) -> Result<String> {
         let (pending_tunnel, reactor) = channel
             .new_tunnel(
                 Arc::new(crate::circuit::SimpleTimeoutEstimator) as Arc<dyn TimeoutEstimator>
@@ -399,75 +436,69 @@ impl DirectoryManager {
             .map_err(|e| {
                 TorError::Internal(format!("Failed to create pending tunnel for dir: {}", e))
             })?;
-
         #[cfg(target_arch = "wasm32")]
         wasm_bindgen_futures::spawn_local(async move {
             if let Err(e) = reactor.run().await {
                 error!("Dir circuit reactor finished with error: {}", e);
             }
         });
-
         #[cfg(not(target_arch = "wasm32"))]
         tokio::spawn(async move {
             if let Err(e) = reactor.run().await {
                 error!("Dir circuit reactor finished with error: {}", e);
             }
         });
-
         let params = crate::circuit::make_circ_params()?;
-        let tunnel = pending_tunnel
-            .create_firsthop_fast(params)
-            .await
-            .map_err(|e| TorError::Internal(format!("Failed to create dir circuit: {}", e)))?;
-
-        let tunnel_arc = Arc::new(tunnel);
-        let mut stream = tunnel_arc
-            .begin_dir_stream()
-            .await
-            .map_err(|e| TorError::Internal(format!("Failed to begin dir stream: {}", e)))?;
-
-        let digests_str: Vec<String> = digests.iter().map(|d| hex::encode_upper(d)).collect();
-        let path = format!("/tor/micro/d/{}", digests_str.join("-"));
-
-        let request = format!(
-            "GET {} HTTP/1.0\r\n\
-             Host: directory\r\n\
-             Connection: close\r\n\
-             \r\n",
-            path
+        let tunnel = Arc::new(
+            pending_tunnel
+                .create_firsthop_fast(params)
+                .await
+                .map_err(|e| TorError::Internal(format!("Failed to create dir circuit: {}", e)))?,
         );
 
-        stream
-            .write_all(request.as_bytes())
-            .await
-            .map_err(|e| TorError::Network(format!("Failed to write dir request: {}", e)))?;
-        stream
-            .flush()
-            .await
-            .map_err(|e| TorError::Network(format!("Failed to flush dir request: {}", e)))?;
-
-        let mut response = Vec::new();
-        stream
-            .read_to_end(&mut response)
-            .await
-            .map_err(|e| TorError::Network(format!("Failed to read dir response: {}", e)))?;
-
-        debug!(
-            "Chunk {}/{}: received {} bytes",
-            chunk_idx + 1,
-            total_chunks,
-            response.len()
-        );
-
-        let body_start = response
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .map(|i| i + 4)
-            .unwrap_or(0);
-
-        let body = &response[body_start..];
-        Ok(String::from_utf8_lossy(body).to_string())
+        let mut combined = String::new();
+        for path in paths {
+            let mut stream = tunnel
+                .clone()
+                .begin_dir_stream()
+                .await
+                .map_err(|e| TorError::Internal(format!("Failed to begin dir stream: {}", e)))?;
+            let request =
+                format!("GET {path} HTTP/1.0\r\nHost: directory\r\nConnection: close\r\n\r\n");
+            stream
+                .write_all(request.as_bytes())
+                .await
+                .map_err(|e| TorError::Network(format!("Failed to write dir request: {}", e)))?;
+            stream
+                .flush()
+                .await
+                .map_err(|e| TorError::Network(format!("Failed to flush dir request: {}", e)))?;
+            let mut response = Vec::new();
+            stream
+                .read_to_end(&mut response)
+                .await
+                .map_err(|e| TorError::Network(format!("Failed to read dir response: {}", e)))?;
+            let start = response
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map(|i| i + 4)
+                .unwrap_or(0);
+            combined.push_str(&dir_body(&response[start..], true)?);
+        }
+        Ok(combined)
     }
+}
+
+/// Mycel: body of a directory reply, inflated when requested compressed (`.z`, zlib).
+fn dir_body(body: &[u8], compressed: bool) -> Result<String> {
+    if !compressed {
+        return Ok(String::from_utf8_lossy(body).to_string());
+    }
+    let mut out = Vec::new();
+    flate2::read::ZlibDecoder::new(body)
+        .read_to_end(&mut out)
+        .map_err(|e| TorError::ConsensusFetch(format!("Unreadable directory reply: {}", e)))?;
+    Ok(String::from_utf8_lossy(&out).to_string())
 }
 
 /// Decompress brotli-compressed data

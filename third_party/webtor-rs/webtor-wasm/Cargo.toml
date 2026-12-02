@@ -31,6 +31,9 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["r
 # Use gloo-console or simple wrapper for console_log!
 gloo-console = "0.3"
 
+# Mycel: compressed export of the verified Tor directory
+brotli = "7.0"
+
 # Error handling
 anyhow = { workspace = true }
 thiserror = { workspace = true }

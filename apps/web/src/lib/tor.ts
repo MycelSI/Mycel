@@ -1,7 +1,8 @@
 // Tor dans la page (webtor, third_party/webtor-rs, corrigé par Mycel) : connexion au réseau Tor
 // par un pont Snowflake du Tor Project, circuit à trois relais tirés par le navigateur, TLS
-// jusqu'à la passerelle Mycel. La carte du réseau est servie par Mycel (/mycel/tor) mais vérifiée
-// ici : signée par les autorités Tor, sinon refusée.
+// jusqu'à la passerelle Mycel. La carte du réseau vient du pont lui-même, par Tor : aucun serveur
+// de Mycel n'intervient (il verrait l'adresse IP). Elle est vérifiée ici (signée par les autorités
+// Tor) et gardée dans le navigateur pour les visites suivantes, puis revérifiée à chaque fois.
 import { setNetState } from './network'
 
 type Client = {
@@ -17,8 +18,9 @@ type Client = {
 }
 
 const SNOWFLAKE = 'wss://snowflake.torproject.net/'
-/** Ouverture du réseau Tor : au-delà, on le dit (en pratique : 3 à 10 s). */
-const OPEN_TIMEOUT = 60_000
+/** Ouverture du réseau Tor : au-delà, on le dit (en pratique : quelques secondes avec la carte
+ *  gardée, une vingtaine à la première visite, le temps de la télécharger par le pont). */
+const OPEN_TIMEOUT = 150_000
 /** Délai pour recevoir le début d'une réponse. */
 const HEAD_TIMEOUT = 60_000
 
@@ -54,24 +56,31 @@ function loadWebtor() {
     await tor.default({ module_or_path: wasm.default })
     // Gestionnaire de panique, journaux limités aux avertissements, aléa vérifié.
     tor.init()
-    tor.setConsensusUrl(`${location.origin}/mycel/tor`)
     return tor
   })()
   webtorReady.catch(() => (webtorReady = null))
   return webtorReady
 }
 
-/** Attend que Mycel serve la carte du réseau Tor (après une mise à jour du serveur, il lui faut
- *  quelques instants pour la reprendre). */
-async function waitForDirectory() {
-  const url = `${location.origin}/mycel/tor/consensus.txt.br`
-  const until = Date.now() + 5 * 60_000
-  for (;;) {
-    const r = await fetch(url, { method: 'HEAD', cache: 'no-store' }).catch(() => null)
-    if (r?.ok) return
-    if (Date.now() > until) throw new Error('the Tor network map is not available')
-    setNetState('connecting', '', 'Mycel is preparing the Tor network map (after an update, about a minute)…')
-    await new Promise((res) => setTimeout(res, 4000))
+/** Carte du réseau Tor gardée dans le navigateur (vérifiée de nouveau à chaque chargement). */
+const DIR_CACHE = 'mycel-tor'
+const DIR_KEY = '/mycel-tor-directory'
+
+async function loadSavedDirectory(tor: typeof import('../tor/webtor_wasm.js')): Promise<boolean> {
+  try {
+    const r = await (await caches.open(DIR_CACHE)).match(DIR_KEY)
+    return r ? tor.importDirectory(new Uint8Array(await r.arrayBuffer())) : false
+  } catch {
+    return false
+  }
+}
+
+async function saveDirectory(tor: typeof import('../tor/webtor_wasm.js')) {
+  try {
+    const bytes = tor.exportDirectory()
+    if (bytes) await (await caches.open(DIR_CACHE)).put(DIR_KEY, new Response(new Blob([new Uint8Array(bytes)])))
+  } catch {
+    /* pas de cache : la carte sera retéléchargée la prochaine fois */
   }
 }
 
@@ -86,8 +95,14 @@ export function torTransport() {
         // tomber la page sur une machine qui manque de mémoire.
         await (await import('./core')).core()
         const tor = await loadWebtor()
-        await waitForDirectory()
-        setNetState('connecting', '', 'Checking the Tor network map and opening a circuit through 3 relays…')
+        const saved = await loadSavedDirectory(tor)
+        setNetState(
+          'connecting',
+          '',
+          saved
+            ? 'Checking the Tor network map and opening a circuit through 3 relays…'
+            : 'Downloading the Tor network map through Tor (first visit: up to a minute)…',
+        )
         const c = (await withTimeout(
           new tor.TorClient(new tor.TorClientOptions(SNOWFLAKE)) as unknown as Promise<Client>,
           OPEN_TIMEOUT,
@@ -96,6 +111,7 @@ export function torTransport() {
         // Le client se crée même si la connexion a échoué : on attend un vrai circuit.
         await withTimeout(c.waitForCircuit(), OPEN_TIMEOUT, 'no Tor circuit could be built')
         setNetState('ready')
+        void saveDirectory(tor)
         return c
       } catch (e) {
         // Un nouvel essai est possible (bouton « Retry »).
