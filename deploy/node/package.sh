@@ -26,5 +26,7 @@ done
 cp "$ROOT/deploy/node/install.sh" "$ROOT/deploy/node/compose.yaml" "$ROOT/deploy/node/Caddyfile" "$OUT/"
 cp "$ROOT/deploy/node/tor/Dockerfile" "$ROOT/deploy/node/tor/torrc" "$OUT/tor/"
 cp "$ROOT/deploy/node/node/Dockerfile" "$OUT/node/"
+# Fins de ligne Unix, même si le dépôt a été extrait sous Windows.
+find "$OUT" -type f ! -name 'mycel-node-*' -exec sed -i 's/\r$//' {} +
 (cd "$OUT" && sha256sum mycel-node-* > SHA256SUMS)
 echo "Kit du nœud prêt dans $OUT"
