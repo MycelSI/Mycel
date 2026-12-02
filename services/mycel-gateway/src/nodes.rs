@@ -233,6 +233,22 @@ impl Nodes {
             if mine >= MAX_NODES_PER_WALLET || all >= MAX_NODES {
                 return Err((429, "too many nodes registered".into()));
             }
+            // Les empreintes des ponts sont publiques (liste des ponts) : on ne laisse pas un
+            // autre serveur reprendre celle d'un pont qui tourne. Une autre adresse n'est
+            // acceptée que si l'ancienne ne répond plus depuis un jour (le pont a déménagé).
+            let taken: bool = db
+                .prepare(
+                    "SELECT 1 FROM nodes WHERE fingerprint = ?1 AND bridge != ?2
+                     AND COALESCE(last_ok, registered_at) >= ?3",
+                )
+                .and_then(|mut s| s.exists(params![fingerprint, req.bridge, now() - 86_400]))
+                .map_err(|_| (500, "database error".into()))?;
+            if taken {
+                return Err((
+                    409,
+                    "this Tor bridge is already registered at another address".into(),
+                ));
+            }
         }
         // Le nœud lui-même doit confirmer : même portefeuille, même pont.
         let addr = self.resolve(&host).await.map_err(|e| (422, e))?;
@@ -681,6 +697,18 @@ mod tests {
         };
         assert_eq!(nodes.register(&req).await.unwrap_err().0, 422);
         assert!(nodes.stats(&wallet).is_empty());
+        // Empreinte déjà tenue par un pont en ligne ailleurs : refusée avant toute sonde.
+        nodes
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO nodes (fingerprint, wallet, bridge, registered_at, last_ok, up)
+                 VALUES (?1, '0xvictim', 'wss://victim.example.org/tor', ?2, ?2, 1)",
+                params![fp, now()],
+            )
+            .unwrap();
+        assert_eq!(nodes.register(&req).await.unwrap_err().0, 409);
     }
 
     #[test]
