@@ -8,17 +8,113 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use tor_checkable::Timebound;
+use tor_checkable::{ExternallySigned, SelfSigned, Timebound};
+use tor_llcrypto::pk::rsa::RsaIdentity;
+use tor_netdoc::doc::authcert::AuthCert;
 use tor_netdoc::doc::microdesc::MicrodescReader;
-use tor_netdoc::doc::netstatus::MdConsensus;
+use tor_netdoc::doc::netstatus::{MdConsensus, RelayWeight};
 use tor_netdoc::AllowAnnotations;
 use tor_proto::channel::Channel;
 use tor_proto::client::circuit::TimeoutEstimator;
 use tracing::{debug, error, info, warn};
 
-/// Base URL for cached consensus files (GitHub Pages)
-#[cfg(target_arch = "wasm32")]
-const CACHED_CONSENSUS_BASE_URL: &str = "https://privacy-ethereum.github.io/webtor-rs";
+/// Where the consensus files are served (Mycel: set by the page with `setConsensusUrl`).
+/// Whoever serves them cannot cheat: the consensus must carry valid signatures from a majority
+/// of the Tor directory authorities, and every microdescriptor must match a digest listed in it.
+static CONSENSUS_BASE_URL: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+/// Sets the base URL of `consensus.txt.br`, `microdescriptors.txt.br` and
+/// `authority-certs.txt.br`.
+pub fn set_consensus_base_url(url: &str) {
+    if let Ok(mut u) = CONSENSUS_BASE_URL.write() {
+        *u = Some(url.trim_end_matches('/').to_string());
+    }
+}
+
+/// Tor directory authorities (v3 identity fingerprints), as in Arti's `tor-dircommon`.
+const AUTHORITY_V3_IDS: &[&str] = &[
+    "27102BC123E7AF1D4741AE047E160C91ADC76B21", // bastet
+    "0232AF901C31A04EE9848595AF9BB7620D4C5B2E", // dannenberg
+    "E8A9C45EDE6D711294FADF8E7951F4DE6CA56B58", // dizum
+    "70849B868D606BAECFB6128C5E3D782029AA394F", // faravahar
+    "ED03BB616EB2F60BEC80151114BB25CEF515B226", // gabelmoo
+    "23D15D965BC35114467363C165C4F724B64B4F66", // longclaw
+    "49015F787433103580E3B66A1707A00E60F2D15B", // maatuska
+    "F533C81CEF0BC0267857C99B2F471ADF249FA232", // moria1
+    "2F3DF9CA0E5D36F2685A2DA67184EB8DCB8CBA8C", // tor26
+];
+
+/// Tolerance on the consensus lifetime: clocks drift, and a consensus stays usable for a few
+/// hours after `valid-until` (Arti tolerates far more). An older one is refused: it may list
+/// relays since removed for misbehaving.
+const CONSENSUS_PRE_TOLERANCE: std::time::Duration = std::time::Duration::from_secs(3600);
+const CONSENSUS_POST_TOLERANCE: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+/// Tolerance on authority certificates, as for the consensus.
+const CERT_TOLERANCE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+/// Share of the usable relays (Fast, Running, Valid) whose microdescriptor must be present: a
+/// server that withheld most of them would choose our paths.
+const MIN_MICRODESC_COVERAGE: f64 = 0.9;
+
+fn authority_ids() -> Vec<RsaIdentity> {
+    AUTHORITY_V3_IDS
+        .iter()
+        .filter_map(|h| RsaIdentity::from_hex(h))
+        .collect()
+}
+
+/// Authority certificates that are well signed, current and belong to a known authority.
+fn verified_authority_certs(text: &str, now: std::time::SystemTime) -> Vec<AuthCert> {
+    let authorities = authority_ids();
+    let Ok(iter) = AuthCert::parse_multiple(text) else {
+        return Vec::new();
+    };
+    iter.flatten()
+        .filter_map(|unchecked| {
+            let cert = unchecked
+                .check_signature()
+                .ok()?
+                .extend_tolerance(CERT_TOLERANCE)
+                .extend_pre_tolerance(CERT_TOLERANCE)
+                .check_valid_at(&now)
+                .ok()?;
+            authorities.contains(cert.id_fingerprint()).then_some(cert)
+        })
+        .collect()
+}
+
+/// Parses a microdescriptor consensus and checks it the way Arti does: current, claimed to be
+/// signed by more than half of the known authorities, and actually signed by them.
+fn validate_consensus(consensus_text: &str, certs_text: &str) -> Result<MdConsensus> {
+    let now = system_time_now();
+    let (_, _, unchecked) = MdConsensus::parse(consensus_text)
+        .map_err(|e| TorError::serialization(format!("Failed to parse consensus: {}", e)))?;
+    let timely = unchecked
+        .extend_tolerance(CONSENSUS_POST_TOLERANCE)
+        .extend_pre_tolerance(CONSENSUS_PRE_TOLERANCE)
+        .check_valid_at(&now)
+        .map_err(|e| TorError::ConsensusFetch(format!("Consensus is not current: {}", e)))?;
+    let authorities = authority_ids();
+    let unvalidated = timely.set_n_authorities(authorities.len() as u16);
+    let refs: Vec<&RsaIdentity> = authorities.iter().collect();
+    if !unvalidated.authorities_are_correct(&refs) {
+        return Err(TorError::ConsensusFetch(
+            "Consensus is not signed by the Tor directory authorities".into(),
+        ));
+    }
+    let certs = verified_authority_certs(certs_text, now);
+    let consensus = unvalidated.check_signature(&certs).map_err(|e| {
+        TorError::ConsensusFetch(format!(
+            "Consensus signatures do not verify ({} authority certificates): {}",
+            certs.len(),
+            e
+        ))
+    })?;
+    info!(
+        "Consensus verified: signed by the Tor directory authorities ({} certificates)",
+        certs.len()
+    );
+    Ok(consensus)
+}
 
 /// Directory manager for handling network documents
 pub struct DirectoryManager {
@@ -35,9 +131,14 @@ impl DirectoryManager {
     #[cfg(target_arch = "wasm32")]
     pub async fn load_cached_consensus(&self) -> Result<()> {
         info!("Fetching cached consensus from static URL...");
+        let base = CONSENSUS_BASE_URL
+            .read()
+            .ok()
+            .and_then(|u| u.clone())
+            .ok_or_else(|| TorError::Internal("Consensus URL not set".into()))?;
 
         // Fetch brotli-compressed consensus
-        let consensus_url = format!("{}/consensus.txt.br", CACHED_CONSENSUS_BASE_URL);
+        let consensus_url = format!("{}/consensus.txt.br", base);
         let consensus_bytes = fetch_url(&consensus_url)
             .await
             .map_err(|e| TorError::Internal(format!("Failed to fetch cached consensus: {}", e)))?;
@@ -51,7 +152,7 @@ impl DirectoryManager {
         info!("Decompressed consensus: {} bytes", consensus_body.len());
 
         // Fetch brotli-compressed microdescriptors
-        let microdescs_url = format!("{}/microdescriptors.txt.br", CACHED_CONSENSUS_BASE_URL);
+        let microdescs_url = format!("{}/microdescriptors.txt.br", base);
         let microdescs_bytes = fetch_url(&microdescs_url).await.map_err(|e| {
             TorError::Internal(format!("Failed to fetch cached microdescriptors: {}", e))
         })?;
@@ -68,8 +169,17 @@ impl DirectoryManager {
             microdescs_body.len()
         );
 
-        // Parse and process
-        self.process_consensus_data(&consensus_body, &microdescs_body)
+        let certs_bytes = fetch_url(&format!("{}/authority-certs.txt.br", base))
+            .await
+            .map_err(|e| {
+                TorError::Internal(format!("Failed to fetch authority certificates: {}", e))
+            })?;
+        let certs_body = decompress_brotli(&certs_bytes).map_err(|e| {
+            TorError::Internal(format!("Failed to decompress authority certificates: {}", e))
+        })?;
+
+        // Parse, verify and process
+        self.process_consensus_data(&consensus_body, &microdescs_body, &certs_body)
             .await
     }
 
@@ -88,128 +198,30 @@ impl DirectoryManager {
         &self,
         consensus_body: &str,
         microdescs_body: &str,
+        certs_body: &str,
     ) -> Result<()> {
         info!("Parsing consensus...");
-
-        // Parse consensus - for cached data, we skip time validation since it may be stale
-        // The daily update job keeps it fresh enough for circuit building
-        let (_, _, unvalidated) = MdConsensus::parse(consensus_body)
-            .map_err(|e| TorError::serialization(format!("Failed to parse consensus: {}", e)))?;
-
-        // For cached consensus, we use dangerously_assume_timely() to skip time checks
-        // This is acceptable because:
-        // 1. The cached consensus is updated daily by GitHub Actions
-        // 2. We only use it for relay selection, not for security-critical decisions
-        // 3. Once connected, we can fetch fresh consensus through the Tor network
-        let consensus = unvalidated.dangerously_assume_timely();
-
-        let inner_consensus = &consensus.consensus;
-        info!(
-            "Parsed consensus with {} relays",
-            inner_consensus.relays().len()
-        );
-
-        let mut router_statuses = HashMap::new();
-        for router in inner_consensus.relays() {
-            router_statuses.insert(*router.md_digest(), router.clone());
-        }
-
-        let mut relays = Vec::new();
-        let reader =
-            MicrodescReader::new(microdescs_body, &AllowAnnotations::AnnotationsNotAllowed)?;
-        for microdesc in reader {
-            let microdesc = match microdesc {
-                Ok(md) => md.into_microdesc(),
-                Err(e) => {
-                    warn!("Failed to parse microdescriptor: {}", e);
-                    continue;
-                }
-            };
-
-            if let Some(router) = router_statuses.get(microdesc.digest()) {
-                let nickname = router.nickname().to_string();
-                let fingerprint = hex::encode(router.rsa_identity().as_bytes());
-
-                let address = if let Some(addr) = router.addrs().next() {
-                    addr.ip().to_string()
-                } else {
-                    continue;
-                };
-
-                let or_port = router.addrs().next().map(|a| a.port()).unwrap_or(0);
-
-                let mut flags = std::collections::HashSet::new();
-                if router.is_flagged_fast() {
-                    flags.insert("Fast".to_string());
-                }
-                if router.is_flagged_stable() {
-                    flags.insert("Stable".to_string());
-                }
-                if router.is_flagged_guard() {
-                    flags.insert("Guard".to_string());
-                }
-                if router.is_flagged_exit() {
-                    flags.insert("Exit".to_string());
-                }
-                if router.is_flagged_bad_exit() {
-                    flags.insert("BadExit".to_string());
-                }
-                if router.is_flagged_hsdir() {
-                    flags.insert("HSDir".to_string());
-                }
-                if router.is_flagged_v2dir() {
-                    flags.insert("V2Dir".to_string());
-                }
-
-                let ntor_onion_key = hex::encode(microdesc.ntor_key().as_bytes());
-
-                let mut relay = Relay::new(
-                    fingerprint,
-                    nickname,
-                    address,
-                    or_port,
-                    flags,
-                    ntor_onion_key,
-                );
-
-                relay.ed25519_identity = Some(hex::encode(microdesc.ed25519_id().as_bytes()));
-
-                relays.push(relay);
-            }
-        }
-
+        // Mycel: the consensus decides which relays carry our traffic. It is only used once it
+        // is current and verified against the Tor directory authorities (upstream skipped both).
+        let consensus = validate_consensus(consensus_body, certs_body)?;
+        let relays = relays_from_consensus(&consensus, microdescs_body)?;
         let count = relays.len();
-
-        {
-            let mut manager = self.relay_manager.write().await;
-            manager.update_relays(relays);
-        }
-
+        self.relay_manager.write().await.update_relays(relays);
         info!("Loaded {} relays from cached consensus", count);
-
         Ok(())
     }
 
     pub async fn fetch_and_process_consensus(&self, channel: Arc<Channel>) -> Result<()> {
         let consensus_body = self.fetch_consensus_body(channel.clone()).await?;
+        let certs_body = self
+            .fetch_dir_document(channel.clone(), "/tor/keys/all")
+            .await?;
 
         info!("Parsing full consensus");
-        let (_, _, unvalidated) = MdConsensus::parse(&consensus_body)
-            .map_err(|e| TorError::serialization(format!("Failed to parse consensus: {}", e)))?;
-        let consensus = unvalidated
-            .check_valid_at(&system_time_now())
-            .map_err(|e| {
-                TorError::ConsensusFetch(format!("Consensus timeliness check failed: {}", e))
-            })?;
+        // Mycel: verified like the cached one (upstream only checked the dates).
+        let consensus = validate_consensus(&consensus_body, &certs_body)?;
 
-        let inner_consensus = &consensus.consensus;
-
-        let digests: Vec<[u8; 32]> = inner_consensus
-            .relays()
-            .iter()
-            .map(|r| *r.md_digest())
-            .collect();
-
+        let digests: Vec<[u8; 32]> = consensus.relays().iter().map(|r| *r.md_digest()).collect();
         info!("Got {} microdescriptor digests", digests.len());
 
         let microdescs_body = self.fetch_microdescriptors_body(channel, &digests).await?;
@@ -218,89 +230,21 @@ impl DirectoryManager {
             microdescs_body.len()
         );
 
-        let mut router_statuses = HashMap::new();
-        for router in inner_consensus.relays() {
-            router_statuses.insert(*router.md_digest(), router.clone());
-        }
-
-        let mut relays = Vec::new();
-        let reader =
-            MicrodescReader::new(&microdescs_body, &AllowAnnotations::AnnotationsNotAllowed)?;
-        for microdesc in reader {
-            let microdesc = match microdesc {
-                Ok(md) => md.into_microdesc(),
-                Err(e) => {
-                    warn!("Failed to parse microdescriptor: {}", e);
-                    continue;
-                }
-            };
-
-            if let Some(router) = router_statuses.get(microdesc.digest()) {
-                let nickname = router.nickname().to_string();
-                let fingerprint = hex::encode(router.rsa_identity().as_bytes());
-
-                let address = if let Some(addr) = router.addrs().next() {
-                    addr.ip().to_string()
-                } else {
-                    continue;
-                };
-
-                let or_port = router.addrs().next().map(|a| a.port()).unwrap_or(0);
-
-                let mut flags = std::collections::HashSet::new();
-                if router.is_flagged_fast() {
-                    flags.insert("Fast".to_string());
-                }
-                if router.is_flagged_stable() {
-                    flags.insert("Stable".to_string());
-                }
-                if router.is_flagged_guard() {
-                    flags.insert("Guard".to_string());
-                }
-                if router.is_flagged_exit() {
-                    flags.insert("Exit".to_string());
-                }
-                if router.is_flagged_bad_exit() {
-                    flags.insert("BadExit".to_string());
-                }
-                if router.is_flagged_hsdir() {
-                    flags.insert("HSDir".to_string());
-                }
-                if router.is_flagged_v2dir() {
-                    flags.insert("V2Dir".to_string());
-                }
-
-                let ntor_onion_key = hex::encode(microdesc.ntor_key().as_bytes());
-
-                let mut relay = Relay::new(
-                    fingerprint,
-                    nickname,
-                    address,
-                    or_port,
-                    flags,
-                    ntor_onion_key,
-                );
-
-                relay.ed25519_identity = Some(hex::encode(microdesc.ed25519_id().as_bytes()));
-
-                relays.push(relay);
-            }
-        }
-
+        let relays = relays_from_consensus(&consensus, &microdescs_body)?;
         let count = relays.len();
-
-        {
-            let mut manager = self.relay_manager.write().await;
-            manager.update_relays(relays);
-        }
-
+        self.relay_manager.write().await.update_relays(relays);
         info!("Updated RelayManager with {} relays", count);
-
         Ok(())
     }
 
     async fn fetch_consensus_body(&self, channel: Arc<Channel>) -> Result<String> {
-        info!("Fetching consensus from bridge...");
+        self.fetch_dir_document(channel, "/tor/status-vote/current/consensus-microdesc")
+            .await
+    }
+
+    /// Fetches a directory document from the bridge over a one-hop directory circuit.
+    async fn fetch_dir_document(&self, channel: Arc<Channel>, path: &str) -> Result<String> {
+        info!("Fetching {} from bridge...", path);
 
         // 1. Create 1-hop circuit (tunnel)
         let (pending_tunnel, reactor) = channel
@@ -339,8 +283,7 @@ impl DirectoryManager {
             .await
             .map_err(|e| TorError::Internal(format!("Failed to begin dir stream: {}", e)))?;
 
-        // 3. Send HTTP GET request for microdescriptor consensus
-        let path = "/tor/status-vote/current/consensus-microdesc";
+        // 3. Send HTTP GET request for the document
         let request = format!(
             "GET {} HTTP/1.0\r\n\
              Host: directory\r\n\
@@ -365,7 +308,7 @@ impl DirectoryManager {
             .await
             .map_err(|e| TorError::Network(format!("Failed to read dir response: {}", e)))?;
 
-        info!("Received consensus response: {} bytes", response.len());
+        info!("Received {} response: {} bytes", path, response.len());
 
         // 5. Process response
         let body_start = response
@@ -538,6 +481,82 @@ fn decompress_brotli(compressed: &[u8]) -> std::io::Result<String> {
 }
 
 /// Fetch a URL and return the response body as bytes (WASM only)
+/// Relays usable for our circuits: every microdescriptor must match a digest listed in the
+/// verified consensus (so it is authentic), and enough of the usable relays must be present.
+fn relays_from_consensus(consensus: &MdConsensus, microdescs_body: &str) -> Result<Vec<Relay>> {
+    let mut router_statuses = HashMap::new();
+    for router in consensus.relays() {
+        router_statuses.insert(*router.md_digest(), router.clone());
+    }
+    // Relays listed in a consensus are implicitly Running and Valid.
+    let n_usable = consensus.relays().iter().filter(|r| r.is_flagged_fast()).count();
+
+    let mut relays = Vec::new();
+    let reader = MicrodescReader::new(microdescs_body, &AllowAnnotations::AnnotationsNotAllowed)?;
+    for microdesc in reader {
+        let microdesc = match microdesc {
+            Ok(md) => md.into_microdesc(),
+            Err(e) => {
+                warn!("Failed to parse microdescriptor: {}", e);
+                continue;
+            }
+        };
+        let Some(router) = router_statuses.get(microdesc.digest()) else {
+            continue;
+        };
+        let Some(addr) = router.addrs().next() else {
+            continue;
+        };
+
+        let mut flags = std::collections::HashSet::new();
+        for (on, name) in [
+            (router.is_flagged_fast(), "Fast"),
+            (router.is_flagged_stable(), "Stable"),
+            (router.is_flagged_guard(), "Guard"),
+            (router.is_flagged_exit(), "Exit"),
+            (router.is_flagged_bad_exit(), "BadExit"),
+            (router.is_flagged_hsdir(), "HSDir"),
+            (router.is_flagged_v2dir(), "V2Dir"),
+        ] {
+            if on {
+                flags.insert(name.to_string());
+            }
+        }
+
+        let mut relay = Relay::new(
+            hex::encode(router.rsa_identity().as_bytes()),
+            router.nickname().to_string(),
+            addr.ip().to_string(),
+            addr.port(),
+            flags,
+            hex::encode(microdesc.ntor_key().as_bytes()),
+        );
+        relay.ed25519_identity = Some(hex::encode(microdesc.ed25519_id().as_bytes()));
+        // Mycel: the bandwidth weight drives path selection (upstream never set it, so every
+        // client used the same few relays).
+        relay.consensus_weight = match router.weight() {
+            RelayWeight::Measured(w) | RelayWeight::Unmeasured(w) => *w,
+            _ => 0,
+        };
+        relay.family = microdesc
+            .family()
+            .members()
+            .map(|id| hex::encode(id.as_bytes()))
+            .collect();
+        relay.exit_https = microdesc.ipv4_policy().allows_port(443);
+        relays.push(relay);
+    }
+
+    let n_loaded = relays.iter().filter(|r| r.flags.contains("Fast")).count();
+    if n_usable == 0 || (n_loaded as f64) < (n_usable as f64) * MIN_MICRODESC_COVERAGE {
+        return Err(TorError::ConsensusFetch(format!(
+            "Only {} of {} usable relays have a microdescriptor: refusing a partial directory",
+            n_loaded, n_usable
+        )));
+    }
+    Ok(relays)
+}
+
 #[cfg(target_arch = "wasm32")]
 async fn fetch_url(url: &str) -> std::result::Result<Vec<u8>, String> {
     use wasm_bindgen::JsCast;

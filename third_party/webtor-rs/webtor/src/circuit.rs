@@ -338,7 +338,7 @@ impl CircuitManager {
         // Ensure we don't select bridge or middle as exit
         let exit_criteria = crate::relay::selection::exit_relays()
             .without_fingerprint(&bridge_fingerprint)
-            .without_fingerprint(&middle.fingerprint);
+            .away_from(&middle);
         debug!("Exit relay criteria: {:?}", exit_criteria);
 
         let exit = match relay_manager.select_relay(&exit_criteria) {

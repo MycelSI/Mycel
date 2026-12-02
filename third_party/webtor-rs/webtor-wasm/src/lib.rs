@@ -87,6 +87,14 @@ thread_local! {
     static DEBUG_ENABLED: RefCell<bool> = RefCell::new(false);
 }
 
+/// Mycel: base URL of the consensus files (`consensus.txt.br`, `microdescriptors.txt.br`,
+/// `authority-certs.txt.br`). They are verified against the Tor directory authorities, so
+/// whoever serves them cannot choose our relays.
+#[wasm_bindgen(js_name = setConsensusUrl)]
+pub fn set_consensus_url(url: String) {
+    webtor::directory::set_consensus_base_url(&url);
+}
+
 /// Set the log callback function for receiving tracing logs in JavaScript
 #[wasm_bindgen(js_name = setLogCallback)]
 pub fn set_log_callback(callback: js_sys::Function) {

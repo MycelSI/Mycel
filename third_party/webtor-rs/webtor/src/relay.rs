@@ -30,6 +30,13 @@ pub struct Relay {
     pub ed25519_identity: Option<String>, // Hex encoded
     #[serde(default)]
     pub ntor_onion_key: Option<String>, // Hex encoded
+
+    /// Mycel: fingerprints (lowercase hex) this relay declares as its family.
+    #[serde(default)]
+    pub family: Vec<String>,
+    /// Mycel: the relay's exit policy accepts port 443.
+    #[serde(default)]
+    pub exit_https: bool,
 }
 
 impl Relay {
@@ -55,7 +62,31 @@ impl Relay {
             microdescriptor_hash: String::new(),
             ed25519_identity: None,
             ntor_onion_key: Some(ntor_onion_key),
+            family: Vec::new(),
+            exit_https: false,
         }
+    }
+
+    /// The /16 network of this relay (IPv4), or its /32 prefix (IPv6): Tor never puts two
+    /// relays of the same network in one circuit.
+    pub fn network(&self) -> String {
+        match std::net::IpAddr::from_str(&self.address) {
+            Ok(std::net::IpAddr::V4(ip)) => {
+                let o = ip.octets();
+                format!("{}.{}", o[0], o[1])
+            }
+            Ok(std::net::IpAddr::V6(ip)) => {
+                let s = ip.segments();
+                format!("{:x}:{:x}", s[0], s[1])
+            }
+            Err(_) => self.address.clone(),
+        }
+    }
+
+    /// Both relays declare each other as family (Tor's rule).
+    pub fn same_family(&self, other: &Relay) -> bool {
+        let lists = |a: &Relay, b: &Relay| a.family.iter().any(|f| f.eq_ignore_ascii_case(&b.fingerprint));
+        lists(self, other) && lists(other, self)
     }
 
     /// Convert to OwnedCircTarget for circuit creation
@@ -142,6 +173,10 @@ pub struct RelayCriteria {
     pub exclude_fingerprints: HashSet<String>,
     pub min_bandwidth: u64,
     pub max_selection: usize,
+    /// Mycel: the exit policy must accept port 443.
+    pub need_exit_https: bool,
+    /// Mycel: relays already in the path (no same /16 network, no same family).
+    pub away_from: Vec<Relay>,
 }
 
 impl Default for RelayCriteria {
@@ -152,6 +187,8 @@ impl Default for RelayCriteria {
             exclude_fingerprints: HashSet::new(),
             min_bandwidth: 0,
             max_selection: 10,
+            need_exit_https: false,
+            away_from: Vec::new(),
         }
     }
 }
@@ -192,6 +229,31 @@ impl RelayCriteria {
         self.max_selection = max;
         self
     }
+
+    /// Exit policy must accept HTTPS (port 443).
+    pub fn with_exit_https(mut self) -> Self {
+        self.need_exit_https = true;
+        self
+    }
+
+    /// Not this relay, nor one of its network or family.
+    pub fn away_from(mut self, relay: &Relay) -> Self {
+        self.exclude_fingerprints.insert(relay.fingerprint.clone());
+        self.away_from.push(relay.clone());
+        self
+    }
+
+    fn accepts(&self, relay: &Relay) -> bool {
+        !self.exclude_fingerprints.contains(&relay.fingerprint)
+            && self.need_flags.iter().all(|f| relay.flags.contains(f))
+            && !self.exclude_flags.iter().any(|f| relay.flags.contains(f))
+            && relay.bandwidth >= self.min_bandwidth
+            && (!self.need_exit_https || relay.exit_https)
+            && self
+                .away_from
+                .iter()
+                .all(|r| r.network() != relay.network() && !r.same_family(relay))
+    }
 }
 
 /// Relay manager for selecting appropriate relays
@@ -209,29 +271,7 @@ impl RelayManager {
         let mut candidates: Vec<&Relay> = self
             .relays
             .iter()
-            .filter(|relay| {
-                // Check excluded fingerprints
-                if criteria.exclude_fingerprints.contains(&relay.fingerprint) {
-                    return false;
-                }
-
-                // Check required flags
-                for flag in &criteria.need_flags {
-                    if !relay.flags.contains(flag) {
-                        return false;
-                    }
-                }
-
-                // Check excluded flags
-                for flag in &criteria.exclude_flags {
-                    if relay.flags.contains(flag) {
-                        return false;
-                    }
-                }
-
-                // Check bandwidth
-                relay.bandwidth >= criteria.min_bandwidth
-            })
+            .filter(|relay| criteria.accepts(relay))
             .collect();
 
         if candidates.is_empty() {
@@ -260,23 +300,34 @@ impl RelayManager {
         Ok(selected)
     }
 
-    /// Select a single relay randomly from candidates
+    /// Select a single relay at random, weighted by its consensus bandwidth weight, among all
+    /// the relays that match (Mycel: upstream chose uniformly among the first ten by weight,
+    /// which, with weights never filled, meant the same few relays for every client).
     pub fn select_relay(&self, criteria: &RelayCriteria) -> Result<Relay> {
-        use rand::seq::SliceRandom;
+        use rand::Rng;
 
-        let candidates = self.select_relays(criteria)?;
-
+        let candidates: Vec<&Relay> = self
+            .relays
+            .iter()
+            .filter(|relay| criteria.accepts(relay))
+            .collect();
         if candidates.is_empty() {
             return Err(TorError::relay_selection("No suitable relays found"));
         }
-
-        // Select a random relay from the top candidates to avoid deterministic paths
-        // and ensure load balancing
+        let total: u64 = candidates.iter().map(|r| u64::from(r.consensus_weight)).sum();
         let mut rng = rand::thread_rng();
-        candidates
-            .choose(&mut rng)
-            .cloned()
-            .ok_or_else(|| TorError::relay_selection("Failed to choose random relay"))
+        if total == 0 {
+            return Ok(candidates[rng.gen_range(0..candidates.len())].clone());
+        }
+        let mut pick = rng.gen_range(0..total);
+        for relay in &candidates {
+            let w = u64::from(relay.consensus_weight);
+            if pick < w {
+                return Ok((*relay).clone());
+            }
+            pick -= w;
+        }
+        Ok(candidates[candidates.len() - 1].clone())
     }
 
     /// Get relay by fingerprint
@@ -324,13 +375,14 @@ pub mod selection {
             .with_flag(flags::V2DIR)
     }
 
-    /// Select exit relays (Fast, Stable, Exit, not BadExit)
+    /// Select exit relays (Fast, Stable, Exit, not BadExit, accepting port 443)
     pub fn exit_relays() -> RelayCriteria {
         RelayCriteria::new()
             .with_flag(flags::FAST)
             .with_flag(flags::STABLE)
             .with_flag(flags::EXIT)
             .without_flag(flags::BAD_EXIT)
+            .with_exit_https()
     }
 
     /// Select guard relays (Fast, Stable, Guard)
@@ -357,15 +409,26 @@ mod tests {
         )
     }
 
+    fn https_exit(mut r: Relay) -> Relay {
+        r.exit_https = true;
+        r
+    }
+
+    fn at(mut r: Relay, address: &str, weight: u32) -> Relay {
+        r.address = address.to_string();
+        r.consensus_weight = weight;
+        r
+    }
+
     #[test]
     fn test_relay_selection() {
         let relays = vec![
             create_test_relay("relay1", vec![flags::FAST, flags::STABLE, flags::V2DIR]),
-            create_test_relay("relay2", vec![flags::FAST, flags::STABLE, flags::EXIT]),
-            create_test_relay(
+            https_exit(create_test_relay("relay2", vec![flags::FAST, flags::STABLE, flags::EXIT])),
+            https_exit(create_test_relay(
                 "relay3",
                 vec![flags::FAST, flags::STABLE, flags::EXIT, flags::BAD_EXIT],
-            ),
+            )),
         ];
 
         let manager = RelayManager::new(relays);
@@ -382,6 +445,55 @@ mod tests {
         assert_eq!(exit_relays.len(), 1);
         assert!(exit_relays[0].flags.contains(flags::EXIT));
         assert!(!exit_relays[0].flags.contains(flags::BAD_EXIT));
+    }
+
+    /// Mycel: an exit whose policy refuses port 443 is never chosen.
+    #[test]
+    fn exit_must_accept_https() {
+        let manager = RelayManager::new(vec![create_test_relay(
+            "a",
+            vec![flags::FAST, flags::STABLE, flags::EXIT],
+        )]);
+        assert!(manager.select_relay(&selection::exit_relays()).is_err());
+    }
+
+    /// Mycel: the choice follows the bandwidth weights (upstream always took the same relays).
+    #[test]
+    fn selection_is_weighted_by_bandwidth() {
+        let manager = RelayManager::new(vec![
+            at(create_test_relay("big", vec![flags::FAST]), "10.0.0.1", 9_000),
+            at(create_test_relay("small", vec![flags::FAST]), "10.1.0.1", 1_000),
+        ]);
+        let criteria = RelayCriteria::new().with_flag(flags::FAST);
+        let big = (0..2_000)
+            .filter(|_| manager.select_relay(&criteria).unwrap().fingerprint == "big")
+            .count();
+        // Expected 1800 of 2000; far outside this range means the weights are ignored.
+        assert!((1_650..=1_950).contains(&big), "big chosen {big} times");
+    }
+
+    /// Mycel: no two relays of one /16 network or one family in a circuit.
+    #[test]
+    fn path_avoids_same_network_and_family() {
+        let middle = at(create_test_relay("m", vec![flags::FAST]), "192.168.1.1", 100);
+        let same_net = at(create_test_relay("n", vec![flags::FAST]), "192.168.200.7", 100);
+        let mut fam_a = at(create_test_relay("fa", vec![flags::FAST]), "10.0.0.1", 100);
+        let mut fam_b = at(create_test_relay("fb", vec![flags::FAST]), "10.9.0.1", 100);
+        fam_a.family = vec!["fb".into()];
+        fam_b.family = vec!["fa".into()];
+        let other = at(create_test_relay("o", vec![flags::FAST]), "172.16.0.1", 100);
+
+        let manager = RelayManager::new(vec![same_net.clone(), other.clone()]);
+        let criteria = RelayCriteria::new().with_flag(flags::FAST).away_from(&middle);
+        for _ in 0..50 {
+            assert_eq!(manager.select_relay(&criteria).unwrap().fingerprint, "o");
+        }
+
+        let manager = RelayManager::new(vec![fam_b, other]);
+        let criteria = RelayCriteria::new().with_flag(flags::FAST).away_from(&fam_a);
+        for _ in 0..50 {
+            assert_eq!(manager.select_relay(&criteria).unwrap().fingerprint, "o");
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -454,6 +566,8 @@ mod tests {
                             exclude_fingerprints,
                             min_bandwidth,
                             max_selection,
+                            need_exit_https: false,
+                            away_from: Vec::new(),
                         }
                     },
                 )
@@ -523,7 +637,10 @@ mod tests {
             ) {
                 let mgr = RelayManager::new(relays);
 
-                let list_result = mgr.select_relays(&criteria);
+                // Mycel: select_relay draws from every matching relay (weighted), not only the
+                // first `max_selection`.
+                let all = criteria.clone().with_max_selection(usize::MAX);
+                let list_result = mgr.select_relays(&all);
                 let single_result = mgr.select_relay(&criteria);
 
                 match (list_result, single_result) {
