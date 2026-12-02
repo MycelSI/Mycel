@@ -5,6 +5,7 @@ import { errorStatus, errorText } from '../lib/core'
 import { messageContent, readAttachment, sizeLabel } from '../lib/attachments'
 import { newId, spentToday, type Attachment, type Conversation, type Message, type Verification } from '../lib/data'
 import { costOf, ModelLogo, pick, seesImages, shortName, tasks, usd, usdBalance, useModels } from '../lib/models'
+import { retryNetwork, setNetMode, useNet } from '../lib/network'
 import { LIST_MAX, LIST_MIN, setUi, useUi } from '../lib/ui'
 import { Link, navigate, usePath } from '../router'
 
@@ -250,6 +251,7 @@ export default function Chat() {
   const app = useApp()
   const { data, update, chat, balances, refreshBalances, setChatBalance, toast } = app
   const ui = useUi()
+  const net = useNet()
   const [files, setFiles] = useState<Attachment[]>([])
   const [reading, setReading] = useState(0)
   const [dragging, setDragging] = useState(false)
@@ -535,8 +537,17 @@ export default function Chat() {
           {(ephemeral || conv?.ephemeral) && (
             <span className="rounded-full border border-rule px-2 py-0.5 font-mono text-[11px] text-faint">not saved</span>
           )}
-          <span className="ml-auto hidden items-center gap-2 text-[12px] text-faint sm:flex">
-            <span className="size-1.5 rounded-full bg-mint" /> End-to-end encrypted
+          <span
+            className="ml-auto hidden items-center gap-2 text-[12px] text-faint sm:flex"
+            title={
+              net.mode === 'direct'
+                ? 'Messages are end-to-end encrypted. Your IP address is seen by Mycel (never kept): choose Tor in Settings to hide it.'
+                : 'Messages are end-to-end encrypted, and they travel through the Tor network: Mycel never sees your IP address.'
+            }
+          >
+            <span className={`size-1.5 rounded-full ${net.state === 'failed' ? 'bg-red-300' : net.state === 'connecting' ? 'animate-pulse bg-mint' : 'bg-mint'}`} />
+            End-to-end encrypted
+            {net.mode !== 'direct' && (net.state === 'ready' ? ' · IP hidden' : net.state === 'connecting' ? ' · connecting to Tor…' : net.state === 'failed' ? ' · Tor unreachable' : '')}
           </span>
           <button
             type="button"
@@ -579,6 +590,24 @@ export default function Chat() {
 
         <div className="border-t border-rule px-5 py-4">
           <div className={`mx-auto ${ui.wide ? 'max-w-none lg:px-5' : 'max-w-[780px]'}`}>
+            {net.mode !== 'direct' && net.state === 'failed' && (
+              <div className="mb-3 flex flex-wrap items-center gap-3 rounded-xl border border-red-400/30 bg-red-400/5 px-4 py-3 text-[13px] text-red-300">
+                The private network ({net.mode === 'tor' ? 'Tor' : 'Nym'}) can't be reached right now, so nothing can be sent.
+                <span className="ml-auto flex gap-2">
+                  <button type="button" className="btn-ghost px-3 py-1.5" onClick={retryNetwork}>
+                    Retry
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost px-3 py-1.5"
+                    title="Mycel will see your IP address (it never keeps it)"
+                    onClick={() => confirm('Connect directly? Mycel will see your IP address (it never keeps it).') && setNetMode('direct')}
+                  >
+                    Connect directly
+                  </button>
+                </span>
+              </div>
+            )}
             {balances.chat < 0.0005 && (
               <div className="mb-3 flex flex-wrap items-center gap-3 rounded-xl border border-slate/60 bg-slate-dim/30 px-4 py-3 text-[13px] text-mute">
                 {free

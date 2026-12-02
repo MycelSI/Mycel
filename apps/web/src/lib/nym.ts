@@ -1,4 +1,4 @@
-// Réseau privé : toutes les requêtes vers l'extérieur (passerelle Mycel, Phala, NVIDIA, Chutes)
+// Nym (expérimental, voir network.ts) : toutes les requêtes vers l'extérieur (passerelle Mycel, Phala, NVIDIA, Chutes)
 // passent par le mixnet Nym. Le serveur d'en face ne voit plus l'adresse IP de l'utilisateur, et
 // le nœud qui voit l'IP ne voit pas la destination. Le TLS se termine dans le WebAssembly de Nym :
 // la sortie du mixnet ne voit que du chiffré.
@@ -8,42 +8,7 @@
 //
 // Jamais de repli silencieux : en mode Nym, si le mixnet ne répond pas, la requête échoue.
 
-export type NetMode = 'nym' | 'direct'
-export type NetState = 'off' | 'connecting' | 'ready' | 'failed'
-
-const KEY = 'mycel.net'
-
-/** Nym est expérimental : seulement si l'utilisateur l'a choisi, et jamais en .onion (Tor
- *  cache déjà l'adresse IP). */
-export function netMode(): NetMode {
-  return localStorage.getItem(KEY) === 'nym' && !location.hostname.endsWith('.onion') ? 'nym' : 'direct'
-}
-
-/** Change de réseau : la page est rechargée, pour qu'aucune requête ne passe par l'ancien. */
-export function setNetMode(m: NetMode) {
-  localStorage.setItem(KEY, m)
-  location.reload()
-}
-
-let state: NetState = 'off'
-let error = ''
-const listeners = new Set<() => void>()
-function set(s: NetState, e = '') {
-  state = s
-  error = e
-  listeners.forEach((l) => l())
-}
-
-export function netState() {
-  return { mode: netMode(), state, error }
-}
-
-export function onNetState(l: () => void) {
-  listeners.add(l)
-  return () => {
-    listeners.delete(l)
-  }
-}
+import { setNetState as set } from './network'
 
 type MixFetch = (url: string, init?: RequestInit) => Promise<Response>
 let tunnel: Promise<MixFetch> | null = null
@@ -166,6 +131,8 @@ async function viaNym(input: RequestInfo | URL, init?: RequestInit): Promise<Res
         }),
       ]).finally(() => window.clearTimeout(timer))
       stats.push({ ms: performance.now() - t, ok: true })
+      // URL vide sinon : reqwest (le cœur Rust) planterait en la lisant.
+      Object.defineProperty(res, 'url', { value: req.url })
       return res
     } catch (e) {
       stats.push({ ms: performance.now() - t, ok: false })
@@ -178,16 +145,9 @@ async function viaNym(input: RequestInfo | URL, init?: RequestInit): Promise<Res
 /** Durée des dernières requêtes via le mixnet (affichée dans les réglages). */
 export const stats: { ms: number; ok: boolean }[] = []
 
-/** À appeler avant tout le reste. En mode Nym, `fetch` vers l'extérieur passe par le mixnet,
- *  et le tunnel s'ouvre tout de suite (la connexion prend quelques secondes). */
-export function installNetwork() {
-  if (netMode() !== 'nym') return
-  const direct = window.fetch.bind(window)
+/** Transport Nym pour network.ts. `direct` : le `fetch` du navigateur, pour l'annuaire public
+ *  de Nym. */
+export function nymTransport(direct: typeof fetch) {
   directFetch = direct
-  window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = input instanceof Request ? input.url : String(input)
-    if (new URL(url, location.href).origin === location.origin) return direct(input, init)
-    return viaNym(input, init)
-  }
-  openTunnel().catch(() => {})
+  return { open: openTunnel, fetch: viaNym }
 }

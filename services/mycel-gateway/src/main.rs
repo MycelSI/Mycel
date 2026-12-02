@@ -41,6 +41,7 @@ mod executor;
 mod invoices;
 mod reconcile;
 mod swaps;
+mod tordir;
 mod usage;
 
 use std::collections::{HashMap, VecDeque};
@@ -325,6 +326,8 @@ struct AppState {
     /// Dernier échec de Chutes pour le catalogue (on ne retente pas tout de suite).
     catalog_failed_at: std::sync::Mutex<Option<Instant>>,
     shared_evidence: Mutex<HashMap<String, SharedEvidence>>,
+    /// Carte du réseau Tor servie à l'application (voir [`tordir`]).
+    tordir: Arc<tordir::TorDir>,
     meter: Arc<usage::Meter>,
 }
 
@@ -502,6 +505,38 @@ fn authorize_admin(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError
             StatusCode::UNAUTHORIZED,
             "invalid admin token",
         ))
+    }
+}
+
+/// Carte du réseau Tor pour l'application (public). Le navigateur la vérifie lui-même.
+async fn tor_file(State(state): State<Shared>, Path(file): Path<String>) -> Response {
+    let files = state.tordir.files.read().await;
+    let body = match file.as_str() {
+        "consensus.txt.br" => files.consensus.clone(),
+        "microdescriptors.txt.br" => files.microdescriptors.clone(),
+        "authority-certs.txt.br" => files.certs.clone(),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    match body {
+        Some(b) => (
+            [
+                (
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/octet-stream"),
+                ),
+                (
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=600"),
+                ),
+            ],
+            b,
+        )
+            .into_response(),
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Tor directory not loaded yet",
+        )
+            .into_response(),
     }
 }
 
@@ -2306,6 +2341,7 @@ fn app(state: Shared) -> Router {
         .route("/health", get(health))
         .route("/v1/models", get(models))
         .route("/mycel/models", get(public_models))
+        .route("/mycel/tor/{file}", get(tor_file))
         .route("/e2e/instances/{chute_id}", get(e2e_instances))
         .route("/mycel/attestation/{chute_id}", get(shared_attestation))
         .route("/mycel/usage", get(my_usage))
@@ -2492,11 +2528,13 @@ async fn main() {
         models_cache: Mutex::new(None),
         catalog_failed_at: std::sync::Mutex::new(None),
         shared_evidence: Mutex::new(HashMap::new()),
+        tordir: Arc::new(tordir::TorDir::default()),
         meter,
     });
 
     tokio::spawn(keep_pools_warm(state.clone()));
     tokio::spawn(keep_evidence_warm(state.clone()));
+    tokio::spawn(tordir::keep_fresh(state.tordir.clone(), state.http.clone()));
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await

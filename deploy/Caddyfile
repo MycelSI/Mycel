@@ -71,6 +71,15 @@ www.{$MYCEL_DOMAIN} {
 app.{$MYCEL_DOMAIN} {
 	root * /srv/app
 	import static
+	# Carte du réseau Tor pour le client Tor de la page (lib/tor.ts). Servie à la même adresse
+	# que l'app ; le navigateur la vérifie (signatures des autorités Tor).
+	handle /mycel/tor/* {
+		reverse_proxy gateway:8080 {
+			header_up -X-Forwarded-For
+			header_up -X-Real-IP
+			header_up -Forwarded
+		}
+	}
 	# Tor Browser propose d'ouvrir l'adresse .onion (voir tor/torrc).
 	header Onion-Location "http://zdjlskqf2jnzysmgl7up5epwsuomd7tfmneabri73zfx6mrlbudy2bad.onion{uri}"
 }

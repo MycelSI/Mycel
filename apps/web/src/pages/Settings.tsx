@@ -3,7 +3,7 @@ import { useApp } from '../lib/app'
 import { client, errorStatus, errorText, ON_ONION, ONION_URL } from '../lib/core'
 import { redeemTokens, withdrawTokens } from '../lib/credits'
 import { emptyData } from '../lib/data'
-import { netMode, setNetMode } from '../lib/nym'
+import { setNetMode, useNet } from '../lib/network'
 import { usd } from '../lib/models'
 import { accountsOf, wipeLocal } from '../lib/session'
 import { signWith } from '../lib/wallet'
@@ -25,6 +25,7 @@ export default function Settings() {
   const app = useApp()
   const { session, data, update, chat, pay, balances, setSession, logout, toast } = app
   const [busy, setBusy] = useState('')
+  const net = useNet()
   const [confirmText, setConfirmText] = useState('')
   const [deleting, setDeleting] = useState(false)
 
@@ -130,49 +131,59 @@ export default function Settings() {
 
         <h2 className="mt-10 text-lg font-medium">Network privacy</h2>
         <div className="card mt-4 divide-y divide-rule/70">
-          <Row
-            title={ON_ONION ? 'Connected through Tor' : 'Direct connection'}
-            hint={
-              ON_ONION
-                ? 'You are on the Mycel onion address: nobody sees both your IP address and that you use Mycel — not Mycel, not your provider.'
-                : 'Mycel never logs or keeps IP addresses, but its server sees yours while you are connected. For full anonymity, open Mycel in Tor Browser at its onion address.'
-            }
-          >
-            {ON_ONION ? (
+          {ON_ONION ? (
+            <Row
+              title="Connected through Tor"
+              hint="You are on the Mycel onion address: nobody sees both your IP address and that you use Mycel — not Mycel, not your provider."
+            >
               <span className="flex items-center gap-2 text-[13px] text-mint">
                 <span className="size-1.5 rounded-full bg-mint" /> IP hidden
               </span>
-            ) : (
-              ONION_URL && (
-                <button
-                  type="button"
-                  className="btn-ghost max-w-full truncate px-3 py-1.5 font-mono text-[12px]"
-                  title="Copy the onion address"
-                  onClick={() => {
-                    navigator.clipboard.writeText(ONION_URL)
-                    toast('Onion address copied. Open it in Tor Browser.')
-                  }}
-                >
-                  {ONION_URL.replace('http://', '')}
-                </button>
-              )
-            )}
-          </Row>
-          {!ON_ONION && (
-            <Row
-              title="Nym mixnet (experimental)"
-              hint="Sends every request through the Nym mixnet from this browser. Slow and unreliable for now: an answer can take minutes, or fail. The page reloads when you switch."
-            >
-              <button
-                type="button"
-                role="switch"
-                aria-checked={netMode() === 'nym'}
-                onClick={() => setNetMode(netMode() === 'nym' ? 'direct' : 'nym')}
-                className={`relative h-6 w-11 rounded-full border transition ${netMode() === 'nym' ? 'border-mint/50 bg-mint/20' : 'border-rule bg-night'}`}
-              >
-                <span className={`absolute top-0.5 size-4.5 rounded-full transition-all ${netMode() === 'nym' ? 'left-[22px] bg-mint' : 'left-0.5 bg-faint'}`} />
-              </button>
             </Row>
+          ) : (
+            <>
+              {(
+                [
+                  ['tor', 'Tor, in this page (recommended)', 'Every request goes through the Tor network, opened right here: Mycel only sees a Tor exit, never your IP address. Adds about a second per request.'],
+                  ['nym', 'Nym mixnet (experimental)', 'Every request goes through the Nym mixnet. Slow and unreliable for now: an answer can take minutes, or fail.'],
+                  ['direct', 'Direct connection', 'Fastest. Mycel never logs or keeps IP addresses, but its server sees yours while you are connected.'],
+                ] as const
+              ).map(([mode, title, hint]) => (
+                <Row key={mode} title={title} hint={hint}>
+                  {net.mode === mode ? (
+                    <span className={`flex items-center gap-2 text-[13px] ${net.state === 'failed' ? 'text-red-300' : 'text-mint'}`}>
+                      <span className={`size-1.5 rounded-full ${net.state === 'failed' ? 'bg-red-300' : 'bg-mint'}`} />
+                      {mode === 'direct'
+                        ? 'In use'
+                        : net.state === 'ready'
+                          ? 'Connected · IP hidden'
+                          : net.state === 'failed'
+                            ? 'Unreachable'
+                            : 'Connecting…'}
+                    </span>
+                  ) : (
+                    <button type="button" className="btn-ghost px-4 py-1.5" onClick={() => setNetMode(mode)}>
+                      Use
+                    </button>
+                  )}
+                </Row>
+              ))}
+              {ONION_URL && (
+                <Row title="Onion address" hint="With Tor Browser, open Mycel at its onion address: the whole app, not only its requests, stays inside Tor.">
+                  <button
+                    type="button"
+                    className="btn-ghost max-w-full truncate px-3 py-1.5 font-mono text-[12px]"
+                    title="Copy the onion address"
+                    onClick={() => {
+                      navigator.clipboard.writeText(ONION_URL)
+                      toast('Onion address copied. Open it in Tor Browser.')
+                    }}
+                  >
+                    {ONION_URL.replace('http://', '')}
+                  </button>
+                </Row>
+              )}
+            </>
           )}
         </div>
 

@@ -8,7 +8,8 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "tor": "cargo build --release -p webtor-wasm --target wasm32-unknown-unknown --manifest-path ../../third_party/webtor-rs/Cargo.toml && wasm-bindgen --target web --out-dir src/tor ../../third_party/webtor-rs/target/wasm32-unknown-unknown/release/webtor_wasm.wasm"
   },
   "dependencies": {
     "@fontsource-variable/geist": "^5.3.0",
