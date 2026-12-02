@@ -2706,7 +2706,11 @@ async fn main() {
 
     tokio::spawn(keep_pools_warm(state.clone()));
     tokio::spawn(keep_evidence_warm(state.clone()));
-    tokio::spawn(tordir::keep_fresh(state.tordir.clone(), state.http.clone()));
+    tokio::spawn(tordir::keep_fresh(
+        state.tordir.clone(),
+        state.http.clone(),
+        state.cfg.data_dir.join("tor"),
+    ));
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await

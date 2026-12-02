@@ -3,7 +3,7 @@ import { useApp } from '../lib/app'
 import { client, errorStatus, errorText, ON_ONION, ONION_URL } from '../lib/core'
 import { redeemTokens, withdrawTokens } from '../lib/credits'
 import { emptyData } from '../lib/data'
-import { setNetMode, useNet } from '../lib/network'
+import { backToSavedNetwork, directThisTab, setNetMode, useNet } from '../lib/network'
 import { usd } from '../lib/models'
 import { accountsOf, wipeLocal } from '../lib/session'
 import { signWith } from '../lib/wallet'
@@ -43,6 +43,11 @@ export default function Settings() {
   // Nouvelle identité de discussion : le solde passe par des crédits anonymes, donc
   // l'ancienne et la nouvelle ne sont pas reliées côté Mycel.
   const newIdentity = async () => {
+    if (!balances.known) {
+      // Solde pas encore lu : on ne saurait pas combien déplacer, il serait perdu.
+      toast('Your balance is still loading. Try again in a moment.')
+      return
+    }
     if (!confirm('Start a new chat identity? Your balance moves with it through anonymous credits.')) return
     setBusy('identity')
     const next = { ...session, chatIndex: session.chatIndex + 1 }
@@ -142,6 +147,16 @@ export default function Settings() {
             </Row>
           ) : (
             <>
+              {directThisTab() && (
+                <Row
+                  title="Direct connection, this tab only"
+                  hint="You chose to continue without Tor: Mycel sees your IP address while this tab is open. Your saved choice is unchanged."
+                >
+                  <button type="button" className="btn px-4 py-1.5" onClick={backToSavedNetwork}>
+                    Use Tor again
+                  </button>
+                </Row>
+              )}
               {(
                 [
                   ['tor', 'Tor, in this page (recommended)', 'Every request goes through the Tor network, opened right here: Mycel only sees a Tor exit, never your IP address. Adds about a second per request.'],

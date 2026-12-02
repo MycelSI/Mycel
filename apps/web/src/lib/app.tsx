@@ -7,7 +7,8 @@ import { emptyData, type LocalData } from './data'
 import { usd } from './models'
 import { accountsOf, clearSession, loadLocal, saveLocal, saveSession, type Accounts, type Session } from './session'
 
-export type Balances = { chat: number; pay: number; freeNextAt: number }
+/** `known` : le solde a été lu au moins une fois (sinon il n'est pas « vide », il est inconnu). */
+export type Balances = { chat: number; pay: number; freeNextAt: number; known: boolean }
 
 type AppState = {
   session: Session
@@ -44,7 +45,7 @@ export function AppProvider({
 }) {
   const [state, setState] = useState<{ accounts: Accounts; chat: Client; pay: Client } | null>(null)
   const [data, setData] = useState<LocalData | null>(null)
-  const [balances, setBalances] = useState<Balances>({ chat: 0, pay: 0, freeNextAt: 0 })
+  const [balances, setBalances] = useState<Balances>({ chat: 0, pay: 0, freeNextAt: 0, known: false })
   const [toastText, setToastText] = useState('')
   const saveTimer = useRef<number | undefined>(undefined)
 
@@ -80,6 +81,7 @@ export function AppProvider({
       chat: c?.balance ?? b.chat,
       pay: p?.balance ?? b.pay,
       freeNextAt: c?.next ?? b.freeNextAt,
+      known: b.known || c !== null,
     }))
   }, [state])
 
@@ -229,7 +231,7 @@ export function AppProvider({
         update,
         balances,
         refreshBalances,
-        setChatBalance: (usd) => setBalances((b) => ({ ...b, chat: usd })),
+        setChatBalance: (usd) => setBalances((b) => ({ ...b, chat: usd, known: true })),
         setSession: (s) => {
           saveSession(s)
           onSession(s)

@@ -5,6 +5,7 @@
 import { setNetState } from './network'
 
 type Client = {
+  waitForCircuit: () => Promise<unknown>
   requestStream: (
     method: string,
     url: string,
@@ -44,27 +45,56 @@ function errorMessage(e: unknown): string {
   return String(e)
 }
 
+/** `init()` de webtor installe ses journaux : une seule fois par page (sinon il plante). */
+let webtorReady: Promise<typeof import('../tor/webtor_wasm.js')> | null = null
+function loadWebtor() {
+  webtorReady ??= (async () => {
+    const tor = await import('../tor/webtor_wasm.js')
+    const wasm = await import('../tor/webtor_wasm_bg.wasm?url')
+    await tor.default({ module_or_path: wasm.default })
+    // Gestionnaire de panique, journaux limités aux avertissements, aléa vérifié.
+    tor.init()
+    tor.setConsensusUrl(`${location.origin}/mycel/tor`)
+    return tor
+  })()
+  webtorReady.catch(() => (webtorReady = null))
+  return webtorReady
+}
+
+/** Attend que Mycel serve la carte du réseau Tor (après une mise à jour du serveur, il lui faut
+ *  quelques instants pour la reprendre). */
+async function waitForDirectory() {
+  const url = `${location.origin}/mycel/tor/consensus.txt.br`
+  const until = Date.now() + 5 * 60_000
+  for (;;) {
+    const r = await fetch(url, { method: 'HEAD', cache: 'no-store' }).catch(() => null)
+    if (r?.ok) return
+    if (Date.now() > until) throw new Error('the Tor network map is not available')
+    setNetState('connecting', '', 'Mycel is preparing the Tor network map (after an update, about a minute)…')
+    await new Promise((res) => setTimeout(res, 4000))
+  }
+}
+
 export function torTransport() {
   let client: Promise<Client> | null = null
 
   const open = (): Promise<Client> => {
     client ??= (async () => {
-      setNetState('connecting')
+      setNetState('connecting', '', 'Loading the private network…')
       try {
         // Le cœur d'abord : compiler les deux WebAssembly (3,6 et 5,4 Mo) en même temps fait
         // tomber la page sur une machine qui manque de mémoire.
         await (await import('./core')).core()
-        const tor = await import('../tor/webtor_wasm.js')
-        const wasm = await import('../tor/webtor_wasm_bg.wasm?url')
-        await tor.default({ module_or_path: wasm.default })
-        // Gestionnaire de panique, journaux limités aux avertissements, aléa vérifié.
-        tor.init()
-        tor.setConsensusUrl(`${location.origin}/mycel/tor`)
+        const tor = await loadWebtor()
+        await waitForDirectory()
+        setNetState('connecting', '', 'Checking the Tor network map and opening a circuit through 3 relays…')
         const c = (await withTimeout(
           new tor.TorClient(new tor.TorClientOptions(SNOWFLAKE)) as unknown as Promise<Client>,
           OPEN_TIMEOUT,
           'the Tor network did not answer',
         )) as Client
+        // Le client se crée même si la connexion a échoué : on attend un vrai circuit.
+        await withTimeout(c.waitForCircuit(), OPEN_TIMEOUT, 'no Tor circuit could be built')
         setNetState('ready')
         return c
       } catch (e) {

@@ -109,7 +109,7 @@ export default function Usage() {
             ['Spent', usd(total)],
             ['Answers', String(requests)],
             ['Tokens', tokens.toLocaleString()],
-            ['Balance', usd(balances.chat)],
+            ['Balance', balances.known ? usd(balances.chat) : '…'],
           ].map(([k, v]) => (
             <div key={k} className="bg-night p-5">
               <p className="label">{k}</p>

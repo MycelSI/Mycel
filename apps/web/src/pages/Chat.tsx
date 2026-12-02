@@ -479,7 +479,7 @@ export default function Chat() {
     if (cid === id) navigate('/')
   }
 
-  const free = balances.chat < 0.0005 && balances.freeNextAt > Date.now() / 1000
+  const free = balances.known && balances.chat < 0.0005 && balances.freeNextAt > Date.now() / 1000
   const isEmpty = !conv || conv.messages.length === 0
 
   return (
@@ -608,7 +608,7 @@ export default function Chat() {
                 </span>
               </div>
             )}
-            {balances.chat < 0.0005 && (
+            {balances.known && balances.chat < 0.0005 && (
               <div className="mb-3 flex flex-wrap items-center gap-3 rounded-xl border border-slate/60 bg-slate-dim/30 px-4 py-3 text-[13px] text-mute">
                 {free
                   ? `Free answers used. They come back ${new Date(balances.freeNextAt * 1000).toLocaleString()}.`
@@ -702,7 +702,7 @@ export default function Chat() {
               </p>
             )}
             <p className="mt-2 text-center text-[11px] text-faint">
-              Balance {usdBalance(balances.chat)} · Each answer shows its cost and the enclave it came from.
+              Balance {balances.known ? usdBalance(balances.chat) : '…'} · Each answer shows its cost and the enclave it came from.
             </p>
           </div>
         </div>

@@ -17,26 +17,55 @@ export type NetMode = 'tor' | 'nym' | 'direct'
 export type NetState = 'off' | 'connecting' | 'ready' | 'failed'
 
 const KEY = 'mycel.net'
+/** Connexion directe pour cet onglet seulement (« Continue without Tor ») : le choix enregistré
+ *  ne change pas, la prochaine ouverture repasse par Tor. */
+const ONCE_KEY = 'mycel.net.once'
 export const ON_ONION = location.hostname.endsWith('.onion')
 
 export function netMode(): NetMode {
   if (ON_ONION) return 'direct'
+  if (sessionStorage.getItem(ONCE_KEY) === 'direct') return 'direct'
   const v = localStorage.getItem(KEY)
   return v === 'nym' || v === 'direct' ? v : 'tor'
+}
+
+/** Le réseau enregistré (sans tenir compte d'un passage en direct pour cet onglet). */
+export function savedNetMode(): NetMode {
+  const v = localStorage.getItem(KEY)
+  return v === 'nym' || v === 'direct' ? v : 'tor'
+}
+
+/** Cet onglet passe en direct malgré le choix enregistré. */
+export function directThisTab(): boolean {
+  return !ON_ONION && sessionStorage.getItem(ONCE_KEY) === 'direct' && savedNetMode() !== 'direct'
 }
 
 /** Change de réseau : la page est rechargée, pour qu'aucune requête ne passe par l'ancien. */
 export function setNetMode(m: NetMode) {
   localStorage.setItem(KEY, m)
+  sessionStorage.removeItem(ONCE_KEY)
   location.reload()
 }
 
-type Snapshot = { mode: NetMode; state: NetState; error: string }
-let snapshot: Snapshot = { mode: netMode(), state: 'off', error: '' }
+/** Continue sans Tor pour cet onglet (plus rapide, moins privé : Mycel voit l'adresse IP). */
+export function continueDirectThisTab() {
+  sessionStorage.setItem(ONCE_KEY, 'direct')
+  location.reload()
+}
+
+/** Revient au réseau enregistré dans cet onglet. */
+export function backToSavedNetwork() {
+  sessionStorage.removeItem(ONCE_KEY)
+  location.reload()
+}
+
+type Snapshot = { mode: NetMode; state: NetState; error: string; step: string }
+let snapshot: Snapshot = { mode: netMode(), state: 'off', error: '', step: '' }
 const listeners = new Set<() => void>()
 
-export function setNetState(state: NetState, error = '') {
-  snapshot = { ...snapshot, state, error }
+/** `step` : l'étape en cours, affichée pendant la connexion. */
+export function setNetState(state: NetState, error = '', step = '') {
+  snapshot = { ...snapshot, state, error, step }
   listeners.forEach((l) => l())
 }
 

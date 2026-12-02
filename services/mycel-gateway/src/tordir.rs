@@ -140,15 +140,61 @@ fn split_microdescs(text: &str) -> Vec<(String, String)> {
     out
 }
 
-/// Tâche de fond : tient la carte à jour.
-pub async fn keep_fresh(dir: std::sync::Arc<TorDir>, http: reqwest::Client) {
+/// Âge maximal d'une carte enregistrée reprise au démarrage (le navigateur refuse un consensus
+/// plus de 6 h après sa fin de validité, qui suit sa publication de 3 h).
+const SAVED_MAX_AGE: Duration = Duration::from_secs(6 * 3600);
+const NAMES: [&str; 3] = [
+    "consensus.txt.br",
+    "microdescriptors.txt.br",
+    "authority-certs.txt.br",
+];
+
+/// Reprend la dernière carte enregistrée : servie tout de suite après un redémarrage, au lieu
+/// de quelques minutes d'attente (l'application ne pouvait pas ouvrir Tor pendant ce temps).
+fn load_saved(store: &std::path::Path) -> Option<Files> {
+    let read = |name: &str| -> Option<Bytes> {
+        let path = store.join(name);
+        let age = std::fs::metadata(&path)
+            .ok()?
+            .modified()
+            .ok()?
+            .elapsed()
+            .ok()?;
+        (age < SAVED_MAX_AGE).then(|| std::fs::read(&path).ok().map(Bytes::from))?
+    };
+    Some(Files {
+        consensus: Some(read(NAMES[0])?),
+        microdescriptors: Some(read(NAMES[1])?),
+        certs: Some(read(NAMES[2])?),
+    })
+}
+
+/// Enregistre un fichier (écrit à côté puis renommé : jamais à moitié écrit).
+fn save(store: &std::path::Path, name: &str, data: &Bytes) {
+    let tmp = store.join(format!("{name}.tmp"));
+    if std::fs::create_dir_all(store).is_ok() && std::fs::write(&tmp, data).is_ok() {
+        let _ = std::fs::rename(&tmp, store.join(name));
+    }
+}
+
+/// Tâche de fond : tient la carte à jour, et l'enregistre dans `store`.
+pub async fn keep_fresh(
+    dir: std::sync::Arc<TorDir>,
+    http: reqwest::Client,
+    store: std::path::PathBuf,
+) {
+    if let Some(saved) = load_saved(&store) {
+        *dir.files.write().await = saved;
+    }
     let mut mds: HashMap<String, String> = HashMap::new();
     let mut certs_at: Option<Instant> = None;
     loop {
         if certs_at.is_none_or(|t| t.elapsed() >= CERTS_EVERY)
             && let Some(certs) = fetch(&http, "/tor/keys/all").await
         {
-            dir.files.write().await.certs = Some(brotli(&certs));
+            let certs = brotli(&certs);
+            save(&store, NAMES[2], &certs);
+            dir.files.write().await.certs = Some(certs);
             certs_at = Some(Instant::now());
         }
         if let Some(consensus) = fetch(&http, "/tor/status-vote/current/consensus-microdesc").await
@@ -188,9 +234,12 @@ pub async fn keep_fresh(dir: std::sync::Arc<TorDir>, http: reqwest::Client) {
                 .filter_map(|d| mds.get(d))
                 .map(String::as_str)
                 .collect();
+            let (consensus, body) = (brotli(&consensus), brotli(&body));
+            save(&store, NAMES[0], &consensus);
+            save(&store, NAMES[1], &body);
             let mut files = dir.files.write().await;
-            files.consensus = Some(brotli(&consensus));
-            files.microdescriptors = Some(brotli(&body));
+            files.consensus = Some(consensus);
+            files.microdescriptors = Some(body);
         }
         tokio::time::sleep(REFRESH_EVERY).await;
     }

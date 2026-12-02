@@ -5,6 +5,7 @@ import { loadSession, type Session } from './lib/session'
 import { ThemeToggle } from './lib/theme'
 import { setUi, useUi } from './lib/ui'
 import { Link, usePath } from './router'
+import NetworkGate from './components/NetworkGate'
 import Tutorial from './components/Tutorial'
 import Billing from './pages/Billing'
 import Chat from './pages/Chat'
@@ -84,7 +85,7 @@ function Sidebar() {
       <Link href="/billing" className="m-2.5 rounded-lg border border-rule p-3 transition hover:border-slate" title={`Balance ${usdBalance(balances.chat)}`}>
         <span className={`${fullBlock} text-[11px] uppercase tracking-[0.14em] text-faint`}>Balance</span>
         <span className={`block font-mono text-[12px] text-ink ${navCollapsed ? '' : 'lg:mt-1 lg:text-[16px]'}`}>
-          {navCollapsed ? usd(balances.chat) : usdBalance(balances.chat)}
+          {!balances.known ? '…' : navCollapsed ? usd(balances.chat) : usdBalance(balances.chat)}
         </span>
         {balances.pay > 0 && <span className={`mt-0.5 ${fullBlock} text-[12px] text-mint`}>+{usd(balances.pay)} arriving</span>}
         <span className={`mt-1 ${fullBlock} truncate text-[12px] text-faint`}>
@@ -115,15 +116,19 @@ function Page() {
 export default function App() {
   const [session, setSession] = useState<Session | null>(loadSession)
   if (!session) return <Connect onSession={setSession} />
+  // Rien ne part vers Mycel avant que Tor soit prêt (ou que l'utilisateur ait choisi de s'en
+  // passer pour cet onglet).
   return (
-    <AppProvider session={session} onSession={setSession}>
-      <div className="flex h-full overflow-hidden">
-        <Sidebar />
-        <main className="min-w-0 flex-1 overflow-hidden">
-          <Page />
-        </main>
-      </div>
-      <Tour />
-    </AppProvider>
+    <NetworkGate>
+      <AppProvider session={session} onSession={setSession}>
+        <div className="flex h-full overflow-hidden">
+          <Sidebar />
+          <main className="min-w-0 flex-1 overflow-hidden">
+            <Page />
+          </main>
+        </div>
+        <Tour />
+      </AppProvider>
+    </NetworkGate>
   )
 }

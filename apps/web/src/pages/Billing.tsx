@@ -300,7 +300,7 @@ export default function Billing() {
       setAutoStep('')
     }
   }
-  const reminder = refill.mode === 'reminder' && balances.chat < refill.below
+  const reminder = refill.mode === 'reminder' && balances.known && balances.chat < refill.below
   const movable = ROUND.filter((n) => n <= balances.pay)
   const moveMode = data.settings.autoMove ?? 'instant'
 
@@ -343,7 +343,7 @@ export default function Billing() {
         <div className="mt-8 grid gap-px overflow-hidden rounded-xl border border-rule bg-rule sm:grid-cols-3">
           <div className="bg-night p-5">
             <p className="label">Balance</p>
-            <p className="mt-2 font-mono text-2xl text-ink">{usd(balances.chat)}</p>
+            <p className="mt-2 font-mono text-2xl text-ink">{balances.known ? usd(balances.chat) : '…'}</p>
             <p className="mt-1 text-[12px] text-faint">What your chats and API keys spend.</p>
           </div>
           <div className="bg-night p-5">
