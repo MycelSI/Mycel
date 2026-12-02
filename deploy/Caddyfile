@@ -58,9 +58,20 @@
 	}
 }
 
+# Politiques de contenu : seuls les scripts du site s'exécutent (un script injecté serait
+# refusé). L'application a besoin en plus du WebAssembly (cœur Rust, Tor), de workers (pdf.js,
+# Nym) et de connexions HTTPS / WebSocket (Tor, portefeuilles).
+(csp_landing) {
+	header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://api.{$MYCEL_DOMAIN}; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+}
+(csp_app) {
+	header Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' https: wss:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+}
+
 {$MYCEL_DOMAIN} {
 	root * /srv/landing
 	import static
+	import csp_landing
 }
 
 www.{$MYCEL_DOMAIN} {
@@ -71,6 +82,7 @@ www.{$MYCEL_DOMAIN} {
 app.{$MYCEL_DOMAIN} {
 	root * /srv/app
 	import static
+	import csp_app
 	# Carte du réseau Tor pour le client Tor de la page (lib/tor.ts). Servie à la même adresse
 	# que l'app ; le navigateur la vérifie (signatures des autorités Tor).
 	handle /mycel/tor/* {
@@ -104,6 +116,7 @@ http://:8081 {
 	}
 	handle {
 		root * /srv/app
+		import csp_app
 		header X-Frame-Options DENY
 		handle /assets/* {
 			header Cache-Control "public, max-age=31536000, immutable"

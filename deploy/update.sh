@@ -10,9 +10,13 @@ if [ -f /tmp/mycel-gateway.tar.gz ]; then gunzip -c /tmp/mycel-gateway.tar.gz | 
 install -m 0644 compose.yaml compose.tunnel.yaml Caddyfile /opt/mycel/
 mkdir -p /opt/mycel/tor
 install -m 0644 tor/Dockerfile tor/torrc /opt/mycel/tor/
-rm -rf /opt/mycel/www/app.old
-[ -d /opt/mycel/www/app ] && mv /opt/mycel/www/app /opt/mycel/www/app.old
-mv /tmp/app /opt/mycel/www/app
+# Application web : remplacée seulement si une nouvelle version a été envoyée (sinon l'ancienne
+# serait retirée sans rien à mettre à la place).
+if [ -d /tmp/app ]; then
+  rm -rf /opt/mycel/www/app.old
+  if [ -d /opt/mycel/www/app ]; then mv /opt/mycel/www/app /opt/mycel/www/app.old; fi
+  mv /tmp/app /opt/mycel/www/app
+fi
 chmod -R a+rX /opt/mycel/www
 cd /opt/mycel
 # Image Tor : Alpine et le paquet tor, construite ici (quelques secondes, sans compilation).
