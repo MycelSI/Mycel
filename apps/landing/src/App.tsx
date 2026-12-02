@@ -3,6 +3,7 @@ import { Footer } from './components/parts'
 import Api from './pages/Api'
 import { About, Security, Status } from './pages/Company'
 import Home from './pages/Home'
+import Nodes from './pages/Nodes'
 import { ModelPage, Models } from './pages/ModelsPages'
 import { ArticlePage, Learn, NotFound, Soon } from './pages/Other'
 import Pricing from './pages/Pricing'
@@ -24,6 +25,7 @@ function Page({ path }: { path: string }) {
   if (p === '/soon') return <Soon />
   if (p === '/learn') return <Learn />
   if (p.startsWith('/learn/')) return <ArticlePage slug={p.slice('/learn/'.length)} />
+  if (p === '/nodes') return <Nodes />
   if (p === '/about') return <About />
   if (p === '/security') return <Security />
   if (p === '/status') return <Status />

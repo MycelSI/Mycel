@@ -436,7 +436,7 @@ impl TorClient {
                 .as_ref()
                 .cloned()
                 .unwrap_or_else(|| SNOWFLAKE_FINGERPRINT_PRIMARY.to_string()),
-            BridgeType::WebTunnel { .. } => self
+            BridgeType::WebTunnel { .. } | BridgeType::MycelNode { .. } => self
                 .options
                 .bridge_fingerprint
                 .as_ref()
@@ -491,6 +491,12 @@ impl TorClient {
                             .to_string(),
                     ));
                 }
+            }
+            BridgeType::MycelNode { url } => {
+                self.log(&format!("Connecting via Mycel node {}", url), LogType::Info);
+                let stream = crate::mycel_node::MycelNodeStream::connect(url).await?;
+                self.log("Connected to Mycel node bridge", LogType::Success);
+                self.create_channel_from_stream(stream, rsa_id).await?
             }
             BridgeType::SnowflakeWebRtc { broker_url } => {
                 self.log("Connecting via Snowflake (WebRTC)", LogType::Info);

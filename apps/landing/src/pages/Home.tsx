@@ -167,7 +167,7 @@ function Node() {
           ))}
         </svg>
         <div className="relative max-w-2xl">
-          <p className="label">Mycel nodes · early access</p>
+          <p className="label">Mycel nodes</p>
           <h2 className="mt-4 text-3xl font-medium tracking-tight sm:text-4xl">Run a node. Make the network anonymous for everyone.</h2>
           <p className="mt-5 text-[16px] leading-relaxed text-mute">
             A Mycel node is a small program you install in one command. It becomes one of the doors
@@ -177,11 +177,11 @@ function Node() {
             take over as they join, and the network becomes decentralized.
           </p>
           <div className="mt-7 flex flex-wrap items-center gap-4">
-            <Link href="/learn/run-a-mycel-node" className="rounded-full bg-ink px-6 py-3 text-[15px] font-medium text-night transition hover:bg-glow">
+            <Link href="/nodes" className="rounded-full bg-ink px-6 py-3 text-[15px] font-medium text-night transition hover:bg-glow">
               Run a Mycel node
             </Link>
-            <Link href="/soon" className="text-[14px] text-mute underline decoration-faint underline-offset-4 hover:text-ink">
-              See the roadmap
+            <Link href="/learn/run-a-mycel-node" className="text-[14px] text-mute underline decoration-faint underline-offset-4 hover:text-ink">
+              How nodes work
             </Link>
           </div>
         </div>

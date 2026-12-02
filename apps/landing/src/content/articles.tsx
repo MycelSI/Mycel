@@ -365,47 +365,56 @@ export const articles: Article[] = [
     body: () => (
       <>
         <p>
-          A Mycel node is a small program you run on any computer or server that stays online. It is
-          one of the doors through which people reach Mycel over Tor. It carries sealed bytes only: it
-          never sees a message, never runs a model, and never learns who is talking to Mycel.
+          A Mycel node is a small program you run on a server that stays online. It is one of the doors
+          through which the Mycel app enters the Tor network. It carries sealed bytes only: it never sees
+          a message, never runs a model, and never learns what anyone says.
         </p>
         <h2>Why nodes matter</h2>
         <p>
-          Today the app enters the Tor network through public bridges run by the Tor Project, and Mycel
-          runs the relay to the enclaves — a hybrid setup. Every independent node adds a door that we
-          don’t control. With enough of them, no single operator, us included, sees a meaningful share
-          of the traffic: the network becomes decentralized and harder to watch or block.
+          Until there are enough nodes, the app enters the Tor network through a public bridge run by the
+          Tor Project, and Mycel runs the relay to the enclaves — a hybrid setup. Every independent node
+          adds a door that we don’t control. With enough of them, no single operator, us included, sees a
+          meaningful share of the traffic: the network becomes decentralized and harder to watch or block.
         </p>
         <h2>What a node does</h2>
         <ul>
           <li>
-            It runs a Tor bridge with the WebTunnel transport: to the outside world it looks like an
-            ordinary HTTPS website.
+            It runs a private Tor bridge, reached by the browser over a secure WebSocket: to the outside
+            world it looks like an ordinary HTTPS website.
           </li>
           <li>
-            The Mycel app picks bridges among registered nodes at random. Traffic through a node is
-            encrypted three times over by Tor and once more for the enclave.
+            The Mycel app picks bridges among online nodes at random. Traffic through a node is encrypted
+            by Tor end to end with the bridge, three times over across the Tor relays, and once more for
+            the enclave.
           </li>
-          <li>It needs very little: a public IP address, a few hundred MB of RAM, ports 80 and 443.</li>
+          <li>
+            Like any first Tor relay, a node sees the IP address of the people who connect through it — but
+            never what they send, nor where it goes.
+          </li>
+          <li>It needs very little: a Linux server with Docker, a public IP address, ports 80 and 443.</li>
         </ul>
         <h2>How it works</h2>
         <ol>
-          <li>Install the node with one command in a terminal (Linux, macOS, Windows with Docker).</li>
-          <li>Link it to your wallet address with a signature — no email, no name.</li>
-          <li>Leave it running. Mycel checks every node regularly to confirm it is reachable and working.</li>
-          <li>Follow uptime and traffic carried from your Mycel account, on the website.</li>
+          <li>
+            Install the node with one command in a terminal:{' '}
+            <code>curl -fsSL https://mycels.xyz/node/install.sh | sh -s -- 0xYOUR_WALLET</code>
+          </li>
+          <li>Open the link it prints and sign with your wallet — no email, no name, no transaction.</li>
+          <li>Leave it running. Mycel checks every node every 10 minutes, the way the app connects to it.</li>
+          <li>
+            Follow its uptime on the <Link href="/nodes">nodes page</Link>, or in the terminal with{' '}
+            <code>~/mycel-node/mycel-node status</code>.
+          </li>
         </ol>
         <h2>Rewards</h2>
         <p>
-          The plan is for part of Mycel’s revenue to go to the nodes that carry the network, measured
-          from those regular checks. How rewards work is still being defined and nothing here is an
-          offer — early nodes are recorded from day one.
+          How nodes will be rewarded is still being defined, and nothing here is an offer or a promise.
+          What is measured from day one is each node’s uptime, from those regular checks.
         </p>
-        <h2>Early access</h2>
+        <h2>Get started</h2>
         <p>
-          The node software is opening in early access. Follow{' '}
-          <a href="https://x.com/Mycelsi">@Mycelsi</a> for the install command, or open the Mining page
-          in the app to register your address.
+          Everything is on the <Link href="/nodes">nodes page</Link>: the install command, registration, and
+          your nodes’ status. The node’s source code is in the Mycel repository.
         </p>
       </>
     ),

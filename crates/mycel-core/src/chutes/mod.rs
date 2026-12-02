@@ -628,9 +628,9 @@ impl Client {
         if !buf.is_empty() {
             parser.feed(String::from_utf8_lossy(&buf).trim_end(), &mut on_text)?;
         }
-        // Connexion coupée avant `[DONE]` : la réponse est incomplète (et l'usage manque). On ne
-        // la présente pas comme une réponse terminée.
-        if !parser.done {
+        // Connexion coupée avant la fin (ni raison de fin, ni usage, ni `[DONE]`) : la réponse est
+        // incomplète. On ne la présente pas comme une réponse terminée.
+        if !parser.finished {
             return Err(Error::Other("réponse interrompue avant la fin".into()));
         }
 
@@ -920,6 +920,9 @@ struct StreamParser {
     usage: Option<serde_json::Value>,
     balance: Option<BalanceNotice>,
     done: bool,
+    /// Fin de réponse vue (raison de fin, usage final ou `[DONE]`) : sinon, la réponse a été
+    /// coupée en route.
+    finished: bool,
 }
 
 impl StreamParser {
@@ -931,6 +934,7 @@ impl StreamParser {
             usage: None,
             balance: None,
             done: false,
+            finished: false,
         }
     }
 
@@ -941,6 +945,7 @@ impl StreamParser {
         };
         if raw == "[DONE]" {
             self.done = true;
+            self.finished = true;
             return Ok(true);
         }
         let Ok(event) = serde_json::from_str::<serde_json::Value>(raw) else {
@@ -970,6 +975,10 @@ impl StreamParser {
                 let Some(inner) = inner.strip_prefix("data: ").map(str::trim) else {
                     continue;
                 };
+                if inner == "[DONE]" {
+                    self.finished = true;
+                    continue;
+                }
                 let Ok(v) = serde_json::from_str::<serde_json::Value>(inner) else {
                     continue;
                 };
@@ -977,13 +986,18 @@ impl StreamParser {
                     self.text.push_str(t);
                     on_text(t);
                 }
+                if v["choices"][0]["finish_reason"].is_string() {
+                    self.finished = true;
+                }
                 if v["usage"].is_object() {
                     self.usage = Some(v["usage"].clone());
+                    self.finished = true;
                 }
             }
         } else if event["usage"].is_object() {
             // Événement en clair prévu par la référence Chutes, pas encore observé en pratique.
             self.usage = Some(event["usage"].clone());
+            self.finished = true;
         } else if let Some(e) = event["mycel_error"].as_str() {
             // Message de la passerelle, en clair (solde épuisé, par exemple).
             // Texte de la passerelle tel quel (en anglais) : l'app l'affiche directement.

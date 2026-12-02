@@ -83,9 +83,11 @@ app.{$MYCEL_DOMAIN} {
 	root * /srv/app
 	import static
 	import csp_app
-	# Carte du réseau Tor pour le client Tor de la page (lib/tor.ts). Servie à la même adresse
-	# que l'app ; le navigateur la vérifie (signatures des autorités Tor).
-	handle /mycel/tor/* {
+	# Carte du réseau Tor pour le client Tor de la page (lib/tor.ts), et ponts des nœuds Mycel.
+	# Servis à la même adresse que l'app (Tor n'est pas encore ouvert) ; le navigateur vérifie la
+	# carte (signatures des autorités Tor), et chaque pont (empreinte, dans la poignée de main Tor).
+	@tormap path /mycel/tor/* /mycel/nodes/bridges
+	handle @tormap {
 		reverse_proxy gateway:8080 {
 			header_up -X-Forwarded-For
 			header_up -X-Real-IP
@@ -137,6 +139,11 @@ api.{$MYCEL_DOMAIN} {
 	# Pages d'admin : jamais depuis Internet. On y accède par le tunnel SSH (127.0.0.1:8080).
 	handle /mycel/admin/* {
 		respond 404
+	}
+	# Installation d'un nœud Mycel : il demande son adresse IP publique (renvoyée, jamais notée).
+	handle /mycel/nodes/whoami {
+		header Cache-Control no-store
+		respond "{remote_host}"
 	}
 	handle {
 		reverse_proxy gateway:8080 {

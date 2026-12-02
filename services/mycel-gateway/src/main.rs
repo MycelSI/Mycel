@@ -39,6 +39,7 @@ mod billing;
 mod credits;
 mod executor;
 mod invoices;
+mod nodes;
 mod reconcile;
 mod swaps;
 mod tordir;
@@ -75,6 +76,8 @@ const BALANCE_EXHAUSTED_EVENT: &str = "\n\ndata: {\"mycel_error\": \"solde épui
 const PRICES_REFRESH: Duration = Duration::from_secs(5 * 60);
 /// Limites documentées par Chutes, par compte : on reste en dessous.
 const INSTANCES_PER_MINUTE: usize = 10;
+/// Enregistrements de nœuds (chacun lance des sondes sortantes) : par minute, pour tous.
+const NODE_REGISTRATIONS_PER_MINUTE: usize = 10;
 const EVIDENCE_PER_MINUTE: usize = 60;
 /// Limites par jeton d'accès, pour qu'un utilisateur ne puisse pas bloquer les autres.
 /// Un message coûte environ 4 requêtes (modèles, instances, preuve, envoi).
@@ -338,6 +341,9 @@ struct AppState {
     /// partagée couvre ces instances (le stock de nonces, lui, change chaque minute).
     offered: std::sync::Mutex<HashMap<String, OfferedInstances>>,
     meter: Arc<usage::Meter>,
+    /// Ponts Tor des nœuds Mycel (voir [`nodes`]).
+    nodes: Arc<nodes::Nodes>,
+    node_window: Mutex<Window>,
 }
 
 type Shared = Arc<AppState>;
@@ -515,6 +521,59 @@ fn authorize_admin(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError
             "invalid admin token",
         ))
     }
+}
+
+/// Enregistrement d'un nœud : signature du portefeuille, puis le nœud est joint pour vérifier.
+async fn node_register(
+    State(state): State<Shared>,
+    Json(req): Json<nodes::Registration>,
+) -> Result<Response, ApiError> {
+    if let Err(wait) = state.node_window.lock().await.try_hit() {
+        return Err(ApiError::rate_limited(wait));
+    }
+    state
+        .nodes
+        .register(&req)
+        .await
+        .map_err(|(status, message)| {
+            ApiError::new(
+                StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
+                message,
+            )
+        })?;
+    Ok(Json(serde_json::json!({ "registered": true })).into_response())
+}
+
+/// Quelques ponts en ligne, pour le client Tor de l'application (public).
+async fn node_bridges(State(state): State<Shared>) -> Response {
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({ "bridges": state.nodes.bridges() })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct NodeStatsQuery {
+    wallet: String,
+}
+
+/// Nœuds d'un portefeuille et leur disponibilité (public : tableau de bord du site).
+async fn node_stats(
+    State(state): State<Shared>,
+    axum::extract::Query(q): axum::extract::Query<NodeStatsQuery>,
+) -> Result<Response, ApiError> {
+    let wallet = parse_wallet(&q.wallet)?;
+    let wallet = format!("{wallet:#x}");
+    Ok(Json(serde_json::json!({
+        "wallet": wallet,
+        "nodes": state.nodes.stats(&wallet),
+    }))
+    .into_response())
+}
+
+async fn node_summary(State(state): State<Shared>) -> Response {
+    Json(state.nodes.summary()).into_response()
 }
 
 /// Carte du réseau Tor pour l'application (public). Le navigateur la vérifie lui-même.
@@ -2547,6 +2606,10 @@ fn app(state: Shared) -> Router {
         .route("/mycel/autorefill/link", post(autorefill_link))
         .route("/mycel/autorefill/unlink", post(autorefill_unlink))
         .route("/mycel/autorefill/pull", post(autorefill_pull))
+        .route("/mycel/nodes/register", post(node_register))
+        .route("/mycel/nodes/bridges", get(node_bridges))
+        .route("/mycel/nodes/stats", get(node_stats))
+        .route("/mycel/nodes/summary", get(node_summary))
         .route("/e2e/invoke", post(invoke))
         .route(
             "/mycel/nras/gpu",
@@ -2617,6 +2680,16 @@ async fn main() {
         eprintln!("dossier de données {} : {e}", cfg.data_dir.display());
         std::process::exit(1);
     }
+    let nodes = match nodes::Nodes::open(
+        &cfg.data_dir.join("nodes.sqlite"),
+        crate::env_set("MYCEL_NODES_ALLOW_PRIVATE").is_some(),
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("base des nœuds : {e}");
+            std::process::exit(1);
+        }
+    };
     let ledger = match Ledger::open(&cfg.data_dir.join("ledger.sqlite")) {
         Ok(l) => l,
         Err(e) => {
@@ -2710,7 +2783,10 @@ async fn main() {
         tordir: Arc::new(tordir::TorDir::default()),
         offered: std::sync::Mutex::new(HashMap::new()),
         meter,
+        nodes,
+        node_window: Mutex::new(Window::new(NODE_REGISTRATIONS_PER_MINUTE)),
     });
+    tokio::spawn(nodes::run(state.nodes.clone()));
 
     tokio::spawn(keep_pools_warm(state.clone()));
     tokio::spawn(keep_evidence_warm(state.clone()));

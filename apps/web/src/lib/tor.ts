@@ -1,6 +1,6 @@
 // Tor dans la page (webtor, third_party/webtor-rs, corrigé par Mycel) : connexion au réseau Tor
-// par un pont Snowflake du Tor Project, circuit à trois relais tirés par le navigateur, TLS
-// jusqu'à la passerelle Mycel. La carte du réseau est servie par Mycel (/mycel/tor) mais vérifiée
+// par un pont (un nœud Mycel s'il y en a en ligne, sinon le pont Snowflake du Tor Project),
+// circuit à trois relais tirés par le navigateur, TLS jusqu'à la passerelle Mycel. La carte du réseau est servie par Mycel (/mycel/tor) mais vérifiée
 // ici : signée par les autorités Tor, sinon refusée.
 import { setNetState } from './network'
 
@@ -19,6 +19,10 @@ type Client = {
 const SNOWFLAKE = 'wss://snowflake.torproject.net/'
 /** Ouverture du réseau Tor : au-delà, on le dit (en pratique : 3 à 10 s). */
 const OPEN_TIMEOUT = 60_000
+/** Un nœud Mycel qui ne répond pas dans ce délai est laissé pour le suivant (ou Snowflake). */
+const NODE_TIMEOUT = 20_000
+/** Nœuds Mycel essayés avant de passer au pont Snowflake. */
+const NODES_TRIED = 2
 /** Délai pour recevoir le début d'une réponse. */
 const HEAD_TIMEOUT = 60_000
 
@@ -75,6 +79,27 @@ async function waitForDirectory() {
   }
 }
 
+type NodeBridge = { url: string; fingerprint: string }
+
+/** Ponts des nœuds Mycel en ligne, tirés au hasard par la passerelle (même adresse que l'app :
+ *  la requête ne passe pas par Tor, qui n'est pas encore ouvert). Un pont choisi à la main
+ *  (essai d'un opérateur : localStorage « mycel.tor.bridge ») passe en premier. */
+async function nodeBridges(): Promise<NodeBridge[]> {
+  const forced: NodeBridge[] = []
+  try {
+    const f = JSON.parse(localStorage.getItem('mycel.tor.bridge') ?? 'null')
+    if (f?.url && f?.fingerprint) forced.push(f)
+  } catch {
+    /* réglage illisible : ignoré */
+  }
+  const listed = await fetch(`${location.origin}/mycel/nodes/bridges`, { cache: 'no-store' })
+    .then((r) => (r.ok ? r.json() : { bridges: [] }))
+    .then((j: { bridges?: NodeBridge[] }) => j.bridges ?? [])
+    .catch(() => [] as NodeBridge[])
+  const valid = (b: NodeBridge) => /^wss?:\/\/[^/]+\/tor$/.test(b.url) && /^[0-9A-F]{40}$/i.test(b.fingerprint)
+  return [...forced, ...listed].filter(valid)
+}
+
 export function torTransport() {
   let client: Promise<Client> | null = null
 
@@ -87,14 +112,29 @@ export function torTransport() {
         await (await import('./core')).core()
         const tor = await loadWebtor()
         await waitForDirectory()
+        const connect = async (options: unknown, timeout: number) => {
+          const c = (await withTimeout(
+            new tor.TorClient(options as never) as unknown as Promise<Client>,
+            timeout,
+            'the Tor network did not answer',
+          )) as Client
+          // Le client se crée même si la connexion a échoué : on attend un vrai circuit.
+          await withTimeout(c.waitForCircuit(), timeout, 'no Tor circuit could be built')
+          return c
+        }
+        // Un nœud Mycel d'abord (pont tenu par la communauté), sinon le pont du Tor Project.
+        for (const b of (await nodeBridges()).slice(0, NODES_TRIED)) {
+          setNetState('connecting', '', 'Opening a circuit through a Mycel node and 3 Tor relays…')
+          try {
+            const c = await connect(tor.TorClientOptions.mycelNode(b.url, b.fingerprint), NODE_TIMEOUT)
+            setNetState('ready')
+            return c
+          } catch {
+            /* nœud injoignable : le suivant */
+          }
+        }
         setNetState('connecting', '', 'Checking the Tor network map and opening a circuit through 3 relays…')
-        const c = (await withTimeout(
-          new tor.TorClient(new tor.TorClientOptions(SNOWFLAKE)) as unknown as Promise<Client>,
-          OPEN_TIMEOUT,
-          'the Tor network did not answer',
-        )) as Client
-        // Le client se crée même si la connexion a échoué : on attend un vrai circuit.
-        await withTimeout(c.waitForCircuit(), OPEN_TIMEOUT, 'no Tor circuit could be built')
+        const c = await connect(new tor.TorClientOptions(SNOWFLAKE), OPEN_TIMEOUT)
         setNetState('ready')
         return c
       } catch (e) {

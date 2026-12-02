@@ -13,6 +13,7 @@ pub mod http;
 pub mod http_stream;
 pub mod isolation;
 pub mod kcp_stream;
+pub mod mycel_node;
 pub mod relay;
 pub mod retry;
 pub mod smux;

@@ -172,6 +172,14 @@ impl TorClientOptions {
         }
     }
 
+    /// Mycel: options for a Tor bridge run by a Mycel node (wss:// URL, bridge fingerprint)
+    #[wasm_bindgen(js_name = mycelNode)]
+    pub fn mycel_node(url: String, fingerprint: String) -> Self {
+        Self {
+            inner: NativeTorClientOptions::mycel_node(url, fingerprint),
+        }
+    }
+
     /// Create options for Snowflake bridge via WebRTC (more censorship resistant)
     #[wasm_bindgen(js_name = snowflakeWebRtc)]
     pub fn snowflake_webrtc() -> Self {
