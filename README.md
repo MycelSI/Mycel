@@ -50,6 +50,26 @@ d'autres clés si `MYCEL_CREDIT_KEYS_FINGERPRINT` est défini :
 MYCEL_CREDIT_KEYS_FINGERPRINT=8f2b1eb3c205c6f566c0ef136fd7e3fcd04bb9c885dd438b34f51e9c62b5632d
 ```
 
+## Anonymat réseau (Tor)
+
+Mycel ne garde aucune adresse IP, mais son serveur voit celle de qui se connecte. Pour la cacher
+à tout le monde, Mycel compris, on passe par son adresse .onion (application et API à la même
+adresse, voir `deploy/tor/`). Il n'y a pas de nœud de sortie : personne ne voit à la fois l'IP
+et Mycel.
+
+- **Application** : ouvrir l'adresse .onion dans Tor Browser.
+- **CLI et bibliothèque `mycel-core`** (clé d'API `myc_…` dans `MYCEL_TOKEN`) : avec Tor lancé
+  (port SOCKS 9050), tout passe par Tor, vérifications d'enclave comprises (Intel, NVIDIA,
+  Chutes) :
+  ```sh
+  ALL_PROXY=socks5h://127.0.0.1:9050 MYCEL_GATEWAY_URL=http://ADRESSE.onion \
+    mycel chat Qwen/Qwen3.6-27B-TEE "Bonjour"
+  ```
+  `socks5h` (avec le h) fait résoudre les noms par Tor : obligatoire pour une adresse .onion.
+
+La passerelle n'a pas de point d'entrée OpenAI en clair : elle ne voit jamais le texte. Le
+chiffrement se fait chez le client (CLI, `mycel-core`, application).
+
 ## Licence
 
 Mycel est un logiciel libre sous licence [GNU AGPL-3.0](LICENSE) (ou toute version ultérieure). Si vous faites tourner une version modifiée comme service, vous devez publier vos modifications.

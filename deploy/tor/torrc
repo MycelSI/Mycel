@@ -1,0 +1,20 @@
+# Service onion de Mycel.
+#
+# « Single onion » : le serveur, dont l'IP est publique de toute façon, ne cache pas sa propre
+# position et saute ses trois relais. L'utilisateur, lui, garde ses trois relais : il reste
+# anonyme, et chaque message arrive plus vite. Il n'y a pas de nœud de sortie : personne ne voit
+# à la fois l'IP de l'utilisateur et Mycel.
+HiddenServiceNonAnonymousMode 1
+HiddenServiceSingleHopMode 1
+# Obligatoire en mode single onion : ce Tor ne sert pas de client.
+SocksPort 0
+
+DataDirectory /var/lib/tor
+HiddenServiceDir /var/lib/tor/mycel
+HiddenServiceVersion 3
+# Port 80 de l'adresse .onion → Caddy (site onion, sans TLS : Tor chiffre déjà de bout en bout).
+HiddenServicePort 80 172.30.53.10:8081
+# Contre les attaques par épuisement (preuve de travail demandée aux clients en cas de saturation).
+HiddenServicePoWDefensesEnabled 1
+
+Log notice stdout

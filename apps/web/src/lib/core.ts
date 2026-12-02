@@ -2,8 +2,13 @@
 import init, * as mycel from '../wasm/mycel_web'
 import wasmUrl from '../wasm/mycel_web_bg.wasm?url'
 
-export const API_URL = 'https://api.mycels.xyz'
+/** Ouverte depuis l'adresse .onion, l'app appelle l'API à la même adresse : tout reste dans
+ *  Tor, sans nœud de sortie. */
+export const ON_ONION = location.hostname.endsWith('.onion')
+export const API_URL = ON_ONION ? location.origin : 'https://api.mycels.xyz'
 export const SITE_URL = 'https://mycels.xyz'
+/** Adresse .onion de Mycel (application et API). Vide tant que le service Tor n'est pas en ligne. */
+export const ONION_URL: string = ''
 /** Empreinte publiée des clés des crédits anonymes (README du dépôt). */
 export const CREDIT_KEYS_FINGERPRINT = '8f2b1eb3c205c6f566c0ef136fd7e3fcd04bb9c885dd438b34f51e9c62b5632d'
 

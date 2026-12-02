@@ -40,6 +40,9 @@ x509-parser = "0.18.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 dcap-qvl = "0.7.1"
+# CLI et API : proxy pris dans l'environnement (ALL_PROXY, HTTPS_PROXY), SOCKS compris. Avec
+# ALL_PROXY=socks5h://127.0.0.1:9050, tout passe par Tor, vérifications d'enclave comprises.
+reqwest = { version = "0.13.5", default-features = false, features = ["socks", "system-proxy"] }
 
 # Dans le navigateur : l'aléa vient de crypto.getRandomValues, et la vérification Intel TDX
 # utilise la cryptographie en Rust pur (pas de `ring`, qui demande un compilateur C).

@@ -75,8 +75,37 @@ services:
     security_opt: ["no-new-privileges:true"]
     restart: unless-stopped
     logging: *logs
+    networks:
+      default:
+      onion:
+        # Adresse fixe : c'est elle que vise le service onion (torrc).
+        ipv4_address: 172.30.53.10
+
+  # Adresse .onion de l'application et de l'API (voir tor/torrc). Construit sur place : Alpine et
+  # le paquet tor, sans compilation.
+  tor:
+    image: mycel-tor:latest
+    build: ./tor
+    depends_on: [caddy]
+    networks: [onion]
+    # La clé de l'adresse .onion : la perdre, c'est changer d'adresse. À sauvegarder.
+    volumes:
+      - tor_data:/var/lib/tor
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    logging: *logs
+
+networks:
+  onion:
+    ipam:
+      config:
+        - subnet: 172.30.53.0/24
 
 volumes:
   mycel_data:
   caddy_data:
   caddy_config:
+  tor_data:
