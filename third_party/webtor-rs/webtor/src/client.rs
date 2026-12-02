@@ -210,6 +210,27 @@ impl TorClient {
         self.http_client.request(request).await
     }
 
+    /// Mycel: like [`Self::request`], with the response handed over as it arrives (status and
+    /// headers, then each piece of the body).
+    pub async fn request_streaming(
+        &self,
+        method: Method,
+        url: &str,
+        headers: std::collections::HashMap<String, String>,
+        body: Option<Vec<u8>>,
+        on_event: &mut dyn FnMut(crate::http_stream::StreamEvent),
+    ) -> Result<()> {
+        let url = Url::parse(url)?;
+        let mut request = HttpRequest::new(url).with_method(method);
+        for (key, value) in headers {
+            request = request.with_header(&key, &value);
+        }
+        if let Some(body) = body {
+            request = request.with_body(body);
+        }
+        self.http_client.request_streaming(request, on_event).await
+    }
+
     /// Update the circuit by creating a new one
     /// The deadline parameter specifies the maximum time to wait for circuit creation
     pub async fn update_circuit(&self, deadline: Duration) -> Result<()> {

@@ -431,6 +431,59 @@ impl TorClient {
         })
     }
 
+    /// Mycel: HTTP request whose response is handed over as it arrives. `on_head(status,
+    /// [[name, value], ...])` is called once, then `on_data(Uint8Array)` for each piece of the
+    /// body. The promise resolves when the response is complete.
+    #[wasm_bindgen(js_name = requestStream)]
+    pub fn request_stream(
+        &self,
+        method: String,
+        url: String,
+        headers: JsValue,
+        body: Option<Vec<u8>>,
+        on_head: js_sys::Function,
+        on_data: js_sys::Function,
+    ) -> js_sys::Promise {
+        let client = match &self.inner {
+            Some(client) => client.clone(),
+            None => {
+                return future_to_promise(async move {
+                    Err(JsTorError::not_initialized().into_js_value())
+                });
+            }
+        };
+        future_to_promise(async move {
+            let method_parsed: http::Method = method
+                .parse()
+                .map_err(|e| JsValue::from_str(&format!("Invalid HTTP method: {}", e)))?;
+            let headers_map: std::collections::HashMap<String, String> =
+                if headers.is_undefined() || headers.is_null() {
+                    std::collections::HashMap::new()
+                } else {
+                    serde_wasm_bindgen::from_value(headers)
+                        .map_err(|e| JsValue::from_str(&format!("Invalid headers object: {}", e)))?
+                };
+            let mut on_event = |ev: webtor::http_stream::StreamEvent| match ev {
+                webtor::http_stream::StreamEvent::Head { status, headers } => {
+                    let list = js_sys::Array::new();
+                    for (k, v) in headers {
+                        list.push(&js_sys::Array::of2(&JsValue::from(k), &JsValue::from(v)));
+                    }
+                    let _ = on_head.call2(&JsValue::NULL, &JsValue::from(status), &list);
+                }
+                webtor::http_stream::StreamEvent::Data(d) => {
+                    let _ = on_data.call1(&JsValue::NULL, &js_sys::Uint8Array::from(&d[..]));
+                }
+                webtor::http_stream::StreamEvent::End => {}
+            };
+            client
+                .request_streaming(method_parsed, &url, headers_map, body, &mut on_event)
+                .await
+                .map_err(tor_error_to_js)?;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
     /// Make a one-time fetch request (static method)
     #[wasm_bindgen(js_name = fetchOneTime)]
     pub fn fetch_one_time(

@@ -141,6 +141,47 @@ impl TorHttpClient {
 
     /// Make an HTTP request through Tor
     pub async fn request(&self, request: HttpRequest) -> Result<HttpResponse> {
+        let url = request.url.clone();
+        let response_bytes = self.request_raw(request, None).await?;
+        parse_http_response(&response_bytes, url)
+    }
+
+    /// Mycel: makes an HTTP request and hands the response over as it arrives (status and
+    /// headers, then each piece of the body), for streamed answers.
+    pub async fn request_streaming(
+        &self,
+        request: HttpRequest,
+        on_event: &mut dyn FnMut(crate::http_stream::StreamEvent),
+    ) -> Result<()> {
+        let mut parser = crate::http_stream::ResponseParser::new();
+        let mut failure: Option<String> = None;
+        {
+            let mut sink = |bytes: &[u8]| {
+                if failure.is_some() {
+                    return;
+                }
+                match parser.feed(bytes) {
+                    Ok(events) => events.into_iter().for_each(&mut *on_event),
+                    Err(e) => failure = Some(e),
+                }
+            };
+            self.request_raw(request, Some(&mut sink)).await?;
+        }
+        if let Some(e) = failure {
+            return Err(TorError::http_request(e));
+        }
+        let events = parser.finish().map_err(TorError::http_request)?;
+        events.into_iter().for_each(on_event);
+        Ok(())
+    }
+
+    /// Sends the request and reads the raw response. With `sink`, each piece read is passed to
+    /// it as it arrives and nothing is kept (no size limit).
+    async fn request_raw(
+        &self,
+        request: HttpRequest,
+        mut sink: Option<&mut dyn FnMut(&[u8])>,
+    ) -> Result<Vec<u8>> {
         info!(
             "Making {} request to {} through Tor",
             request.method, request.url
@@ -192,7 +233,7 @@ impl TorHttpClient {
             {
                 // Wrap stream with TLS using rustls
                 let tls_stream = wrap_with_tls(stream, &host).await?;
-                execute_http_request(tls_stream, &request_bytes).await?
+                execute_http_request(tls_stream, &request_bytes, sink.as_deref_mut()).await?
             }
             #[cfg(target_arch = "wasm32")]
             {
@@ -213,7 +254,8 @@ impl TorHttpClient {
                             "TLS 1.3 connection established with {} (WASM/SubtleCrypto)",
                             host
                         );
-                        execute_http_request_wasm(&mut tls_stream, &request_bytes).await?
+                        execute_http_request_wasm(&mut tls_stream, &request_bytes, sink.as_deref_mut())
+                            .await?
                     }
                     Err(tls13_err) => {
                         warn!(
@@ -241,8 +283,12 @@ impl TorHttpClient {
                                     "TLS 1.2 connection established with {} (WASM/SubtleCrypto)",
                                     host
                                 );
-                                execute_http_request_wasm_tls12(&mut tls_stream, &request_bytes)
-                                    .await?
+                                execute_http_request_wasm_tls12(
+                                    &mut tls_stream,
+                                    &request_bytes,
+                                    sink.as_deref_mut(),
+                                )
+                                .await?
                             }
                             Err(tls12_err) => {
                                 warn!("TLS 1.2 handshake also failed with {}: {}", host, tls12_err);
@@ -256,7 +302,7 @@ impl TorHttpClient {
                 }
             }
         } else {
-            execute_http_request(stream, &request_bytes).await?
+            execute_http_request(stream, &request_bytes, sink.as_deref_mut()).await?
         };
 
         info!("Received {} bytes of HTTP response", response_bytes.len());
@@ -267,8 +313,7 @@ impl TorHttpClient {
             .maybe_prebuild_circuit(MAX_CIRCUITS, age_threshold)
             .await;
 
-        // Parse the HTTP response
-        parse_http_response(&response_bytes, request.url)
+        Ok(response_bytes)
     }
 
     /// Convenience method for GET requests
@@ -333,9 +378,10 @@ where
 
 /// Execute an HTTP request over a TLS stream in WASM using async methods
 #[cfg(target_arch = "wasm32")]
-async fn execute_http_request_wasm<T: WasmTlsStream>(
+async fn execute_http_request_wasm<'s, T: WasmTlsStream>(
     tls_stream: &mut T,
     request_bytes: &[u8],
+    mut sink: Option<&mut (dyn FnMut(&[u8]) + 's)>,
 ) -> Result<Vec<u8>> {
     tls_stream
         .tls_write(request_bytes)
@@ -353,6 +399,10 @@ async fn execute_http_request_wasm<T: WasmTlsStream>(
         match tls_stream.tls_read(&mut buf).await {
             Ok(0) => break,
             Ok(n) => {
+                if let Some(sink) = sink.as_deref_mut() {
+                    sink(&buf[..n]);
+                    continue;
+                }
                 response_bytes.extend_from_slice(&buf[..n]);
                 debug!("Read {} bytes (total: {})", n, response_bytes.len());
 
@@ -362,7 +412,7 @@ async fn execute_http_request_wasm<T: WasmTlsStream>(
                 }
             }
             Err(e) => {
-                if response_bytes.is_empty() {
+                if response_bytes.is_empty() && sink.is_none() {
                     return Err(TorError::http_request(format!(
                         "Failed to read response: {}",
                         e
@@ -379,18 +429,23 @@ async fn execute_http_request_wasm<T: WasmTlsStream>(
 
 /// Wrapper for TLS 1.2 streams to use with execute_http_request_wasm
 #[cfg(target_arch = "wasm32")]
-async fn execute_http_request_wasm_tls12<S>(
+async fn execute_http_request_wasm_tls12<'s, S>(
     tls_stream: &mut subtle_tls::TlsStream12<S>,
     request_bytes: &[u8],
+    sink: Option<&mut (dyn FnMut(&[u8]) + 's)>,
 ) -> Result<Vec<u8>>
 where
     S: futures::io::AsyncRead + futures::io::AsyncWrite + Unpin,
 {
-    execute_http_request_wasm(tls_stream, request_bytes).await
+    execute_http_request_wasm(tls_stream, request_bytes, sink).await
 }
 
 /// Execute an HTTP request over a stream and return the response bytes
-async fn execute_http_request<S>(mut stream: S, request_bytes: &[u8]) -> Result<Vec<u8>>
+async fn execute_http_request<'s, S>(
+    mut stream: S,
+    request_bytes: &[u8],
+    mut sink: Option<&mut (dyn FnMut(&[u8]) + 's)>,
+) -> Result<Vec<u8>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -412,6 +467,10 @@ where
         match stream.read(&mut buf).await {
             Ok(0) => break, // EOF
             Ok(n) => {
+                if let Some(sink) = sink.as_deref_mut() {
+                    sink(&buf[..n]);
+                    continue;
+                }
                 response_bytes.extend_from_slice(&buf[..n]);
                 debug!("Read {} bytes (total: {})", n, response_bytes.len());
 
@@ -422,7 +481,7 @@ where
                 }
             }
             Err(e) => {
-                if response_bytes.is_empty() {
+                if response_bytes.is_empty() && sink.is_none() {
                     return Err(TorError::http_request(format!(
                         "Failed to read response: {}",
                         e

@@ -10,6 +10,7 @@ pub mod config;
 pub mod directory;
 pub mod error;
 pub mod http;
+pub mod http_stream;
 pub mod isolation;
 pub mod kcp_stream;
 pub mod relay;
