@@ -62,7 +62,7 @@ et Mycel.
   (port SOCKS 9050), tout passe par Tor, vérifications d'enclave comprises (Intel, NVIDIA,
   Chutes) :
   ```sh
-  ALL_PROXY=socks5h://127.0.0.1:9050 MYCEL_GATEWAY_URL=http://ADRESSE.onion \
+  ALL_PROXY=socks5h://127.0.0.1:9050 MYCEL_GATEWAY_URL=http://zdjlskqf2jnzysmgl7up5epwsuomd7tfmneabri73zfx6mrlbudy2bad.onion \
     mycel chat Qwen/Qwen3.6-27B-TEE "Bonjour"
   ```
   `socks5h` (avec le h) fait résoudre les noms par Tor : obligatoire pour une adresse .onion.

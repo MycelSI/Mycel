@@ -71,6 +71,8 @@ www.{$MYCEL_DOMAIN} {
 app.{$MYCEL_DOMAIN} {
 	root * /srv/app
 	import static
+	# Tor Browser propose d'ouvrir l'adresse .onion (voir tor/torrc).
+	header Onion-Location "http://zdjlskqf2jnzysmgl7up5epwsuomd7tfmneabri73zfx6mrlbudy2bad.onion{uri}"
 }
 
 # Adresse .onion (voir tor/torrc) : l'application et l'API à la même adresse, donc sans CORS.

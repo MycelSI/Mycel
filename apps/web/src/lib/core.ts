@@ -8,7 +8,7 @@ export const ON_ONION = location.hostname.endsWith('.onion')
 export const API_URL = ON_ONION ? location.origin : 'https://api.mycels.xyz'
 export const SITE_URL = 'https://mycels.xyz'
 /** Adresse .onion de Mycel (application et API). Vide tant que le service Tor n'est pas en ligne. */
-export const ONION_URL: string = ''
+export const ONION_URL: string = 'http://zdjlskqf2jnzysmgl7up5epwsuomd7tfmneabri73zfx6mrlbudy2bad.onion'
 /** Empreinte publiée des clés des crédits anonymes (README du dépôt). */
 export const CREDIT_KEYS_FINGERPRINT = '8f2b1eb3c205c6f566c0ef136fd7e3fcd04bb9c885dd438b34f51e9c62b5632d'
 
