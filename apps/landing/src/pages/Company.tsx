@@ -45,8 +45,9 @@ export function About() {
         </p>
         <h2>Where it is going</h2>
         <p>
-          A web app first, then access through the Nym mixnet, images, voice and video, and a network
-          of community-run nodes that share in the revenue. <Link href="/soon">See the roadmap</Link>.
+          The web app with Tor built in is live. Next: a network of community-run nodes that become the
+          doors into Mycel and share in the revenue, then images, voice and video.{' '}
+          <Link href="/soon">See the roadmap</Link>.
         </p>
       </div>
     </>
@@ -87,8 +88,8 @@ export function Security() {
         </p>
         <h2>Known limits</h2>
         <p>
-          The things Mycel can still see today — timing, amounts, IP addresses until Nym access ships
-          — are listed openly in <Link href="/learn/what-mycel-can-still-see">What Mycel can still see</Link>.
+          The little Mycel can still see — that an account is active, when, and amounts — is listed
+          openly in <Link href="/learn/how-anonymous-is-mycel">How anonymous is Mycel?</Link>.
         </p>
         <h2>Reporting a vulnerability</h2>
         <p>

@@ -26,12 +26,12 @@ function Hero() {
           className="pointer-events-none w-full opacity-90 [mask-image:radial-gradient(ellipse_50%_50%_at_50%_45%,#000_55%,transparent_100%)]"
         />
         <h1 className="absolute left-1/2 top-[36%] w-[92vw] max-w-[1100px] -translate-x-1/2 -translate-y-1/2 text-center text-[min(5.3cqw,11vw)] font-normal leading-[1.02] tracking-[-0.035em] [text-shadow:0_2px_40px_rgb(5_8_12/0.7)]">
-          The AI no one can read
+          The anonymous AI no one can read
         </h1>
       </div>
       <div className="relative mx-auto max-w-3xl px-6 text-center" style={{ marginTop: 'calc(var(--w) * -0.035)' }}>
         <p className="mx-auto max-w-2xl font-mono text-[13px] text-mute sm:text-[14px]">
-          Encrypted on your device · Computed in GPU enclaves · Relayed by Mycel
+          Anonymous by default · Tor built in · Encrypted to GPU enclaves · Decentralized compute on Bittensor
         </p>
         <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
           <a
@@ -132,16 +132,17 @@ export default function Home() {
       <Hero />
       <Thread />
       <section className="mx-auto max-w-6xl px-6 pt-28">
-        <p className="label">No promises, just a list</p>
+        <p className="label">Anonymous, and here is why</p>
         <h2 className="mt-4 max-w-2xl text-3xl font-medium tracking-tight">What each party can actually see.</h2>
         <p className="mt-4 max-w-2xl text-mute">
-          Privacy claims are easy. Here is the exact picture today, including what isn’t hidden yet.
+          No account, no email, no logs. The app connects through Tor on its own, your messages are
+          sealed for a verified enclave, and your payments are cut off from your conversations.
         </p>
         <div className="mt-8">
           <SeenTable />
         </div>
-        <Link href="/learn/what-mycel-can-still-see" className="mt-5 inline-block text-[14px] text-mute hover:text-ink">
-          The details, and what we’re fixing →
+        <Link href="/learn/how-anonymous-is-mycel" className="mt-5 inline-block text-[14px] text-mute hover:text-ink">
+          How anonymous is Mycel? The full picture →
         </Link>
       </section>
       <Models />
@@ -166,17 +167,23 @@ function Node() {
           ))}
         </svg>
         <div className="relative max-w-2xl">
-          <p className="label">Coming soon · Mycel nodes</p>
-          <h2 className="mt-4 text-3xl font-medium tracking-tight sm:text-4xl">Lend your connection. Earn from the network.</h2>
+          <p className="label">Mycel nodes · early access</p>
+          <h2 className="mt-4 text-3xl font-medium tracking-tight sm:text-4xl">Run a node. Make the network anonymous for everyone.</h2>
           <p className="mt-5 text-[16px] leading-relaxed text-mute">
-            Soon anyone will be able to run a Mycel node on an ordinary computer: a small program that
-            relays encrypted traffic. It never sees a message and never runs a model — it only carries
-            sealed bytes, so no single operator, us included, carries all of it. Part of Mycel’s
-            revenue goes to the nodes that do.
+            A Mycel node is a small program you install in one command. It becomes one of the doors
+            through which people reach Mycel over Tor: it carries sealed bytes, never sees a message,
+            never runs a model. The more independent nodes there are, the less anyone — us included —
+            can tell who is talking. Today Mycel runs in hybrid mode, with public Tor bridges; nodes
+            take over as they join, and the network becomes decentralized.
           </p>
-          <Link href="/soon" className="mt-7 inline-block text-[14px] text-ink underline decoration-faint underline-offset-4 hover:decoration-mint">
-            See the roadmap
-          </Link>
+          <div className="mt-7 flex flex-wrap items-center gap-4">
+            <Link href="/learn/run-a-mycel-node" className="rounded-full bg-ink px-6 py-3 text-[15px] font-medium text-night transition hover:bg-glow">
+              Run a Mycel node
+            </Link>
+            <Link href="/soon" className="text-[14px] text-mute underline decoration-faint underline-offset-4 hover:text-ink">
+              See the roadmap
+            </Link>
+          </div>
         </div>
       </div>
     </section>
@@ -184,6 +191,23 @@ function Node() {
 }
 
 const faq: [string, React.ReactNode][] = [
+  [
+    'Is Mycel anonymous?',
+    <>
+      Yes, by design: no account, email or phone; the app reaches Mycel through Tor, so we don’t
+      see who you are; anonymous credits separate the account that pays from the one that talks.
+      With Tor Browser you can even load the app itself over Tor, at our onion address.{' '}
+      <Link href="/learn/how-anonymous-is-mycel">How anonymous is Mycel?</Link>
+    </>,
+  ],
+  [
+    'Is Mycel decentralized?',
+    <>
+      The AI runs on Bittensor’s decentralized compute network, in enclaves operated by independent
+      providers. The doors into Mycel are becoming decentralized too: anyone can run a Mycel node.{' '}
+      <Link href="/learn/run-a-mycel-node">Run a node</Link>.
+    </>,
+  ],
   [
     'Can Mycel read my conversations?',
     'No. Messages are encrypted on your device for one specific GPU enclave, after your device has checked that enclave’s hardware report. Mycel’s relay only forwards the encrypted bytes and has no key to open them.',
@@ -195,7 +219,7 @@ const faq: [string, React.ReactNode][] = [
       what anyone said. The weak point of any website is that its code is served on each visit, so a
       compromised server could try to serve altered code. Published build fingerprints, a desktop app
       and a browser extension are on the roadmap for that reason.{' '}
-      <Link href="/learn/what-mycel-can-still-see">What Mycel can still see</Link>.
+      <Link href="/learn/how-anonymous-is-mycel">How anonymous is Mycel?</Link>.
     </>,
   ],
   [

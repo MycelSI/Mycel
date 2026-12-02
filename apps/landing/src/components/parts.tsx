@@ -65,7 +65,8 @@ const seen: [string, string, string, string][] = [
   ['Your words and the answers', 'no', 'no', 'yes'],
   ['That an account is active, and when', 'yes', 'Mycel’s traffic only', 'no'],
   ['Which model, and roughly how much', 'yes', 'yes', 'yes'],
-  ['Your IP address', 'yes, until Nym', 'public list downloads', 'no'],
+  ['Your IP address while you chat', 'no (Tor built in)', 'no', 'no'],
+  ['That someone opened the website', 'like any website*', 'no', 'no'],
   ['Which payment funded a conversation', 'not with credits', 'no', 'no'],
   ['Your name, email or phone', 'never asked', 'no', 'no'],
 ]
@@ -119,7 +120,7 @@ export function Footer() {
         <div>
           <Logo />
           <p className="mt-4 max-w-xs text-sm leading-relaxed text-faint">
-            Encrypted on your device · Computed in GPU enclaves · Relayed by Mycel
+            Anonymous by default · Tor built in · Encrypted to GPU enclaves · Decentralized compute on Bittensor
           </p>
         </div>
         {groups.map((g) => (

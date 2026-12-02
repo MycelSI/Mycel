@@ -6,12 +6,13 @@ import { Link, useTitle } from '../router'
 const soon: [status: string, title: string, text: string][] = [
   ['Live', 'Text and code', 'Chat, reasoning and coding models, end-to-end encrypted to verified enclaves.'],
   ['Live', 'Anonymous credits', 'Blind-signed credits that separate the account that pays from the one that talks.'],
-  ['Next', 'Web app', 'Recovery phrase instead of a password, top-ups with a QR code, verified-enclave badge.'],
-  ['Next', 'Nym mixnet access', 'Your IP address hidden from the Mycel relay.'],
+  ['Live', 'Web app', 'Recovery phrase instead of a password, top-ups with a QR code, verified-enclave badge.'],
+  ['Live', 'Tor built into the app', 'The app reaches Mycel through Tor on its own: your IP address is hidden from us while you use it.'],
+  ['Live', 'Onion address', 'Load the whole app over Tor with Tor Browser.'],
+  ['Next', 'Mycel nodes', 'Run a node in one command: a Tor bridge that becomes a door into Mycel, so the network is decentralized and no single operator carries it all.'],
   ['Planned', 'Image generation', 'Prompts and pictures sealed the same way as text.'],
   ['Planned', 'Voice', 'Speech in and out, transcribed and spoken inside the enclave.'],
   ['Planned', 'Video', 'Understanding and generation, when confidential GPUs can serve it.'],
-  ['Planned', 'Mycel nodes', 'Run a node on your own computer to relay encrypted traffic, and earn a share of the revenue. No single operator carries it all.'],
   ['Planned', 'Desktop app and browser extension', 'Code that doesn’t depend on our server at every visit.'],
   ['Planned', 'Public source, reproducible builds', 'Anyone can rebuild Mycel and check it matches what runs.'],
 ]

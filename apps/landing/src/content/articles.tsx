@@ -3,6 +3,8 @@
 import type { ReactNode } from 'react'
 import { Link } from '../router'
 
+const ONION = 'zdjlskqf2jnzysmgl7up5epwsuomd7tfmneabri73zfx6mrlbudy2bad.onion'
+
 export type Article = {
   slug: string
   title: string
@@ -57,9 +59,9 @@ export const articles: Article[] = [
         </p>
         <h2>What this does not cover</h2>
         <p>
-          Encryption hides what you say. It does not hide that you are talking, when, or roughly how
-          much. We list everything Mycel can still see, and what we are doing about it, in{' '}
-          <Link href="/learn/what-mycel-can-still-see">What Mycel can still see</Link>.
+          Encryption hides what you say; Tor, built into the app, hides who you are. What remains
+          visible — that an account is active, when, roughly how much — is listed in{' '}
+          <Link href="/learn/how-anonymous-is-mycel">How anonymous is Mycel?</Link>.
         </p>
       </>
     ),
@@ -276,65 +278,143 @@ export const articles: Article[] = [
     ),
   },
   {
-    slug: 'what-mycel-can-still-see',
-    title: 'What Mycel can still see',
-    summary: 'An honest list of the metadata that remains visible today, and what is being built to reduce it.',
+    slug: 'how-anonymous-is-mycel',
+    title: 'How anonymous is Mycel?',
+    summary: 'What hides who you are, what hides what you say, and the little that remains visible.',
+    minutes: 6,
+    body: () => (
+      <>
+        <p>
+          Mycel is built to be anonymous by default: you don’t give us anything about yourself, and the
+          app is designed so that we can’t learn it either. Here is exactly how, and the few things
+          that remain visible.
+        </p>
+        <h2>No identity to begin with</h2>
+        <p>
+          No sign-up form, email, phone or name. Your account is a secret: a recovery phrase, or a
+          signature from your wallet that never leaves your device. We store a fingerprint of it, not
+          a profile.
+        </p>
+        <h2>Tor is built into the app</h2>
+        <p>
+          When you open Mycel, the app starts a Tor client inside the page and sends everything —
+          messages, balance, payments — through a circuit of three Tor relays chosen by your device.
+          Our servers only ever see a Tor exit, not your IP address. The map of the Tor network your
+          device uses is checked against the signatures of the Tor directory authorities, so no one,
+          not even us, can steer you to chosen relays. If you prefer, you can continue without Tor for
+          one tab, faster but visible to us.
+        </p>
+        <p>
+          With Tor Browser you can go further and load the app itself over Tor, at{' '}
+          <code>{ONION}</code>: even the page download never reaches us in the clear.
+        </p>
+        <h2>What you say stays sealed</h2>
+        <p>
+          Each message is encrypted on your device for one GPU enclave, after your device has checked
+          that enclave’s Intel and NVIDIA hardware reports and its official software. Mycel, the
+          compute provider and the machine’s operator can’t read it.{' '}
+          <Link href="/learn/verifying-the-machine">How the machine is verified</Link>.
+        </p>
+        <h2>Payments cut off from conversations</h2>
+        <p>
+          Top-ups go to an address used once, in USDC, USDG, Zcash or Monero. The balance is then
+          turned into anonymous credits — signed blind — and redeemed on your chat account, so the
+          account that paid is never the one that talks.{' '}
+          <Link href="/learn/anonymous-credits">How anonymous credits work</Link>.
+        </p>
+        <h2>What remains visible</h2>
+        <ul>
+          <li>
+            *Like any website, our server sees the address of whoever downloads the app’s files when
+            the page loads — not which account or messages follow. Use the onion address to avoid it.
+          </li>
+          <li>
+            That an account is active, when, which model it uses and roughly how much — needed for
+            billing. Not the content.
+          </li>
+          <li>
+            The amounts and times of deposits. If you move a deposit to your private balance at once,
+            timing could connect the two; the app lets you add a random delay.
+          </li>
+        </ul>
+        <h2>Things you are trusting</h2>
+        <ul>
+          <li>Intel’s and NVIDIA’s confidential-computing hardware, and the official image Chutes publishes.</li>
+          <li>
+            The web app’s code, delivered on each visit. The source is public so anyone can check it;
+            published build fingerprints, a desktop app and a browser extension are on the roadmap.
+          </li>
+        </ul>
+        <h2>Getting stronger</h2>
+        <ul>
+          <li>Mycel nodes: entry points run by independent people instead of a few public bridges.</li>
+          <li>Padding requests to fixed sizes, so length says less about content.</li>
+          <li>Reproducible builds and a desktop app.</li>
+        </ul>
+        <p>
+          <Link href="/learn/run-a-mycel-node">Run a Mycel node →</Link>
+        </p>
+      </>
+    ),
+  },
+  {
+    slug: 'run-a-mycel-node',
+    title: 'Run a Mycel node',
+    summary: 'Lend a little bandwidth so people can reach Mycel anonymously — and help decentralize the network.',
     minutes: 5,
     body: () => (
       <>
         <p>
-          A privacy tool that claims to hide everything is either lying or hasn’t looked closely.
-          Here is what remains visible today, and who can see it.
+          A Mycel node is a small program you run on any computer or server that stays online. It is
+          one of the doors through which people reach Mycel over Tor. It carries sealed bytes only: it
+          never sees a message, never runs a model, and never learns who is talking to Mycel.
         </p>
-        <h2>The Mycel relay sees</h2>
+        <h2>Why nodes matter</h2>
+        <p>
+          Today the app enters the Tor network through public bridges run by the Tor Project, and Mycel
+          runs the relay to the enclaves — a hybrid setup. Every independent node adds a door that we
+          don’t control. With enough of them, no single operator, us included, sees a meaningful share
+          of the traffic: the network becomes decentralized and harder to watch or block.
+        </p>
+        <h2>What a node does</h2>
         <ul>
-          <li>That an account is making requests, when, to which model, and roughly how large they are.</li>
-          <li>The account’s balance, and the amounts and times of deposits, credit withdrawals and redemptions.</li>
           <li>
-            Your IP address. Access through the Nym mixnet is planned so that it doesn’t; until then,
-            a VPN or Tor helps.
+            It runs a Tor bridge with the WebTunnel transport: to the outside world it looks like an
+            ordinary HTTPS website.
           </li>
-        </ul>
-        <p>It does not see your messages, the answers, or which payment funded a given conversation.</p>
-        <h2>Public verification data</h2>
-        <p>
-          To check the machines, your device downloads public data directly from its source: Intel’s
-          certificate status (through Phala’s mirror), NVIDIA’s signing keys, Chutes’ list of
-          official images and the drand randomness beacon. Those services can see your IP address
-          when that happens — not what you ask, and not which conversation it is for. Downloads are
-          cached so they happen rarely; Nym access will hide them too.
-        </p>
-        <h2>The compute provider sees</h2>
-        <p>
-          Requests coming from the Mycel relay — not from you — with the model and token counts. The
-          content is encrypted for the enclave, and the enclave’s memory is protected from the
-          operator by the hardware.
-        </p>
-        <h2>Things you are trusting</h2>
-        <ul>
-          <li>Intel’s and NVIDIA’s confidential-computing hardware.</li>
-          <li>That the official image Chutes publishes does what it says.</li>
           <li>
-            The web app itself: like any website, its code is delivered by our server on each visit.
-            Reproducible builds with published fingerprints, and a desktop app or browser extension
-            for stronger guarantees, are on the roadmap.
+            The Mycel app picks bridges among registered nodes at random. Traffic through a node is
+            encrypted three times over by Tor and once more for the enclave.
           </li>
+          <li>It needs very little: a public IP address, a few hundred MB of RAM, ports 80 and 443.</li>
         </ul>
-        <h2>Being worked on</h2>
-        <ul>
-          <li>Access through the Nym mixnet, hiding IP addresses from the relay.</li>
-          <li>Padding requests to fixed sizes, so length says less about content.</li>
-          <li>Public source code and reproducible builds.</li>
-          <li>A network of community relays, so no single operator carries all the traffic.</li>
-        </ul>
+        <h2>How it works</h2>
+        <ol>
+          <li>Install the node with one command in a terminal (Linux, macOS, Windows with Docker).</li>
+          <li>Link it to your wallet address with a signature — no email, no name.</li>
+          <li>Leave it running. Mycel checks every node regularly to confirm it is reachable and working.</li>
+          <li>Follow uptime and traffic carried from your Mycel account, on the website.</li>
+        </ol>
+        <h2>Rewards</h2>
         <p>
-          <Link href="/soon">See what’s coming →</Link>
+          The plan is for part of Mycel’s revenue to go to the nodes that carry the network, measured
+          from those regular checks. How rewards work is still being defined and nothing here is an
+          offer — early nodes are recorded from day one.
+        </p>
+        <h2>Early access</h2>
+        <p>
+          The node software is opening in early access. Follow{' '}
+          <a href="https://x.com/Mycelsi">@Mycelsi</a> for the install command, or open the Mining page
+          in the app to register your address.
         </p>
       </>
     ),
   },
 ]
 
+/** Anciennes adresses d'articles, gardées pour les liens déjà partagés. */
+const renamed: Record<string, string> = { 'what-mycel-can-still-see': 'how-anonymous-is-mycel' }
+
 export function findArticle(slug: string) {
-  return articles.find((a) => a.slug === slug)
+  return articles.find((a) => a.slug === (renamed[slug] ?? slug))
 }
