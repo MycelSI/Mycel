@@ -37,7 +37,7 @@ export function ThemeToggle({ compact = false }: { compact?: boolean }) {
         <path d={theme === 'dark' ? moon : sun} />
       </svg>
       {!compact && <span className="hidden lg:inline">{theme === 'dark' ? 'Dark mode' : 'Light mode'}</span>}
-      <span className={`relative ml-auto hidden h-4 w-7 rounded-full border transition lg:inline-block ${theme === 'light' ? 'border-mint/50 bg-mint/20' : 'border-rule bg-night'}`}>
+      <span className={`relative ml-auto ${compact ? 'hidden' : 'hidden lg:inline-block'} h-4 w-7 rounded-full border transition ${theme === 'light' ? 'border-mint/50 bg-mint/20' : 'border-rule bg-night'}`}>
         <span className={`absolute top-0.5 size-2.5 rounded-full transition-all ${theme === 'light' ? 'left-[13px] bg-mint' : 'left-0.5 bg-faint'}`} />
       </span>
     </button>

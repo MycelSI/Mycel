@@ -121,11 +121,24 @@ export function classify(text: string): Task {
 }
 
 /** Modèle choisi pour un message : le choix de l'utilisateur, ou le mode Auto. */
-export function pick(models: Model[], settings: Settings, chosen: string, text: string): { model?: Model; task?: Task } {
+export function pick(
+  models: Model[],
+  settings: Settings,
+  chosen: string,
+  text: string,
+  needsImage = false,
+): { model?: Model; task?: Task } {
   if (chosen !== 'auto') return { model: models.find((m) => m.id === chosen) }
   const task = classify(text)
   const mine = settings.routing[task]
-  return { model: models.find((m) => m.id === mine) ?? defaultFor(models, task), task }
+  const m = models.find((x) => x.id === mine) ?? defaultFor(models, task)
+  if (!needsImage || !m || seesImages(m)) return { model: m, task }
+  // Image jointe : le modèle de la tâche ne voit pas, on prend le moins cher de ceux qui voient.
+  return { model: defaultFor(models.filter(seesImages), task), task }
+}
+
+export function seesImages(m: Model) {
+  return m.input_modalities.includes('image')
 }
 
 export function usd(n: number) {
@@ -133,4 +146,10 @@ export function usd(n: number) {
   if (n < 0.0001) return '<$0.0001'
   if (n < 0.01) return `$${n.toFixed(4)}`
   return `$${n.toFixed(2)}`
+}
+
+/** Solde, au dix-millième : une réponse coûte souvent moins d'un cent, elle doit se voir. */
+export function usdBalance(n: number) {
+  if (n <= 0) return '$0'
+  return n >= 1000 ? `$${n.toFixed(2)}` : `$${n.toFixed(4)}`
 }

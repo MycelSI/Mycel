@@ -13,9 +13,20 @@ export type Verification = {
   raw?: unknown
 }
 
+/** Fichier joint à un message : le texte extrait (texte, code, PDF) ou une image réduite. */
+export type Attachment = {
+  name: string
+  kind: 'text' | 'image'
+  size: number
+  text?: string
+  truncated?: boolean
+  dataUrl?: string
+}
+
 export type Message = {
   role: Role
   content: string
+  attachments?: Attachment[]
   ts: number
   model?: string
   cost?: number

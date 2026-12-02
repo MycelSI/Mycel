@@ -1,8 +1,9 @@
 import { useState } from 'react'
 import { AppProvider, useApp } from './lib/app'
-import { usd } from './lib/models'
+import { usd, usdBalance } from './lib/models'
 import { loadSession, type Session } from './lib/session'
 import { ThemeToggle } from './lib/theme'
+import { setUi, useUi } from './lib/ui'
 import { Link, usePath } from './router'
 import Tutorial from './components/Tutorial'
 import Billing from './pages/Billing'
@@ -38,13 +39,21 @@ export function Icon({ d, size = 18 }: { d: string; size?: number }) {
 function Sidebar() {
   const path = usePath()
   const { balances, session } = useApp()
+  const { navCollapsed } = useUi()
   const active = (href: string) => (href === '/' ? path === '/' || path.startsWith('/c/') : path.startsWith(href))
+  // Repliée : icônes seules. Sur un petit écran, toujours repliée.
+  const full = navCollapsed ? 'hidden' : 'hidden lg:inline'
+  const fullBlock = navCollapsed ? 'hidden' : 'hidden lg:block'
   return (
-    <aside className="flex h-full w-[68px] shrink-0 flex-col border-r border-rule bg-night lg:w-[220px]">
-      <Link href="/" className="flex h-16 items-center gap-2.5 px-5">
-        <img src="/logo.png" alt="Mycel" className="size-[24px]" />
-        <span className="hidden text-[17px] font-medium tracking-tight lg:inline">Mycel</span>
-      </Link>
+    <aside
+      className={`flex h-full w-[68px] shrink-0 flex-col border-r border-rule bg-night transition-[width] duration-200 ${navCollapsed ? '' : 'lg:w-[220px]'}`}
+    >
+      <div className="flex h-16 items-center px-5">
+        <Link href="/" className="flex items-center gap-2.5">
+          <img src="/logo.png" alt="Mycel" className="size-[24px]" />
+          <span className={`${full} text-[17px] font-medium tracking-tight`}>Mycel</span>
+        </Link>
+      </div>
       <nav className="mt-2 flex flex-1 flex-col gap-0.5 px-2.5">
         {nav.map((n) => (
           <Link
@@ -56,18 +65,29 @@ function Sidebar() {
             }`}
           >
             <Icon d={n.icon} />
-            <span className="hidden lg:inline">{n.label}</span>
+            <span className={full}>{n.label}</span>
           </Link>
         ))}
       </nav>
       <div className="px-2.5">
-        <ThemeToggle />
+        <ThemeToggle compact={navCollapsed} />
+        <button
+          type="button"
+          onClick={() => setUi((u) => ({ navCollapsed: !u.navCollapsed }))}
+          title={navCollapsed ? 'Expand the sidebar' : 'Collapse the sidebar'}
+          className="mt-0.5 hidden w-full items-center gap-3 rounded-lg px-3 py-2.5 text-[14px] text-mute transition hover:bg-deep hover:text-ink lg:flex"
+        >
+          <Icon d={navCollapsed ? 'M4 4h16v16H4zM9 4v16M13 9l3 3-3 3' : 'M4 4h16v16H4zM9 4v16M16 9l-3 3 3 3'} />
+          <span className={full}>Collapse</span>
+        </button>
       </div>
-      <Link href="/billing" className="m-2.5 rounded-lg border border-rule p-3 transition hover:border-slate">
-        <span className="hidden text-[11px] uppercase tracking-[0.14em] text-faint lg:block">Balance</span>
-        <span className="block font-mono text-[13px] text-ink lg:mt-1 lg:text-[16px]">{usd(balances.chat)}</span>
-        {balances.pay > 0 && <span className="mt-0.5 hidden text-[12px] text-mint lg:block">+{usd(balances.pay)} arriving</span>}
-        <span className="mt-1 hidden truncate text-[12px] text-faint lg:block">
+      <Link href="/billing" className="m-2.5 rounded-lg border border-rule p-3 transition hover:border-slate" title={`Balance ${usdBalance(balances.chat)}`}>
+        <span className={`${fullBlock} text-[11px] uppercase tracking-[0.14em] text-faint`}>Balance</span>
+        <span className={`block font-mono text-[12px] text-ink ${navCollapsed ? '' : 'lg:mt-1 lg:text-[16px]'}`}>
+          {navCollapsed ? usd(balances.chat) : usdBalance(balances.chat)}
+        </span>
+        {balances.pay > 0 && <span className={`mt-0.5 ${fullBlock} text-[12px] text-mint`}>+{usd(balances.pay)} arriving</span>}
+        <span className={`mt-1 ${fullBlock} truncate text-[12px] text-faint`}>
           {session.kind === 'wallet' ? `${session.walletName ?? 'Wallet'} · ${session.address?.slice(0, 6)}…${session.address?.slice(-4)}` : 'Recovery phrase'}
         </span>
       </Link>

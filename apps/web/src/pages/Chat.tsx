@@ -2,8 +2,10 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import Markdown from '../components/Markdown'
 import { useApp } from '../lib/app'
 import { errorStatus, errorText } from '../lib/core'
-import { newId, spentToday, type Conversation, type Message, type Verification } from '../lib/data'
-import { costOf, ModelLogo, pick, shortName, tasks, usd, useModels } from '../lib/models'
+import { messageContent, readAttachment, sizeLabel } from '../lib/attachments'
+import { newId, spentToday, type Attachment, type Conversation, type Message, type Verification } from '../lib/data'
+import { costOf, ModelLogo, pick, seesImages, shortName, tasks, usd, usdBalance, useModels } from '../lib/models'
+import { LIST_MAX, LIST_MIN, setUi, useUi } from '../lib/ui'
 import { Link, navigate, usePath } from '../router'
 
 const MAX_TOKENS = 4096
@@ -114,13 +116,54 @@ function AnswerText({ text, live }: { text: string; live: boolean }) {
   )
 }
 
+/** Fichier joint, en pastille (texte) ou en vignette (image). */
+function AttachmentChip({ a, onRemove }: { a: Attachment; onRemove?: () => void }) {
+  return (
+    <span className="relative inline-flex max-w-[240px] items-center gap-2 rounded-lg border border-rule bg-deep px-2 py-1.5 text-[12px] text-mute">
+      {a.kind === 'image' && a.dataUrl ? (
+        <img src={a.dataUrl} alt="" className="size-9 shrink-0 rounded object-cover" />
+      ) : (
+        <span className="grid size-9 shrink-0 place-items-center rounded bg-slate-dim font-mono text-[10px] uppercase text-ink">
+          {a.name.split('.').pop()?.slice(0, 4) || 'file'}
+        </span>
+      )}
+      <span className="min-w-0">
+        <span className="block truncate text-ink">{a.name}</span>
+        <span className="block text-faint">
+          {sizeLabel(a.size)}
+          {a.truncated && ' · cut to fit'}
+        </span>
+      </span>
+      {onRemove && (
+        <button
+          type="button"
+          onClick={onRemove}
+          title="Remove"
+          className="absolute -right-1.5 -top-1.5 grid size-5 place-items-center rounded-full border border-rule bg-deep text-[12px] text-faint hover:text-red-300"
+        >
+          ×
+        </button>
+      )}
+    </span>
+  )
+}
+
 function Bubble({ m, dev, live = false }: { m: Message; dev: boolean; live?: boolean }) {
   if (m.role === 'user') {
     return (
-      <div className="flex justify-end">
-        <div className="max-w-[85%] whitespace-pre-wrap rounded-2xl rounded-br-md bg-slate-dim px-4 py-3 text-[15px] leading-relaxed text-ink">
-          {m.content}
-        </div>
+      <div className="flex flex-col items-end gap-2">
+        {m.attachments && m.attachments.length > 0 && (
+          <div className="flex max-w-[85%] flex-wrap justify-end gap-2">
+            {m.attachments.map((a, i) => (
+              <AttachmentChip key={i} a={a} />
+            ))}
+          </div>
+        )}
+        {m.content && (
+          <div className="max-w-[85%] whitespace-pre-wrap rounded-2xl rounded-br-md bg-slate-dim px-4 py-3 text-[15px] leading-relaxed text-ink">
+            {m.content}
+          </div>
+        )}
       </div>
     )
   }
@@ -205,7 +248,12 @@ function ModelPicker({ value, onChange }: { value: string; onChange: (id: string
 
 export default function Chat() {
   const app = useApp()
-  const { data, update, chat, balances, refreshBalances, toast } = app
+  const { data, update, chat, balances, refreshBalances, setChatBalance, toast } = app
+  const ui = useUi()
+  const [files, setFiles] = useState<Attachment[]>([])
+  const [reading, setReading] = useState(0)
+  const [dragging, setDragging] = useState(false)
+  const fileInput = useRef<HTMLInputElement>(null)
   const models = useModels()
   const path = usePath()
   const id = path.startsWith('/c/') ? path.slice(3) : null
@@ -230,7 +278,7 @@ export default function Chat() {
   useEffect(() => {
     if (models.length === 0 || busy) return
     const t = window.setTimeout(() => {
-      const target = pick(models, data.settings, model, draft).model
+      const target = pick(models, data.settings, model, draft, files.some((f) => f.kind === 'image')).model
       if (target && Date.now() - (prepared.get(target.id) ?? 0) > PREPARE_EVERY) {
         prepared.set(target.id, Date.now())
         const p = chat
@@ -241,7 +289,43 @@ export default function Chat() {
       }
     }, 700)
     return () => window.clearTimeout(t)
-  }, [models, draft, model, busy, chat, data.settings])
+  }, [models, draft, model, busy, chat, data.settings, files])
+
+  /** Lit les fichiers sur l'appareil ; ceux qui ne se lisent pas sont signalés un par un. */
+  const addFiles = async (list: FileList | File[]) => {
+    const all = Array.from(list)
+    if (all.length === 0) return
+    setReading((n) => n + all.length)
+    for (const f of all) {
+      try {
+        const a = await readAttachment(f)
+        setFiles((x) => [...x, a])
+      } catch (e) {
+        toast(e instanceof Error ? e.message : `${f.name}: could not be read.`)
+      } finally {
+        setReading((n) => n - 1)
+      }
+    }
+  }
+
+  // Redimensionnement de la liste des conversations : on tire sur son bord droit.
+  const startResize = (e: React.PointerEvent) => {
+    e.preventDefault()
+    const x0 = e.clientX
+    const w0 = ui.listWidth
+    const move = (ev: PointerEvent) =>
+      setUi({ listWidth: Math.round(Math.min(LIST_MAX, Math.max(LIST_MIN, w0 + ev.clientX - x0))) })
+    const up = () => {
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', up)
+      document.body.style.cursor = ''
+      document.body.style.userSelect = ''
+    }
+    document.body.style.cursor = 'col-resize'
+    document.body.style.userSelect = 'none'
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', up)
+  }
 
   const save = (c: Conversation) => {
     if (c.ephemeral) {
@@ -256,29 +340,36 @@ export default function Chat() {
 
   const send = async () => {
     const text = draft.trim()
-    if (!text || busy) return
+    if ((!text && files.length === 0) || busy || reading > 0) return
+    const attachments = files
     const cap = data.settings.dailyCap
     if (cap > 0 && spentToday(data.usage) >= cap) {
       toast(`Daily spending cap reached (${usd(cap)}). Change it in Billing.`)
       return
     }
-    const { model: m, task } = pick(models, data.settings, model, text)
+    const hasImage = attachments.some((a) => a.kind === 'image')
+    const { model: m, task } = pick(models, data.settings, model, text, hasImage)
     if (!m) {
-      toast('Models are still loading, try again in a second.')
+      toast(hasImage ? 'No model that reads images is online right now.' : 'Models are still loading, try again in a second.')
+      return
+    }
+    if (hasImage && !seesImages(m)) {
+      toast(`${shortName(m.id)} can't see images. Choose Auto or a model like Qwen, Gemma or Kimi.`)
       return
     }
     setDraft('')
+    setFiles([])
     setBusy(true)
     const base: Conversation = conv ?? {
       id: newId(),
-      title: text.slice(0, 48),
+      title: (text || attachments[0]?.name || 'New chat').slice(0, 48),
       model,
       messages: [],
       updated: Date.now(),
       ephemeral,
     }
     if (!conv && !ephemeral) navigate(`/c/${base.id}`)
-    const user: Message = { role: 'user', content: text, ts: Date.now() }
+    const user: Message = { role: 'user', content: text, ts: Date.now(), ...(attachments.length ? { attachments } : {}) }
     let answer: Message = { role: 'assistant', content: '', ts: Date.now(), model: m.id }
     let current: Conversation = { ...base, messages: [...base.messages, user, answer], updated: Date.now() }
     if (ephemeral || base.ephemeral) setScratch(current)
@@ -288,9 +379,9 @@ export default function Chat() {
       { role: 'system', content: SYSTEM_PROMPT },
       ...current.messages
         .slice(0, -1)
-        .filter((x) => !x.error && x.content)
+        .filter((x) => !x.error && (x.content || x.attachments?.length))
         .slice(-HISTORY)
-        .map((x) => ({ role: x.role, content: x.content })),
+        .map((x) => ({ role: x.role, content: messageContent(x.content, x.attachments, seesImages(m)) })),
     ]
 
     // Une vérification à l'avance de ce modèle est en cours : on l'attend (au plus 15 s), ses
@@ -353,6 +444,8 @@ export default function Chat() {
         },
       }
       update((d) => ({ ...d, usage: [...d.usage, { ts: Date.now(), model: m.id, cost, input, output }] }))
+      // Solde après débit, renvoyé avec la réponse : affiché sans attendre la relecture.
+      if (r.balance?.balance_usd !== undefined) setChatBalance(Number(r.balance.balance_usd))
       if (task) answer.model = m.id
     } catch (e) {
       const status = errorStatus(e)
@@ -389,7 +482,10 @@ export default function Chat() {
 
   return (
     <div className="flex h-full">
-      <aside className="hidden w-[260px] shrink-0 flex-col border-r border-rule md:flex">
+      <aside
+        className={`relative hidden shrink-0 flex-col border-r border-rule ${ui.listHidden ? '' : 'md:flex'}`}
+        style={{ width: ui.listWidth }}
+      >
         <div className="flex gap-2 p-3">
           <button type="button" className="btn flex-1 py-2" onClick={() => startNew(false)}>
             New chat
@@ -413,21 +509,49 @@ export default function Chat() {
             </div>
           ))}
         </div>
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          title="Drag to resize · double-click to reset"
+          onPointerDown={startResize}
+          onDoubleClick={() => setUi({ listWidth: 260 })}
+          className="absolute -right-[3px] top-0 z-10 h-full w-[6px] cursor-col-resize transition hover:bg-slate/60"
+        />
       </aside>
 
       <section className="flex min-w-0 flex-1 flex-col">
         <header className="flex h-14 items-center gap-3 border-b border-rule px-5">
+          <button
+            type="button"
+            onClick={() => setUi((u) => ({ listHidden: !u.listHidden }))}
+            title={ui.listHidden ? 'Show chats' : 'Hide chats'}
+            className="hidden rounded-md p-1.5 text-faint transition hover:bg-deep hover:text-ink md:block"
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d={ui.listHidden ? 'M4 4h16v16H4zM9 4v16M13 9l3 3-3 3' : 'M4 4h16v16H4zM9 4v16M16 9l-3 3 3 3'} />
+            </svg>
+          </button>
           <span className="truncate text-[15px] text-ink">{conv?.title || (ephemeral ? 'Ephemeral chat' : 'New chat')}</span>
           {(ephemeral || conv?.ephemeral) && (
             <span className="rounded-full border border-rule px-2 py-0.5 font-mono text-[11px] text-faint">not saved</span>
           )}
-          <span className="ml-auto flex items-center gap-2 text-[12px] text-faint">
+          <span className="ml-auto hidden items-center gap-2 text-[12px] text-faint sm:flex">
             <span className="size-1.5 rounded-full bg-mint" /> End-to-end encrypted
           </span>
+          <button
+            type="button"
+            onClick={() => setUi((u) => ({ wide: !u.wide }))}
+            title={ui.wide ? 'Narrow reading column' : 'Use the full width'}
+            className="hidden rounded-md p-1.5 text-faint transition hover:bg-deep hover:text-ink lg:block"
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d={ui.wide ? 'M3 12h7M7 9l3 3-3 3M21 12h-7M17 9l-3 3 3 3' : 'M10 12H3M6 9l-3 3 3 3M14 12h7M18 9l3 3-3 3'} />
+            </svg>
+          </button>
         </header>
 
         <div className="scroll-thin flex-1 overflow-y-auto">
-          <div className="mx-auto max-w-[780px] space-y-6 px-5 py-8">
+          <div className={`mx-auto space-y-6 px-5 py-8 ${ui.wide ? 'max-w-none lg:px-10' : 'max-w-[780px]'}`}>
             {isEmpty ? (
               <div className="pt-[12vh] text-center">
                 <img src="/logo.png" alt="" className="mx-auto size-10 opacity-90" />
@@ -454,7 +578,7 @@ export default function Chat() {
         </div>
 
         <div className="border-t border-rule px-5 py-4">
-          <div className="mx-auto max-w-[780px]">
+          <div className={`mx-auto ${ui.wide ? 'max-w-none lg:px-5' : 'max-w-[780px]'}`}>
             {balances.chat < 0.0005 && (
               <div className="mb-3 flex flex-wrap items-center gap-3 rounded-xl border border-slate/60 bg-slate-dim/30 px-4 py-3 text-[13px] text-mute">
                 {free
@@ -465,8 +589,39 @@ export default function Chat() {
                 </Link>
               </div>
             )}
-            <div className="rounded-2xl border border-rule bg-deep/50 p-2 focus-within:border-slate">
+            <div
+              onDragOver={(e) => {
+                if (!e.dataTransfer.types.includes('Files')) return
+                e.preventDefault()
+                setDragging(true)
+              }}
+              onDragLeave={() => setDragging(false)}
+              onDrop={(e) => {
+                e.preventDefault()
+                setDragging(false)
+                addFiles(e.dataTransfer.files)
+              }}
+              className={`rounded-2xl border bg-deep/50 p-2 transition focus-within:border-slate ${dragging ? 'border-mint/60 bg-mint/5' : 'border-rule'}`}
+            >
+              {(files.length > 0 || reading > 0) && (
+                <div className="flex flex-wrap gap-2 px-2 pt-2">
+                  {files.map((a, i) => (
+                    <AttachmentChip key={i} a={a} onRemove={() => setFiles((x) => x.filter((_, j) => j !== i))} />
+                  ))}
+                  {reading > 0 && (
+                    <span className="flex items-center gap-2 px-2 text-[12px] text-faint">
+                      <span className="size-1.5 animate-pulse rounded-full bg-mint" /> Reading {reading} file{reading > 1 ? 's' : ''}…
+                    </span>
+                  )}
+                </div>
+              )}
               <textarea
+                onPaste={(e) => {
+                  if (e.clipboardData.files.length > 0) {
+                    e.preventDefault()
+                    addFiles(e.clipboardData.files)
+                  }
+                }}
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
                 onKeyDown={(e) => {
@@ -476,10 +631,30 @@ export default function Chat() {
                   }
                 }}
                 rows={Math.min(8, Math.max(2, draft.split('\n').length))}
-                placeholder="Message Mycel — encrypted before it leaves this device"
+                placeholder={dragging ? 'Drop to attach — read on this device' : 'Message Mycel — encrypted before it leaves this device'}
                 className="w-full resize-none bg-transparent px-3 py-2 text-[15px] text-ink outline-none placeholder:text-faint"
               />
               <div className="flex items-center gap-2 px-1">
+                <input
+                  ref={fileInput}
+                  type="file"
+                  multiple
+                  hidden
+                  onChange={(e) => {
+                    if (e.target.files) addFiles(e.target.files)
+                    e.target.value = ''
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => fileInput.current?.click()}
+                  title="Attach files: text, code, PDF or images. Read on this device, then encrypted with your message."
+                  className="grid size-8 place-items-center rounded-full border border-rule text-mute transition hover:border-slate hover:text-ink"
+                >
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M21 11.5l-8.6 8.6a5 5 0 0 1-7.1-7.1l8.6-8.6a3.3 3.3 0 0 1 4.7 4.7l-8.6 8.6a1.7 1.7 0 0 1-2.4-2.4l7.9-7.9" />
+                  </svg>
+                </button>
                 <ModelPicker
                   value={model}
                   onChange={(v) => {
@@ -487,13 +662,18 @@ export default function Chat() {
                     update((d) => ({ ...d, settings: { ...d.settings, defaultModel: v } }))
                   }}
                 />
-                <button type="button" className="btn ml-auto px-4 py-2" disabled={busy || !draft.trim()} onClick={send}>
+                <button type="button" className="btn ml-auto px-4 py-2" disabled={busy || reading > 0 || (!draft.trim() && files.length === 0)} onClick={send}>
                   {busy ? 'Answering…' : 'Send'}
                 </button>
               </div>
             </div>
+            {/https?:\/\/\S+/.test(draft) && (
+              <p className="mt-2 text-[12px] text-faint">
+                Links aren't opened yet (that would show the address to a server). To share a page, paste its text or attach it saved as PDF.
+              </p>
+            )}
             <p className="mt-2 text-center text-[11px] text-faint">
-              Balance {usd(balances.chat)} · Each answer shows its cost and the enclave it came from.
+              Balance {usdBalance(balances.chat)} · Each answer shows its cost and the enclave it came from.
             </p>
           </div>
         </div>

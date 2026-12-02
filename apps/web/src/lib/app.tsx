@@ -18,6 +18,8 @@ type AppState = {
   update: (f: (d: LocalData) => LocalData) => void
   balances: Balances
   refreshBalances: () => Promise<void>
+  /** Solde privé connu par une autre voie (la réponse d'un message). */
+  setChatBalance: (usd: number) => void
   setSession: (s: Session) => void
   logout: () => void
   toast: (text: string) => void
@@ -63,16 +65,22 @@ export function AppProvider({
 
   const refreshBalances = useCallback(async () => {
     if (!state) return
+    // Une lecture qui échoue (réseau, limite de requêtes, compte pas encore créé) garde la valeur
+    // connue : le solde ne doit jamais s'afficher à zéro par erreur.
     const read = async (c: Client) => {
       try {
         const u = await c.usage()
         return { balance: Number(u.balance_usd ?? 0), next: Number(u.free_next_at ?? 0) }
       } catch {
-        return { balance: 0, next: 0 }
+        return null
       }
     }
     const [c, p] = await Promise.all([read(state.chat), read(state.pay)])
-    setBalances({ chat: c.balance, pay: p.balance, freeNextAt: c.next })
+    setBalances((b) => ({
+      chat: c?.balance ?? b.chat,
+      pay: p?.balance ?? b.pay,
+      freeNextAt: c?.next ?? b.freeNextAt,
+    }))
   }, [state])
 
   useEffect(() => {
@@ -83,7 +91,13 @@ export function AppProvider({
       .catch(() => {})
       .finally(() => refreshBalances())
     const t = setInterval(refreshBalances, 30_000)
-    return () => clearInterval(t)
+    // Retour sur l'onglet : solde relu tout de suite (les minuteries ralentissent en arrière-plan).
+    const onVisible = () => document.visibilityState === 'visible' && refreshBalances()
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      clearInterval(t)
+      document.removeEventListener('visibilitychange', onVisible)
+    }
   }, [state, refreshBalances])
 
   const update = useCallback(
@@ -215,6 +229,7 @@ export function AppProvider({
         update,
         balances,
         refreshBalances,
+        setChatBalance: (usd) => setBalances((b) => ({ ...b, chat: usd })),
         setSession: (s) => {
           saveSession(s)
           onSession(s)
