@@ -35,7 +35,7 @@ export function latexToText(src: string): string {
     .replace(/\^([0-9a-z+-])/gi, (_, x: string) => script(x, sup, '^'))
     .replace(/_([0-9])/g, (_, x: string) => script(x, sub, '_'))
     .replace(/\\(?:left|right|displaystyle|limits)(?![A-Za-z])/g, '')
-    .replace(/\\([A-Za-z]+|[%$&#_,;])/g, (m, name: string) => symbols[name] ?? m)
+    .replace(/\\([A-Za-z]+|[%$&#_,;])/g, (m, name: string) => (Object.hasOwn(symbols, name) ? symbols[name] : m))
     .replace(/\(([^()\s]{1,3})\)\/\(([^()\s]{1,3})\)/g, '$1/$2')
     .replace(/[{}]/g, '')
     .replace(/\s+/g, ' ')

@@ -459,7 +459,9 @@ export default function Chat() {
             ? 'Your balance is empty. Free answers come back every two days — or top up to keep going.'
             : status === 429
               ? 'Too many requests right now. Wait a few seconds and try again.'
-              : `Not sent: ${errorText(e)}`,
+              : buffer
+                ? errorText(e)
+                : `Not sent: ${errorText(e)}`,
       }
     }
     current = { ...current, messages: [...current.messages.slice(0, -1), answer], updated: Date.now() }

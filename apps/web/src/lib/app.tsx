@@ -2,7 +2,7 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import { pullRefill } from './autorefill'
 import { client, errorStatus, errorText, type Client } from './core'
-import { moveToPrivate } from './credits'
+import { resumeTransfers, transfer } from './credits'
 import { emptyData, type LocalData } from './data'
 import { usd } from './models'
 import { accountsOf, clearSession, loadLocal, saveLocal, saveSession, type Accounts, type Session } from './session'
@@ -137,6 +137,14 @@ export function AppProvider({
       try {
         const { data: d, balances: b } = latest.current
         if (!d) return
+        // Passages par crédits anonymes interrompus (réponse perdue, onglet fermé) : repris.
+        if ((await resumeTransfers(session.secret).catch(() => 0)) > 0) {
+          await refreshBalances()
+          return
+        }
+        // Un dépôt crédité pendant ce tour : `d` et `b` sont périmés (délai de passage, soldes).
+        // Le reste attend le tour suivant, lancé juste après avec les valeurs à jour.
+        let credited = false
         for (const t of d.topups) {
           try {
             const s = await state.pay.depositStatus(t.invoice)
@@ -159,15 +167,19 @@ export function AppProvider({
                   ? Date.now() + (5 + Math.random() * 25) * 60_000
                   : undefined,
             }))
+            credited = true
             toast(`✓ ${usd(t.credit)} received.`)
             await refreshBalances()
-            // Passage au solde privé juste après, sans attendre le tour suivant.
-            window.setTimeout(loop, 2500)
           } catch (e) {
             if (errorStatus(e) === 404 || Date.now() - t.created > 48 * 3600_000) {
               update((x) => ({ ...x, topups: x.topups.filter((y) => y.invoice !== t.invoice) }))
             }
           }
+        }
+        if (credited) {
+          // Passage au solde privé juste après, sans attendre le tour suivant.
+          window.setTimeout(loop, 2500)
+          return
         }
         // Passage automatique au solde privé (par défaut : tout de suite). Avec le délai
         // aléatoire, seulement des dollars entiers, pour que ni l'heure ni le montant ne relient
@@ -177,7 +189,7 @@ export function AppProvider({
           const pay = Number((await state.pay.usage().catch(() => ({ balance_usd: 0 }))).balance_usd ?? 0)
           const cents = mode === 'delayed' ? Math.floor(pay) * 100 : Math.floor(pay * 100)
           if (cents >= 1) {
-            await moveToPrivate(state.pay, state.chat, state.accounts.chat, cents, update)
+            await transfer(session.secret, state.accounts.pay, state.accounts.chat, cents)
             update((x) => ({ ...x, lastCredit: undefined, moveAfter: undefined }))
             toast(`✓ ${usd(cents / 100)} added to your balance.`)
             await refreshBalances()
@@ -185,7 +197,8 @@ export function AppProvider({
           }
         }
         const r = d.settings.refill
-        if (r.mode !== 'auto' || !r.wallet || b.chat >= r.below) return
+        // Solde inconnu (pas encore lu, ou Tor coupé) : jamais de prélèvement à l'aveugle.
+        if (r.mode !== 'auto' || !r.wallet || !b.known || b.chat >= r.below) return
         const waiting = d.topups.some((t) => t.auto)
         if (waiting || Date.now() - (r.lastPullAt ?? 0) < 3600_000) return
         update((x) => ({ ...x, settings: { ...x.settings, refill: { ...x.settings.refill, lastPullAt: Date.now() } } }))
@@ -208,7 +221,7 @@ export function AppProvider({
     loop()
     const t = setInterval(loop, 30_000)
     return () => clearInterval(t)
-  }, [state, update, toast, refreshBalances])
+  }, [state, session.secret, update, toast, refreshBalances])
 
   if (!state || !data) {
     return (

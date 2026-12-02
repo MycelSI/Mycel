@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react'
 import { useApp } from '../lib/app'
 import { disableAutoRefill, enableAutoRefill } from '../lib/autorefill'
 import { API_URL, errorStatus, errorText } from '../lib/core'
-import { moveToPrivate, redeemTokens } from '../lib/credits'
+import { redeemTokens, transfer } from '../lib/credits'
 import { spentToday, type Settings } from '../lib/data'
 import { usd } from '../lib/models'
 import { erc20TransferData, sendTransaction } from '../lib/wallet'
@@ -250,7 +250,7 @@ export default function Billing() {
   const move = async (dollars: number) => {
     setBusy('move')
     try {
-      await moveToPrivate(pay, chat, accounts.chat, dollars * 100, update)
+      await transfer(session.secret, accounts.pay, accounts.chat, dollars * 100)
       update((d) => ({ ...d, lastCredit: undefined }))
       toast(`${usd(dollars)} moved to your private balance.`)
     } catch (e) {

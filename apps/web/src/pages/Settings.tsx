@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useApp } from '../lib/app'
-import { client, errorStatus, errorText, ON_ONION, ONION_URL } from '../lib/core'
-import { redeemTokens, withdrawTokens } from '../lib/credits'
+import { errorStatus, errorText, ON_ONION, ONION_URL } from '../lib/core'
+import { transfer } from '../lib/credits'
 import { emptyData } from '../lib/data'
 import { backToSavedNetwork, directThisTab, setNetMode, useNet } from '../lib/network'
 import { usd } from '../lib/models'
@@ -23,7 +23,7 @@ function Row({ title, hint, children }: { title: string; hint: string; children:
 
 export default function Settings() {
   const app = useApp()
-  const { session, data, update, chat, pay, balances, setSession, logout, toast } = app
+  const { session, data, update, chat, pay, accounts, balances, setSession, logout, toast } = app
   const [busy, setBusy] = useState('')
   const net = useNet()
   const [confirmText, setConfirmText] = useState('')
@@ -52,16 +52,16 @@ export default function Settings() {
     setBusy('identity')
     const next = { ...session, chatIndex: session.chatIndex + 1 }
     try {
-      const cents = Math.floor(balances.chat * 100)
+      // Solde relu juste avant : une clé d'API a pu dépenser depuis le dernier affichage.
+      const cents = Math.floor(Number((await chat.usage()).balance_usd ?? 0) * 100)
       if (cents > 0) {
-        const tokens = await withdrawTokens(chat, cents)
-        update((d) => ({ ...d, pendingTokens: [...d.pendingTokens, ...tokens] }))
         const nextChatToken = (await accountsOf(next)).chat
         try {
-          await redeemTokens(await client(nextChatToken), nextChatToken, tokens)
-          update((d) => ({ ...d, pendingTokens: d.pendingTokens.filter((t) => !tokens.includes(t)) }))
-        } catch {
-          // Repris à la prochaine ouverture de Billing, sur la nouvelle identité.
+          await transfer(session.secret, accounts.chat, nextChatToken, cents)
+        } catch (e) {
+          // Retrait refusé : rien n'a bougé, l'identité ne change pas. Sinon (dépôt coupé), le
+          // passage est noté sur l'appareil et repris tout seul : on peut changer d'identité.
+          if (errorStatus(e) !== undefined && errorStatus(e)! < 500 && errorStatus(e) !== 429) throw e
         }
       }
       setSession(next)

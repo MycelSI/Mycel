@@ -542,9 +542,9 @@ fn check_fingerprint(seen: &str, file: &CreditsFile) -> Result<()> {
     Ok(())
 }
 
-/// Position du jeton refusé dans un message « jeton 3 déjà dépensé ».
+/// Position du jeton refusé dans le message de la passerelle « token 3 already spent ».
 fn refused_token_index(body: &str, n: usize) -> Option<usize> {
-    body.split("jeton ")
+    body.split("token ")
         .nth(1)?
         .split(' ')
         .next()?
@@ -751,10 +751,10 @@ mod tests {
     #[test]
     fn refused_token_position_is_read() {
         assert_eq!(
-            refused_token_index("{\"detail\":\"jeton 3 déjà dépensé\"}", 5),
+            refused_token_index("{\"error\":{\"message\":\"token 3 already spent\"}}", 5),
             Some(3)
         );
-        assert_eq!(refused_token_index("jeton 9 déjà dépensé", 5), None);
+        assert_eq!(refused_token_index("token 9 already spent", 5), None);
         assert_eq!(refused_token_index("autre erreur", 5), None);
     }
 

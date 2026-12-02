@@ -624,6 +624,15 @@ impl Client {
                 parser.feed(line.trim_end(), &mut on_text)?;
             }
         }
+        // Dernière ligne sans retour à la ligne final.
+        if !buf.is_empty() {
+            parser.feed(String::from_utf8_lossy(&buf).trim_end(), &mut on_text)?;
+        }
+        // Connexion coupée avant `[DONE]` : la réponse est incomplète (et l'usage manque). On ne
+        // la présente pas comme une réponse terminée.
+        if !parser.done {
+            return Err(Error::Other("réponse interrompue avant la fin".into()));
+        }
 
         Ok(StreamReply {
             model,
@@ -977,7 +986,8 @@ impl StreamParser {
             self.usage = Some(event["usage"].clone());
         } else if let Some(e) = event["mycel_error"].as_str() {
             // Message de la passerelle, en clair (solde épuisé, par exemple).
-            return Err(Error::Other(format!("passerelle Mycel : {e}")));
+            // Texte de la passerelle tel quel (en anglais) : l'app l'affiche directement.
+            return Err(Error::Other(e.to_string()));
         } else if !event["e2e_error"].is_null() {
             return Err(Error::Other(format!(
                 "erreur de l'instance : {}",

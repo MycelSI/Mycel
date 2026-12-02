@@ -57,6 +57,8 @@ const coreMessages: [RegExp, string][] = [
   [/requête HTTP|error sending request|Failed to fetch|NetworkError/i, 'Network error: check your connection and try again.'],
   [/introuvable/i, 'This model is not available right now.'],
   [/chiffrement/i, 'Encryption error: nothing was sent.'],
+  [/réponse interrompue/i, 'The connection dropped before the answer was complete. Try again.'],
+  [/erreur de l'instance/i, 'The machine running the model failed. Try again in a moment.'],
 ]
 
 /** Message lisible, en anglais : détail renvoyé par la passerelle, sinon erreur connue du

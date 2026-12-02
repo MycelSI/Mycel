@@ -100,4 +100,29 @@ export async function saveLocal(secret: string, data: unknown) {
 
 export async function wipeLocal(secret: string) {
   localStorage.removeItem(await storeName(secret))
+  localStorage.removeItem((await storeName(secret)) + ':transfers')
+}
+
+/** Données locales à part, chiffrées comme les autres, écrites tout de suite (sans délai) :
+ *  pour ce qui doit être sur le disque avant une requête (secrets d'un retrait de crédits). */
+export async function loadSlot<T>(secret: string, slot: string, fallback: T): Promise<T> {
+  const raw = localStorage.getItem((await storeName(secret)) + ':' + slot)
+  if (!raw) return fallback
+  try {
+    const { iv, ct } = JSON.parse(raw)
+    const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(iv) }, await localKey(secret), unb64(ct))
+    return JSON.parse(new TextDecoder().decode(pt))
+  } catch {
+    return fallback
+  }
+}
+
+export async function saveSlot(secret: string, slot: string, data: unknown) {
+  const iv = crypto.getRandomValues(new Uint8Array(12))
+  const ct = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv },
+    await localKey(secret),
+    new TextEncoder().encode(JSON.stringify(data)),
+  )
+  localStorage.setItem((await storeName(secret)) + ':' + slot, JSON.stringify({ iv: b64(iv), ct: b64(new Uint8Array(ct)) }))
 }
