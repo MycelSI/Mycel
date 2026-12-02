@@ -5,7 +5,7 @@ import { errorStatus, errorText } from '../lib/core'
 import { messageContent, readAttachment, sizeLabel } from '../lib/attachments'
 import { newId, spentToday, type Attachment, type Conversation, type Message, type Verification } from '../lib/data'
 import { costOf, ModelLogo, pick, seesImages, shortName, tasks, usd, usdBalance, useModels } from '../lib/models'
-import { retryNetwork, setNetMode, useNet } from '../lib/network'
+import { backToSavedNetwork, continueDirectThisTab, directThisTab, ON_ONION, retryNetwork, setNetMode, useNet } from '../lib/network'
 import { LIST_MAX, LIST_MIN, setUi, useUi } from '../lib/ui'
 import { Link, navigate, usePath } from '../router'
 
@@ -549,6 +549,19 @@ export default function Chat() {
             End-to-end encrypted
             {net.mode !== 'direct' && (net.state === 'ready' ? ' · IP hidden' : net.state === 'connecting' ? ' · connecting to Tor…' : net.state === 'failed' ? ' · Tor unreachable' : '')}
           </span>
+          {net.mode === 'direct' && !ON_ONION && (
+            <span className="hidden items-center gap-2 text-[12px] sm:flex">
+              <span className="text-amber-300">· IP visible to Mycel</span>
+              <button
+                type="button"
+                onClick={directThisTab() ? backToSavedNetwork : () => setNetMode('tor')}
+                className="rounded-full border border-rule px-2.5 py-0.5 text-mute transition hover:border-slate hover:text-ink"
+                title="Go through Tor: nobody, not even Mycel, sees your IP address"
+              >
+                Use Tor
+              </button>
+            </span>
+          )}
           <button
             type="button"
             onClick={() => setUi((u) => ({ wide: !u.wide }))}
@@ -600,10 +613,13 @@ export default function Chat() {
                   <button
                     type="button"
                     className="btn-ghost px-3 py-1.5"
-                    title="Mycel will see your IP address (it never keeps it)"
-                    onClick={() => confirm('Connect directly? Mycel will see your IP address (it never keeps it).') && setNetMode('direct')}
+                    title="For this tab only: Mycel will see your IP address (it never keeps it)"
+                    onClick={() =>
+                      confirm('Continue without Tor in this tab? Mycel will see your IP address (it never keeps it). Next time, Mycel connects through Tor again.') &&
+                      continueDirectThisTab()
+                    }
                   >
-                    Connect directly
+                    Continue without Tor
                   </button>
                 </span>
               </div>

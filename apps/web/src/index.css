@@ -41,6 +41,9 @@
 :root[data-theme="light"] .text-red-300 {
   color: #b42318;
 }
+:root[data-theme="light"] .text-amber-300 {
+  color: #b45309;
+}
 :root[data-theme="light"] .border-red-400\/30,
 :root[data-theme="light"] .border-red-400\/25 {
   border-color: #f1b8b2;
