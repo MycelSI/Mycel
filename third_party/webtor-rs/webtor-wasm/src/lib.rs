@@ -1010,10 +1010,20 @@ pub fn init() -> Result<(), JsValue> {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
 
-    let wasm_layer = tracing_wasm::WASMLayer::new(tracing_wasm::WASMLayerConfig::default());
+    // Mycel: warnings and errors only, without performance marks. The default (TRACE, with a
+    // mark per span) logged every few bytes read: a 400 KB response took tens of seconds and
+    // brought the page down. It also kept request URLs in the console.
+    let wasm_layer = tracing_wasm::WASMLayer::new(
+        tracing_wasm::WASMLayerConfigBuilder::new()
+            .set_max_level(tracing::Level::WARN)
+            .set_report_logs_in_timings(false)
+            .set_console_config(tracing_wasm::ConsoleConfig::ReportWithoutConsoleColor)
+            .build(),
+    );
     let js_layer = JsLogLayer;
 
     tracing_subscriber::registry()
+        .with(tracing_subscriber::filter::LevelFilter::WARN)
         .with(wasm_layer)
         .with(js_layer)
         .init();

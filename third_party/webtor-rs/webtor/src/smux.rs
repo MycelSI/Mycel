@@ -230,6 +230,8 @@ pub struct SmuxStream<S> {
     state: SmuxState,
     read_buffer: Vec<u8>,
     data_buffer: Vec<u8>,
+    /// Mycel: control frames (window updates) not yet taken by the transport.
+    pending_ctrl: Vec<u8>,
 }
 
 impl<S> SmuxStream<S> {
@@ -243,6 +245,7 @@ impl<S> SmuxStream<S> {
             state: SmuxState::new(stream_id),
             read_buffer: Vec::with_capacity(4096),
             data_buffer: Vec::new(),
+            pending_ctrl: Vec::new(),
         }
     }
 }
@@ -472,12 +475,32 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SmuxStream<S> {
     }
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for SmuxStream<S> {
+impl<S: AsyncWrite + Unpin> SmuxStream<S> {
+    /// Mycel: writes queued control frames; what the transport cannot take yet stays queued.
+    fn flush_ctrl(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        while !self.pending_ctrl.is_empty() {
+            match Pin::new(&mut self.inner).poll_write(cx, &self.pending_ctrl) {
+                Poll::Ready(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
+                Poll::Ready(Ok(n)) => {
+                    self.pending_ctrl.drain(..n);
+                }
+                Poll::Ready(Err(e)) => return Err(e),
+                Poll::Pending => return Ok(()),
+            }
+        }
+        let _ = Pin::new(&mut self.inner).poll_flush(cx);
+        Ok(())
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for SmuxStream<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
+        // Mycel: window updates still waiting for the transport go first.
+        self.flush_ctrl(cx)?;
         trace!(
             "SMUX poll_read: buf size {}, data_buffer size {}, read_buffer size {}",
             buf.len(),
@@ -525,6 +548,19 @@ impl<S: AsyncRead + Unpin> AsyncRead for SmuxStream<S> {
                                 .state
                                 .self_increment
                                 .wrapping_add(segment.data.len() as u32);
+
+                            // Mycel: tell the bridge it may send more. Upstream never did on
+                            // this path, so every download stopped after the 64 KB window.
+                            if self.state.should_send_update() {
+                                let upd = SmuxSegment::upd(
+                                    self.state.stream_id,
+                                    self.state.self_read,
+                                    self.state.self_window,
+                                );
+                                self.pending_ctrl.extend_from_slice(&upd.encode());
+                                self.state.self_increment = 0;
+                                self.flush_ctrl(cx)?;
+                            }
 
                             let len = std::cmp::min(buf.len(), segment.data.len());
                             buf[..len].copy_from_slice(&segment.data[..len]);
@@ -605,6 +641,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SmuxStream<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        // Mycel: queued window updates before data.
+        self.flush_ctrl(cx)?;
+        if !self.pending_ctrl.is_empty() {
+            return Poll::Pending;
+        }
         // Check flow control
         if !self.state.can_send(buf.len()) {
             // For now, just try anyway - proper impl would wait

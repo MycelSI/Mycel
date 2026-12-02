@@ -12,7 +12,8 @@ use tokio::sync::RwLock;
 use tor_linkspec::HasRelayIds;
 use tor_proto::ccparams::{
     Algorithm, CongestionControlParamsBuilder, CongestionWindowParamsBuilder,
-    FixedWindowParamsBuilder, RoundTripEstimatorParamsBuilder,
+    FixedWindowParamsBuilder, RoundTripEstimatorParamsBuilder, VegasParamsBuilder,
+    VegasQueueParams,
 };
 use tor_proto::channel::Channel;
 use tor_proto::circuit::CircParameters;
@@ -138,14 +139,17 @@ pub fn make_circ_params() -> Result<CircParameters> {
         .build()
         .map_err(|e| TorError::Internal(format!("Failed to build fixed window params: {}", e)))?;
 
+    // Mycel: Tor's congestion control (Vegas) with the network defaults from Arti's tor-netdir
+    // (cc_* parameters), as a regular Tor client uses (upstream: fixed window with ad hoc
+    // values). The fixed window stays as the fallback.
     // 2. Congestion Window Params
     let cwnd_params = CongestionWindowParamsBuilder::default()
-        .cwnd_init(1000)
-        .cwnd_inc_pct_ss(Percentage::new(100))
-        .cwnd_inc(1)
+        .cwnd_init(4 * 31)
+        .cwnd_inc_pct_ss(Percentage::new(50))
+        .cwnd_inc(31)
         .cwnd_inc_rate(1)
-        .cwnd_min(100)
-        .cwnd_max(1000)
+        .cwnd_min(31)
+        .cwnd_max(i32::MAX as u32)
         .sendme_inc(31)
         .build()
         .map_err(|e| TorError::Internal(format!("Failed to build cwnd params: {}", e)))?;
@@ -154,14 +158,23 @@ pub fn make_circ_params() -> Result<CircParameters> {
     let rtt_params = RoundTripEstimatorParamsBuilder::default()
         .ewma_cwnd_pct(Percentage::new(50))
         .ewma_max(10)
-        .ewma_ss_max(10)
-        .rtt_reset_pct(Percentage::new(50))
+        .ewma_ss_max(2)
+        .rtt_reset_pct(Percentage::new(100))
         .build()
         .map_err(|e| TorError::Internal(format!("Failed to build rtt params: {}", e)))?;
 
-    // 4. Congestion Control Params
+    // 4. Congestion Control Params: Vegas, as on exit circuits.
+    // Queue thresholds (alpha, beta, delta, gamma, slow-start cap) for exit circuits.
+    let vegas_params = VegasParamsBuilder::default()
+        .cell_in_queue_params(VegasQueueParams::from((3 * 62, 4 * 62, 5 * 62, 3 * 62, 600)))
+        .ss_cwnd_max(5000)
+        .cwnd_full_gap(4444)
+        .cwnd_full_min_pct(Percentage::new(25))
+        .cwnd_full_per_cwnd(1)
+        .build()
+        .map_err(|e| TorError::Internal(format!("Failed to build vegas params: {}", e)))?;
     let ccontrol = CongestionControlParamsBuilder::default()
-        .alg(Algorithm::FixedWindow(fixed_window_params.clone()))
+        .alg(Algorithm::Vegas(vegas_params))
         .fixed_window_params(fixed_window_params)
         .cwnd_params(cwnd_params)
         .rtt_params(rtt_params)
