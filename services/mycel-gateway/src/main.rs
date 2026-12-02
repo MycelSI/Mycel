@@ -102,8 +102,11 @@ const POOL_REFILL_AHEAD: Duration = Duration::from_secs(5);
 const MODELS_CACHE_TTL: Duration = Duration::from_secs(60);
 /// Durée de vie d'une preuve partagée. Le client refuse un tour drand de plus de 10 min.
 const SHARED_EVIDENCE_TTL: Duration = Duration::from_secs(5 * 60);
-/// Âge minimal avant de renouveler une preuve pour couvrir une nouvelle instance.
-const SHARED_EVIDENCE_MIN_AGE: Duration = Duration::from_secs(60);
+/// Instances données à un client : leur preuve est servie pendant cette durée (le client
+/// les vérifie juste après les avoir reçues, ou un peu plus tard s'il réessaie).
+const OFFERED_FOR: Duration = Duration::from_secs(2 * 60);
+/// Stocks de nonces redemandés au plus pour trouver des instances déjà prouvées.
+const PROVEN_POOL_TRIES: usize = 2;
 /// Réseau drand quicknet et ses relais publics, essayés dans l'ordre.
 const DRAND_CHAIN: &str = "52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971";
 const DRAND_RELAYS: &[&str] = &[
@@ -259,6 +262,9 @@ impl Window {
 }
 
 /// Preuve partagée d'un chute : réponse JSON prête à servir, et les instances qu'elle couvre.
+/// Instances d'un chute données aux clients : identifiant → (moment, clé E2EE).
+type OfferedInstances = HashMap<String, (Instant, String)>;
+
 struct SharedEvidence {
     fetched_at: Instant,
     instance_ids: Vec<String>,
@@ -328,6 +334,9 @@ struct AppState {
     shared_evidence: Mutex<HashMap<String, SharedEvidence>>,
     /// Carte du réseau Tor servie à l'application (voir [`tordir`]).
     tordir: Arc<tordir::TorDir>,
+    /// Instances données récemment aux clients, par chute : moment et clé E2EE. La preuve
+    /// partagée couvre ces instances (le stock de nonces, lui, change chaque minute).
+    offered: std::sync::Mutex<HashMap<String, OfferedInstances>>,
     meter: Arc<usage::Meter>,
 }
 
@@ -1567,31 +1576,74 @@ async fn e2e_instances(
     if let Ok(mut hot) = state.hot_pools.lock() {
         hot.insert(chute_id.clone(), Instant::now());
     }
+    // Instances que couvre la preuve partagée en cache. Chutes échoue à prouver une partie de
+    // ses instances, et son stock de nonces en tire 5 au hasard à chaque fois : sans ce tri, un
+    // client recevait souvent 5 instances sans preuve, et rien ne pouvait partir. Jamais
+    // d'attente ici : si la preuve est en cours de renouvellement, on s'en passe.
+    let cached: Option<(Arc<serde_json::Value>, std::collections::HashSet<String>)> =
+        state.shared_evidence.try_lock().ok().and_then(|cache| {
+            cache
+                .get(&chute_id)
+                .filter(|e| e.fetched_at.elapsed() < SHARED_EVIDENCE_TTL)
+                .map(|e| (e.doc.clone(), e.instance_ids.iter().cloned().collect()))
+        });
+    let proven = cached.as_ref().map(|(_, ids)| ids);
+    let covered = |pool: &NoncePool| {
+        proven.as_ref().is_none_or(|p| {
+            pool.instances
+                .iter()
+                .any(|i| !i.nonces.is_empty() && p.contains(&i.instance_id))
+        })
+    };
+
     let mut pools = state.pools.lock().await;
-    if !pools.get(&chute_id).is_some_and(NoncePool::usable) {
-        state
-            .instances_window
-            .lock()
-            .await
-            .try_hit()
-            .map_err(ApiError::rate_limited)?;
+    let mut tries = 0;
+    loop {
+        let usable = pools.get(&chute_id).is_some_and(NoncePool::usable);
+        let ok = pools
+            .get(&chute_id)
+            .is_some_and(|p| p.usable() && covered(p));
+        if ok || (usable && tries > PROVEN_POOL_TRIES) {
+            break;
+        }
+        tries += 1;
+        if state.instances_window.lock().await.try_hit().is_err() {
+            if usable {
+                break;
+            }
+            return Err(ApiError::rate_limited(Duration::from_secs(5)));
+        }
         match fetch_pool(&state, &chute_id).await? {
-            Ok(pool) => {
+            // Un stock qui couvre mieux remplace l'actuel ; sinon on garde celui qu'on a.
+            Ok(pool) if covered(&pool) || !usable => {
                 pools.insert(chute_id.clone(), pool);
             }
-            Err(resp) => return passthrough(resp).await,
+            Ok(_) => {}
+            Err(resp) if !usable => return passthrough(resp).await,
+            Err(_) => break,
+        }
+        if !usable && tries > PROVEN_POOL_TRIES {
+            break;
         }
     }
+    let Some(pool) = pools.get_mut(&chute_id).filter(|p| p.usable()) else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no instance available right now",
+        ));
+    };
 
     // Chaque client reçoit au plus un nonce par instance : un nonce n'est jamais donné deux fois.
-    let pool = pools.get_mut(&chute_id).expect("stock rempli ci-dessus");
+    // Les instances prouvées d'abord ; toutes s'il n'y en a aucune (la preuve peut avoir changé).
     let expires_in = pool
         .expires_at
         .saturating_duration_since(Instant::now())
         .as_secs();
+    let only_proven = proven.filter(|_| covered(pool));
     let handed: Vec<Instance> = pool
         .instances
         .iter_mut()
+        .filter(|inst| only_proven.is_none_or(|p| p.contains(&inst.instance_id)))
         .filter_map(|inst| {
             inst.nonces.pop_front().map(|n| Instance {
                 instance_id: inst.instance_id.clone(),
@@ -1600,11 +1652,36 @@ async fn e2e_instances(
             })
         })
         .collect();
-    Ok(Json(serde_json::json!({
+    drop(pools);
+    if let Ok(mut offered) = state.offered.lock() {
+        let entry = offered.entry(chute_id.clone()).or_default();
+        entry.retain(|_, (at, _)| at.elapsed() < OFFERED_FOR);
+        for inst in &handed {
+            entry.insert(
+                inst.instance_id.clone(),
+                (Instant::now(), inst.e2e_pubkey.clone()),
+            );
+        }
+    }
+    // La preuve de ces instances, jointe : le client n'a pas à la demander à part (une requête de
+    // moins, et elle couvre exactement les instances reçues). Absente à froid : le client la
+    // demande alors à /mycel/attestation.
+    let mut reply = serde_json::json!({
         "instances": handed,
         "nonce_expires_in": expires_in,
-    }))
-    .into_response())
+    });
+    if let Some((doc, ids)) = &cached {
+        let keys: HashMap<String, String> = handed
+            .iter()
+            .filter(|i| ids.contains(&i.instance_id))
+            .map(|i| (i.instance_id.clone(), i.e2e_pubkey.clone()))
+            .collect();
+        if !keys.is_empty() {
+            let part = evidence_for(&state, &chute_id, doc, &keys).await;
+            reply["shared_evidence"] = serde_json::Value::Object(part);
+        }
+    }
+    Ok(Json(reply).into_response())
 }
 
 /// Demande à Chutes un stock neuf de nonces pour `chute_id`. `Err(réponse)` : Chutes a refusé
@@ -1639,6 +1716,9 @@ async fn fetch_pool(
 /// On renouvelle en arrière-plan une preuve partagée qui a cet âge : Chutes met une trentaine
 /// de secondes à la produire, et elle est prête avant l'expiration de l'ancienne.
 const SHARED_EVIDENCE_REFRESH_AT: Duration = Duration::from_secs(210);
+/// Une preuve qui couvre moins d'instances que ça est redemandée après POOR_COVERAGE_RETRY.
+const POORLY_COVERED: usize = 3;
+const POOR_COVERAGE_RETRY: Duration = Duration::from_secs(60);
 
 /// Tâche de fond : garde prête la preuve partagée des modèles utilisés récemment. Sans elle, le
 /// premier message après quelques minutes attendait Chutes une trentaine de secondes.
@@ -1659,7 +1739,13 @@ async fn keep_evidence_warm(state: Shared) {
                 .lock()
                 .await
                 .get(&chute_id)
-                .is_none_or(|e| e.fetched_at.elapsed() >= SHARED_EVIDENCE_REFRESH_AT);
+                .is_none_or(|e| {
+                    let age = e.fetched_at.elapsed();
+                    // Chutes échoue parfois à prouver presque toutes les instances : une preuve qui
+                    // en couvre peu est redemandée vite (chaque demande échoue sur d'autres).
+                    age >= SHARED_EVIDENCE_REFRESH_AT
+                        || (e.instance_ids.len() < POORLY_COVERED && age >= POOR_COVERAGE_RETRY)
+                });
             if !due {
                 continue;
             }
@@ -1832,31 +1918,12 @@ async fn enrich_evidence(
                 .is_some_and(|id| pubkeys.contains_key(id))
     };
     let jobs = list.iter().filter(|ev| useful(ev)).map(|ev| {
-        let quote = ev["quote"].as_str().map(String::from);
-        let gpu = ev["gpu_evidence"].as_array().cloned().unwrap_or_default();
-        let binding = ev["instance_id"]
-            .as_str()
-            .and_then(|id| pubkeys.get(id))
-            .map(|pk| hex::encode(Sha256::digest(format!("{nonce}{pk}").as_bytes())));
-        async move {
-            let collateral = match quote {
-                Some(q) => intel_collateral(&q).await,
-                None => None,
-            };
-            let nras = match binding {
-                Some(b) if !gpu.is_empty() => match nras_attest(&state.http, &gpu, &b).await {
-                    Some(response) => {
-                        let keys = nvidia_keys_for(&state.http, &response).await;
-                        Some(
-                            serde_json::json!({ "binding": b, "response": response, "keys": keys }),
-                        )
-                    }
-                    None => None,
-                },
-                _ => None,
-            };
-            (collateral, nras)
-        }
+        enrich_entry(
+            state,
+            nonce,
+            ev,
+            ev["instance_id"].as_str().and_then(|id| pubkeys.get(id)),
+        )
     });
     let results = futures_util::future::join_all(jobs).await;
     for (ev, (collateral, nras)) in list.iter_mut().filter(|ev| useful(ev)).zip(results) {
@@ -1869,8 +1936,38 @@ async fn enrich_evidence(
     }
 }
 
+/// Collatéral Intel et attestation NVIDIA d'une preuve d'instance (`None` pour ce qui n'a pas
+/// pu être obtenu : le client le fera lui-même).
+async fn enrich_entry(
+    state: &AppState,
+    nonce: &str,
+    ev: &serde_json::Value,
+    pubkey: Option<&String>,
+) -> (Option<serde_json::Value>, Option<serde_json::Value>) {
+    let quote = ev["quote"].as_str().map(String::from);
+    let gpu = ev["gpu_evidence"].as_array().cloned().unwrap_or_default();
+    let binding = pubkey.map(|pk| hex::encode(Sha256::digest(format!("{nonce}{pk}").as_bytes())));
+    let collateral = match quote {
+        Some(q) if ev.get("collateral").is_none() => intel_collateral(&q).await,
+        _ => None,
+    };
+    let nras = match binding {
+        Some(b) if !gpu.is_empty() && ev.get("nras").is_none() => {
+            match nras_attest(&state.http, &gpu, &b).await {
+                Some(response) => {
+                    let keys = nvidia_keys_for(&state.http, &response).await;
+                    Some(serde_json::json!({ "binding": b, "response": response, "keys": keys }))
+                }
+                None => None,
+            }
+        }
+        _ => None,
+    };
+    (collateral, nras)
+}
+
 async fn pool_pubkeys(state: &AppState, chute_id: &str) -> HashMap<String, String> {
-    state
+    let mut keys: HashMap<String, String> = state
         .pools
         .lock()
         .await
@@ -1880,6 +1977,25 @@ async fn pool_pubkeys(state: &AppState, chute_id: &str) -> HashMap<String, Strin
                 .iter()
                 .map(|i| (i.instance_id.clone(), i.e2e_pubkey.clone()))
                 .collect()
+        })
+        .unwrap_or_default();
+    keys.extend(offered_pubkeys(state, chute_id));
+    keys
+}
+
+/// Instances données récemment pour ce chute, avec leur clé E2EE.
+fn offered_pubkeys(state: &AppState, chute_id: &str) -> HashMap<String, String> {
+    state
+        .offered
+        .lock()
+        .ok()
+        .and_then(|o| {
+            o.get(chute_id).map(|m| {
+                m.iter()
+                    .filter(|(_, (at, _))| at.elapsed() < OFFERED_FOR)
+                    .map(|(id, (_, pk))| (id.clone(), pk.clone()))
+                    .collect()
+            })
         })
         .unwrap_or_default()
 }
@@ -1990,6 +2106,94 @@ async fn nras_attest(
     resp.json().await.ok()
 }
 
+/// La part de la preuve partagée qui couvre les instances `keys` (identifiant → clé E2EE),
+/// complétée du collatéral Intel et de l'attestation NVIDIA quand elle ne les a pas encore (une
+/// seule tentative par instance, gardée pour les clients suivants).
+async fn evidence_for(
+    state: &AppState,
+    chute_id: &str,
+    doc: &Arc<serde_json::Value>,
+    keys: &HashMap<String, String>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut part: Vec<serde_json::Value> = doc["evidence"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter(|ev| {
+                    ev["instance_id"]
+                        .as_str()
+                        .is_some_and(|id| keys.contains_key(id))
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Collatéral Intel et attestation NVIDIA pour celles qui n'en ont pas encore (instances
+    // données après la construction de la preuve). Une seule tentative par instance.
+    let nonce = serde_json::from_value::<Beacon>(doc["beacon"].clone())
+        .ok()
+        .and_then(|b| beacon_nonce(&b).ok());
+    let todo: Vec<usize> = part
+        .iter()
+        .enumerate()
+        .filter(|(_, ev)| {
+            ev.get("enrich_tried").is_none()
+                && (ev.get("collateral").is_none() || ev.get("nras").is_none())
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if let (Some(nonce), false) = (nonce, todo.is_empty()) {
+        let results = futures_util::future::join_all(todo.iter().map(|&i| {
+            let ev = &part[i];
+            enrich_entry(
+                state,
+                &nonce,
+                ev,
+                ev["instance_id"].as_str().and_then(|id| keys.get(id)),
+            )
+        }))
+        .await;
+        for (&i, (collateral, nras)) in todo.iter().zip(results) {
+            if let Some(c) = collateral {
+                part[i]["collateral"] = c;
+            }
+            if let Some(n) = nras {
+                part[i]["nras"] = n;
+            }
+            part[i]["enrich_tried"] = serde_json::Value::Bool(true);
+        }
+        // Gardé pour les clients suivants (si la preuve n'a pas été renouvelée entre-temps).
+        let mut cache = state.shared_evidence.lock().await;
+        if let Some(entry) = cache.get_mut(chute_id).filter(|e| Arc::ptr_eq(&e.doc, doc)) {
+            let mut updated = (*entry.doc).clone();
+            if let Some(list) = updated["evidence"].as_array_mut() {
+                for ev in list.iter_mut() {
+                    if let Some(done) = todo
+                        .iter()
+                        .map(|&i| &part[i])
+                        .find(|p| p["instance_id"] == ev["instance_id"])
+                    {
+                        *ev = done.clone();
+                    }
+                }
+            }
+            entry.doc = Arc::new(updated);
+        }
+    }
+
+    let mut out = serde_json::Map::new();
+    if let Some(obj) = doc.as_object() {
+        for (k, v) in obj {
+            if k != "evidence" {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    out.insert("evidence".into(), serde_json::Value::Array(part));
+    out
+}
+
 /// Preuve partagée : une seule demande à Chutes par modèle toutes les 5 minutes, quel que
 /// soit le nombre de clients. Le client vérifie le tour drand, donc sa fraîcheur.
 async fn shared_attestation(
@@ -2002,24 +2206,14 @@ async fn shared_attestation(
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid chute_id"));
     }
 
-    // Instances connues du stock de nonces : une preuve qui n'en couvre pas une est incomplète.
-    let known: Vec<String> = state
-        .pools
-        .lock()
-        .await
-        .get(&chute_id)
-        .map(|p| p.instances.iter().map(|i| i.instance_id.clone()).collect())
-        .unwrap_or_default();
-
+    // Renouvelée en arrière-plan pour les modèles utilisés (keep_evidence_warm) : ici seulement
+    // s'il n'y en a pas, ou plus de valable. Une preuve qui ne couvre pas toutes les instances
+    // n'est plus refaite pendant la requête (une quarantaine de secondes d'attente) : on ne donne
+    // aux clients que des instances qu'elle couvre (voir e2e_instances).
     let mut cache = state.shared_evidence.lock().await;
-    let refresh = match cache.get(&chute_id) {
-        None => true,
-        Some(e) => {
-            let age = e.fetched_at.elapsed();
-            let incomplete = known.iter().any(|id| !e.instance_ids.contains(id));
-            age >= SHARED_EVIDENCE_TTL || (incomplete && age >= SHARED_EVIDENCE_MIN_AGE)
-        }
-    };
+    let refresh = cache
+        .get(&chute_id)
+        .is_none_or(|e| e.fetched_at.elapsed() >= SHARED_EVIDENCE_TTL);
     if refresh {
         match fetch_shared_evidence(&state, &chute_id).await {
             Ok(fresh) => {
@@ -2034,35 +2228,12 @@ async fn shared_attestation(
     }
     let doc = cache.get(&chute_id).expect("preuve en cache").doc.clone();
     drop(cache);
-    // Seulement les instances du stock de nonces (celles que le client peut utiliser) : quelques
-    // dizaines de Ko au lieu de deux Mo pour toutes les instances du modèle.
-    let usable: Vec<String> = pool_pubkeys(&state, &chute_id).await.into_keys().collect();
-    let body = match doc.as_object() {
-        Some(obj) if !usable.is_empty() => {
-            let part: serde_json::Map<String, serde_json::Value> = obj
-                .iter()
-                .map(|(k, v)| {
-                    let v = match (k.as_str(), v.as_array()) {
-                        ("evidence", Some(list)) => serde_json::Value::Array(
-                            list.iter()
-                                .filter(|ev| {
-                                    ev["instance_id"]
-                                        .as_str()
-                                        .is_some_and(|id| usable.iter().any(|u| u == id))
-                                })
-                                .cloned()
-                                .collect(),
-                        ),
-                        _ => v.clone(),
-                    };
-                    (k.clone(), v)
-                })
-                .collect();
-            serde_json::to_vec(&part)
-        }
-        _ => serde_json::to_vec(&*doc),
-    }
-    .expect("JSON sérialisable");
+
+    // Seulement les instances que les clients peuvent utiliser : celles données récemment, et le
+    // stock de nonces du moment. Quelques dizaines de Ko au lieu de deux Mo.
+    let keys = pool_pubkeys(&state, &chute_id).await;
+    let out = evidence_for(&state, &chute_id, &doc, &keys).await;
+    let body = serde_json::to_vec(&out).expect("JSON sérialisable");
     Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
 }
 
@@ -2529,6 +2700,7 @@ async fn main() {
         catalog_failed_at: std::sync::Mutex::new(None),
         shared_evidence: Mutex::new(HashMap::new()),
         tordir: Arc::new(tordir::TorDir::default()),
+        offered: std::sync::Mutex::new(HashMap::new()),
         meter,
     });
 

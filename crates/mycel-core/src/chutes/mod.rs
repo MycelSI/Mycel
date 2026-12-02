@@ -62,6 +62,10 @@ pub struct E2eInstances {
     pub instances: Vec<E2eInstance>,
     #[serde(default)]
     pub nonce_expires_in: Option<u64>,
+    /// Preuve partagée des instances données, jointe par la passerelle quand elle l'a déjà
+    /// (sinon : `/mycel/attestation`). Vérifiée ici comme l'autre : tour drand, signatures.
+    #[serde(default)]
+    pub shared_evidence: Option<SharedEvidence>,
 }
 
 /// Preuve d'attestation d'une instance.
@@ -366,6 +370,22 @@ impl Client {
     /// Comme [`Self::attest`], mais s'arrête dès qu'une instance munie de nonces a passé toutes
     /// les vérifications : l'envoi n'attend pas la plus lente (ou une qui échoue chez NVIDIA).
     /// Chaque instance retenue reste entièrement vérifiée ; seules les autres sont abandonnées.
+    /// Attestation puis choix d'une instance. Si aucune ne convient, un seul nouvel essai avec
+    /// des instances et une preuve neuves : Chutes renouvelle ses instances en permanence et ne
+    /// prouve pas toujours toutes, une preuve gardée ici peut ne plus couvrir les instances
+    /// proposées un instant plus tard.
+    async fn select_instance(&self, model: &Model) -> Result<Selected, Error> {
+        match choose_instance(self.attest_first(model).await?) {
+            Ok(sel) => Ok(sel),
+            Err(_) => {
+                if let Ok(mut cache) = self.shared_cache.lock() {
+                    cache.remove(&model.chute_id);
+                }
+                choose_instance(self.attest_first(model).await?)
+            }
+        }
+    }
+
     async fn attest_first(&self, model: &Model) -> Result<Attestation, Error> {
         self.attest_inner(model, true).await
     }
@@ -373,12 +393,13 @@ impl Client {
     async fn attest_inner(&self, model: &Model, first_usable: bool) -> Result<Attestation, Error> {
         use futures_util::StreamExt;
         let (instances, nonce, evidence, freshness) = if self.via_gateway {
-            // Les deux appels ne dépendent pas l'un de l'autre : en même temps.
-            let (instances, shared) = futures_util::join!(
-                self.e2e_instances(&model.chute_id),
-                self.shared_evidence(&model.chute_id)
-            );
-            let (instances, shared) = (instances?, shared?);
+            // La passerelle joint la preuve des instances qu'elle donne : une seule requête. Sinon
+            // (premier appel d'un modèle, ou ancienne passerelle), on la demande à part.
+            let mut instances = self.e2e_instances(&model.chute_id).await?;
+            let shared = match instances.shared_evidence.take() {
+                Some(shared) => shared,
+                None => self.shared_evidence(&model.chute_id).await?,
+            };
             let fresh = shared.beacon.verify_now()?;
             (
                 instances,
@@ -519,7 +540,7 @@ impl Client {
         max_tokens: u32,
     ) -> Result<SecureReply, Error> {
         let model = self.resolve_confidential(model).await?;
-        let sel = choose_instance(self.attest_first(&model).await?)?;
+        let sel = self.select_instance(&model).await?;
         let payload = serde_json::json!({
             "model": model.id,
             "messages": messages,
@@ -558,7 +579,7 @@ impl Client {
         use futures_util::StreamExt;
 
         let model = self.resolve_confidential(model).await?;
-        let sel = choose_instance(self.attest_first(&model).await?)?;
+        let sel = self.select_instance(&model).await?;
         let payload = serde_json::json!({
             "model": model.id,
             "messages": messages,
