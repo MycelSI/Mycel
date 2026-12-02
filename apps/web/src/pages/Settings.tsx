@@ -150,7 +150,7 @@ export default function Settings() {
               {directThisTab() && (
                 <Row
                   title="Direct connection, this tab only"
-                  hint="You chose to continue without Tor: Mycel sees your IP address while this tab is open. Your saved choice is unchanged."
+                  hint="You chose to continue without Tor: Mycel sees your IP address while this tab is open. Next time, Mycel connects through Tor again."
                 >
                   <button type="button" className="btn px-4 py-1.5" onClick={backToSavedNetwork}>
                     Use Tor again
@@ -161,7 +161,7 @@ export default function Settings() {
                 [
                   ['tor', 'Tor, in this page (recommended)', 'Every request goes through the Tor network, opened right here: Mycel only sees a Tor exit, never your IP address. Adds about a second per request.'],
                   ['nym', 'Nym mixnet (experimental)', 'Every request goes through the Nym mixnet. Slow and unreliable for now: an answer can take minutes, or fail.'],
-                  ['direct', 'Direct connection', 'Fastest. Mycel never logs or keeps IP addresses, but its server sees yours while you are connected.'],
+                  ['direct', 'Direct connection (this tab only)', 'Fastest, less private: Mycel never logs or keeps IP addresses, but its server sees yours while this tab is open. Next time, Mycel connects through Tor again.'],
                 ] as const
               ).map(([mode, title, hint]) => (
                 <Row key={mode} title={title} hint={hint}>

@@ -22,27 +22,31 @@ const KEY = 'mycel.net'
 const ONCE_KEY = 'mycel.net.once'
 export const ON_ONION = location.hostname.endsWith('.onion')
 
+/** Tor dès l'entrée dans l'app, toujours : la connexion directe n'est jamais enregistrée, seulement
+ *  choisie pour un onglet (« Continue without Tor »). Un ancien choix « direct » est effacé. */
 export function netMode(): NetMode {
   if (ON_ONION) return 'direct'
   if (sessionStorage.getItem(ONCE_KEY) === 'direct') return 'direct'
-  const v = localStorage.getItem(KEY)
-  return v === 'nym' || v === 'direct' ? v : 'tor'
+  return savedNetMode()
 }
 
-/** Le réseau enregistré (sans tenir compte d'un passage en direct pour cet onglet). */
+/** Le réseau enregistré : Tor, ou Nym s'il a été choisi (expérimental). */
 export function savedNetMode(): NetMode {
-  const v = localStorage.getItem(KEY)
-  return v === 'nym' || v === 'direct' ? v : 'tor'
+  if (localStorage.getItem(KEY) === 'direct') localStorage.removeItem(KEY)
+  return localStorage.getItem(KEY) === 'nym' ? 'nym' : 'tor'
 }
 
 /** Cet onglet passe en direct malgré le choix enregistré. */
 export function directThisTab(): boolean {
-  return !ON_ONION && sessionStorage.getItem(ONCE_KEY) === 'direct' && savedNetMode() !== 'direct'
+  return !ON_ONION && sessionStorage.getItem(ONCE_KEY) === 'direct'
 }
 
-/** Change de réseau : la page est rechargée, pour qu'aucune requête ne passe par l'ancien. */
+/** Change de réseau : la page est rechargée, pour qu'aucune requête ne passe par l'ancien. Le
+ *  direct ne vaut que pour l'onglet. */
 export function setNetMode(m: NetMode) {
-  localStorage.setItem(KEY, m)
+  if (m === 'direct') return continueDirectThisTab()
+  if (m === 'nym') localStorage.setItem(KEY, 'nym')
+  else localStorage.removeItem(KEY)
   sessionStorage.removeItem(ONCE_KEY)
   location.reload()
 }

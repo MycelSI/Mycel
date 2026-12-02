@@ -5,7 +5,7 @@ import { errorStatus, errorText } from '../lib/core'
 import { messageContent, readAttachment, sizeLabel } from '../lib/attachments'
 import { newId, spentToday, type Attachment, type Conversation, type Message, type Verification } from '../lib/data'
 import { costOf, ModelLogo, pick, seesImages, shortName, tasks, usd, usdBalance, useModels } from '../lib/models'
-import { backToSavedNetwork, continueDirectThisTab, directThisTab, ON_ONION, retryNetwork, setNetMode, useNet } from '../lib/network'
+import { backToSavedNetwork, continueDirectThisTab, ON_ONION, retryNetwork, useNet } from '../lib/network'
 import { LIST_MAX, LIST_MIN, setUi, useUi } from '../lib/ui'
 import { Link, navigate, usePath } from '../router'
 
@@ -554,7 +554,7 @@ export default function Chat() {
               <span className="text-amber-300">· IP visible to Mycel</span>
               <button
                 type="button"
-                onClick={directThisTab() ? backToSavedNetwork : () => setNetMode('tor')}
+                onClick={backToSavedNetwork}
                 className="rounded-full border border-rule px-2.5 py-0.5 text-mute transition hover:border-slate hover:text-ink"
                 title="Go through Tor: nobody, not even Mycel, sees your IP address"
               >
