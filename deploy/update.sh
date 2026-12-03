@@ -7,6 +7,8 @@ docker run --rm -e MYCEL_DOMAIN="$(grep -E '^MYCEL_DOMAIN=' /opt/mycel/.env | cu
   -v "$PWD/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2 caddy validate --config /etc/caddy/Caddyfile
 # Image de la passerelle : seulement si une nouvelle a été envoyée.
 if [ -f /tmp/mycel-gateway.tar.gz ]; then gunzip -c /tmp/mycel-gateway.tar.gz | docker load; fi
+# Image du nœud Mycel du serveur (lancé seulement avec COMPOSE_PROFILES=node dans .env).
+if [ -f /tmp/mycel-node.tar.gz ]; then gunzip -c /tmp/mycel-node.tar.gz | docker load; fi
 install -m 0644 compose.yaml compose.tunnel.yaml Caddyfile /opt/mycel/
 mkdir -p /opt/mycel/tor
 install -m 0644 tor/Dockerfile tor/torrc /opt/mycel/tor/
@@ -23,7 +25,7 @@ cd /opt/mycel
 docker compose build tor
 docker compose -f compose.yaml -f compose.tunnel.yaml up -d --no-build
 docker restart mycel-caddy-1
-rm -rf /tmp/mycel-gateway.tar.gz /tmp/mycel-deploy
+rm -rf /tmp/mycel-gateway.tar.gz /tmp/mycel-node.tar.gz /tmp/mycel-deploy
 docker ps --format '{{.Names}}  {{.Status}}'
 # Adresse .onion (créée au premier démarrage du service Tor).
 sleep 5
