@@ -80,6 +80,8 @@ export type LocalData = {
   moveAfter?: number
   /** Crédits anonymes retirés mais pas encore déposés (repris au prochain passage). */
   pendingTokens: unknown[]
+  /** Onglet Mining : portefeuilles suivis (sur l'appareil seulement). */
+  mining?: { wallets: string[] }
   /** Recharges en attente de confirmation. */
   topups: {
     invoice: string

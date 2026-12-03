@@ -170,7 +170,7 @@ function Node() {
           <p className="label">Mycel nodes</p>
           <h2 className="mt-4 text-3xl font-medium tracking-tight sm:text-4xl">Run a node. Make the network anonymous for everyone.</h2>
           <p className="mt-5 text-[16px] leading-relaxed text-mute">
-            A Mycel node is a small program you install in one command. It becomes one of the doors
+            A Mycel node is a small program you run on your own computer. It becomes one of the doors
             through which people reach Mycel over Tor: it carries sealed bytes, never sees a message,
             never runs a model. The more independent nodes there are, the less anyone — us included —
             can tell who is talking. Today Mycel runs in hybrid mode, with public Tor bridges; nodes

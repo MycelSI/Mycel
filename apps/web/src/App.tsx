@@ -18,6 +18,10 @@ import Usage from './pages/Usage'
 
 type NavItem = { href: string; label: string; icon: string }
 
+// Sous Settings, à part : les nœuds (Mining) n'ont rien à voir avec le compte de discussion.
+const miningNav: NavItem = { href: '/mining', label: 'Mining', icon: 'M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5L18 18M6 18l2.5-2.5M15.5 8.5L18 6M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z' }
+
+
 // Icônes au trait (24×24), dessinées ici : aucune ressource externe.
 const nav: NavItem[] = [
   { href: '/', label: 'Chat', icon: 'M4 5h16v11H8l-4 4z' },
@@ -25,7 +29,6 @@ const nav: NavItem[] = [
   { href: '/billing', label: 'Billing', icon: 'M3 6h18v12H3zM3 10h18M7 15h4' },
   { href: '/keys', label: 'API keys', icon: 'M14 10a4 4 0 1 1-1.2-2.8L21 15v3h-3v-2h-2v-2' },
   { href: '/models', label: 'Models', icon: 'M12 3l8 4.5v9L12 21l-8-4.5v-9zM12 12l8-4.5M12 12v9M12 12L4 7.5' },
-  { href: '/mining', label: 'Mining', icon: 'M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5L18 18M6 18l2.5-2.5M15.5 8.5L18 6M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z' },
   { href: '/settings', label: 'Settings', icon: 'M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-2.7 1.1V21a2 2 0 1 1-4 0v-.1A1.6 1.6 0 0 0 7.5 19.4l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1A1.6 1.6 0 0 0 3.6 14H3a2 2 0 1 1 0-4h.1A1.6 1.6 0 0 0 4.6 7.5l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1A1.6 1.6 0 0 0 10 3.6V3a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 2.6 1.1l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1A1.6 1.6 0 0 0 20.4 10H21a2 2 0 1 1 0 4h-.1a1.6 1.6 0 0 0-1.5 1z' },
 ]
 
@@ -69,6 +72,17 @@ function Sidebar() {
             <span className={full}>{n.label}</span>
           </Link>
         ))}
+        <div className="mx-3 my-2 border-t border-rule" />
+        <Link
+          href={miningNav.href}
+          title={miningNav.label}
+          className={`flex items-center gap-3 rounded-lg px-3 py-2.5 text-[14px] transition ${
+            active(miningNav.href) ? 'bg-slate-dim text-ink' : 'text-mute hover:bg-deep hover:text-ink'
+          }`}
+        >
+          <Icon d={miningNav.icon} />
+          <span className={full}>{miningNav.label}</span>
+        </Link>
       </nav>
       <div className="px-2.5">
         <ThemeToggle compact={navCollapsed} />

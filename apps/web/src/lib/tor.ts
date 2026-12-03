@@ -79,7 +79,7 @@ async function waitForDirectory() {
   }
 }
 
-type NodeBridge = { url: string; fingerprint: string }
+type NodeBridge = { url: string }
 
 /** Ponts des nœuds Mycel en ligne, tirés au hasard par la passerelle (même adresse que l'app :
  *  la requête ne passe pas par Tor, qui n'est pas encore ouvert). Un pont choisi à la main
@@ -88,7 +88,7 @@ async function nodeBridges(): Promise<NodeBridge[]> {
   const forced: NodeBridge[] = []
   try {
     const f = JSON.parse(localStorage.getItem('mycel.tor.bridge') ?? 'null')
-    if (f?.url && f?.fingerprint) forced.push(f)
+    if (f?.url) forced.push({ url: f.url })
   } catch {
     /* réglage illisible : ignoré */
   }
@@ -96,7 +96,7 @@ async function nodeBridges(): Promise<NodeBridge[]> {
     .then((r) => (r.ok ? r.json() : { bridges: [] }))
     .then((j: { bridges?: NodeBridge[] }) => j.bridges ?? [])
     .catch(() => [] as NodeBridge[])
-  const valid = (b: NodeBridge) => /^wss?:\/\/[^/]+\/tor$/.test(b.url) && /^[0-9A-F]{40}$/i.test(b.fingerprint)
+  const valid = (b: NodeBridge) => /^wss?:\/\/[^/]+\/tor$/.test(b.url)
   return [...forced, ...listed].filter(valid)
 }
 
@@ -126,7 +126,7 @@ export function torTransport() {
         for (const b of (await nodeBridges()).slice(0, NODES_TRIED)) {
           setNetState('connecting', '', 'Opening a circuit through a Mycel node and 3 Tor relays…')
           try {
-            const c = await connect(tor.TorClientOptions.mycelNode(b.url, b.fingerprint), NODE_TIMEOUT)
+            const c = await connect(tor.TorClientOptions.mycelNode(b.url), NODE_TIMEOUT)
             setNetState('ready')
             return c
           } catch {

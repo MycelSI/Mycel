@@ -428,15 +428,24 @@ impl TorClient {
 
         let timeout = self.options.connection_timeout_duration();
 
+        // Mycel: through a Mycel node, the first hop is a public Tor guard picked here from the
+        // verified consensus; the node only forwards bytes to it (ip:port given in the URL).
+        let mut guard_target: Option<String> = None;
         // Get fingerprint - use default for Snowflake if not provided
         let fingerprint = match &self.options.bridge {
+            BridgeType::MycelNode { .. } => {
+                let relays = self.directory_manager.relay_manager.read().await;
+                let guard = relays.select_relay(&crate::relay::selection::guard_relays())?;
+                guard_target = Some(format!("{}:{}", guard.address, guard.or_port));
+                guard.fingerprint.clone()
+            }
             BridgeType::Snowflake { .. } | BridgeType::SnowflakeWebRtc { .. } => self
                 .options
                 .bridge_fingerprint
                 .as_ref()
                 .cloned()
                 .unwrap_or_else(|| SNOWFLAKE_FINGERPRINT_PRIMARY.to_string()),
-            BridgeType::WebTunnel { .. } | BridgeType::MycelNode { .. } => self
+            BridgeType::WebTunnel { .. } => self
                 .options
                 .bridge_fingerprint
                 .as_ref()
@@ -493,9 +502,12 @@ impl TorClient {
                 }
             }
             BridgeType::MycelNode { url } => {
+                let target = guard_target.clone().unwrap_or_default();
                 self.log(&format!("Connecting via Mycel node {}", url), LogType::Info);
-                let stream = crate::mycel_node::MycelNodeStream::connect(url).await?;
-                self.log("Connected to Mycel node bridge", LogType::Success);
+                let stream =
+                    crate::mycel_node::MycelNodeStream::connect(&format!("{url}?relay={target}"))
+                        .await?;
+                self.log("Connected to a Tor guard through a Mycel node", LogType::Success);
                 self.create_channel_from_stream(stream, rsa_id).await?
             }
             BridgeType::SnowflakeWebRtc { broker_url } => {

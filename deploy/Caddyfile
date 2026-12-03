@@ -132,6 +132,12 @@ http://:8081 {
 	}
 }
 
+# Nœud Mycel du serveur (facultatif, voir compose.yaml). WebSocket relayé tel quel.
+node.{$MYCEL_DOMAIN} {
+	import security
+	reverse_proxy node:8090
+}
+
 api.{$MYCEL_DOMAIN} {
 	import security
 	encode zstd gzip

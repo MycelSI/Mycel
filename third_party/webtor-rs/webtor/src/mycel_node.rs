@@ -1,9 +1,10 @@
-//! Mycel: a Tor bridge run by a Mycel node, reached over a plain WebSocket.
+//! Mycel: a Mycel node, reached over a plain WebSocket.
 //!
-//! The node relays the WebSocket's binary messages to its bridge's ORPort, byte for byte. The
-//! Tor link TLS runs inside, end to end with the bridge (the relay sees only TLS records):
+//! The node relays the WebSocket's binary messages to the ORPort of a public Tor guard picked by
+//! the client (`?relay=ip:port`), byte for byte. The Tor link TLS runs inside, end to end with the
+//! guard, whose identity is checked in the handshake (the node sees only TLS records):
 //!
-//!   WebSocket (wss://node/tor) → TLS (Tor link) → Tor protocol
+//!   WebSocket (wss://node/tor?relay=…) → TLS (Tor link) → Tor protocol
 //!
 //! No Turbo/KCP/SMUX: unlike Snowflake there is no browser proxy in between to hop across.
 

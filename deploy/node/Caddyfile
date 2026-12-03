@@ -1,8 +1,0 @@
-# Nœud Mycel : HTTPS automatique, tout vers le relais. Pas de journal d'accès.
-{$MYCEL_NODE_DOMAIN} {
-	header {
-		-Server
-		Strict-Transport-Security "max-age=63072000"
-	}
-	reverse_proxy node:8090
-}

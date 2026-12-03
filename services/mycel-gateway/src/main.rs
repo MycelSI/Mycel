@@ -2786,7 +2786,7 @@ async fn main() {
         nodes,
         node_window: Mutex::new(Window::new(NODE_REGISTRATIONS_PER_MINUTE)),
     });
-    tokio::spawn(nodes::run(state.nodes.clone()));
+    tokio::spawn(nodes::run(state.nodes.clone(), state.tordir.clone()));
 
     tokio::spawn(keep_pools_warm(state.clone()));
     tokio::spawn(keep_evidence_warm(state.clone()));

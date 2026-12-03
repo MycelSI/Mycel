@@ -1,19 +1,22 @@
-//! Nœuds Mycel : des ponts Tor tenus par des volontaires, que l'application utilise comme
-//! premier relais (au lieu du pont Snowflake du Tor Project).
+//! Nœuds Mycel : des portes d'entrée dans le réseau Tor tenues par des volontaires. Le
+//! navigateur ouvre un WebSocket vers un nœud, qui le relaie vers un relais de garde Tor choisi
+//! par le navigateur (le TLS du lien Tor passe à l'intérieur : le nœud ne voit rien du contenu).
 //!
 //! - Enregistrement : l'opérateur signe un message avec son portefeuille (`personal_sign`), et
-//!   son nœud sert `/.well-known/mycel-node` avec le même portefeuille : l'adresse est bien la
-//!   sienne (sinon on pourrait enregistrer le nœud d'un autre sous son portefeuille).
+//!   son nœud sert `/.well-known/mycel-node` avec le même portefeuille et le même identifiant :
+//!   l'adresse est bien la sienne (sinon on pourrait enregistrer le nœud d'un autre).
 //! - Sondes : toutes les [`PROBE_EVERY`], chaque nœud est joint comme le ferait le navigateur
-//!   (WebSocket sur `/tor`), et le pont Tor derrière doit répondre en TLS.
-//! - L'application reçoit quelques ponts en ligne au hasard ([`Nodes::bridges`]).
+//!   (WebSocket sur `/tor?relay=…` vers un vrai relais de garde), et le relais doit répondre en
+//!   TLS. Les compteurs de trafic annoncés par le nœud sont relevés au passage (déclaratifs).
+//! - L'application reçoit quelques nœuds en ligne au hasard ([`Nodes::bridges`]).
+//! - Mesures par heure : sondes réussies, connexions et octets ; la part de chaque nœud dans
+//!   la disponibilité du réseau sert de base aux récompenses (pas encore distribuées).
 //!
 //! Sondes protégées contre la redirection vers le réseau interne : le nom est résolu ici, toutes
 //! ses adresses doivent être publiques, et la connexion part vers l'adresse vérifiée.
-//!
-//! Aucune promesse de récompense ici : seulement la disponibilité mesurée.
 
-use std::net::{IpAddr, SocketAddr};
+use std::io::Read;
+use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -29,29 +32,33 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(12);
 const PROBE_PARALLEL: usize = 16;
 /// Un message signé reste valable une heure.
 const SIGNED_FOR: i64 = 3600;
-const MAX_NODES_PER_WALLET: i64 = 20;
-const MAX_NODES: i64 = 5000;
-/// Ponts donnés à l'application à chaque demande.
+const MAX_NODES_PER_WALLET: i64 = 50;
+const MAX_NODES: i64 = 20_000;
+/// Nœuds donnés à l'application à chaque demande.
 const BRIDGES_GIVEN: usize = 8;
 /// En ligne : la dernière sonde a réussi, et elle date de moins de ceci.
 const ONLINE_WITHIN: i64 = 30 * 60;
 /// Nœud retiré après tant de jours sans une sonde réussie.
-const FORGET_AFTER_DAYS: i64 = 14;
-const HOURS_KEPT: i64 = 30 * 24;
+const FORGET_AFTER_DAYS: i64 = 30;
+const HOURS_KEPT: i64 = 90 * 24;
 
-/// Empreinte, pont, enregistrement, dernière sonde, dernière sonde réussie.
+/// Identifiant, adresse, enregistrement, dernière sonde, dernière réussie, dernière sonde réussie ?
 type NodeRow = (String, String, i64, Option<i64>, Option<i64>, bool);
 
 pub struct Nodes {
     db: Mutex<Connection>,
+    /// Relais de garde de la carte du réseau Tor (pour les sondes).
+    guards: Mutex<Vec<SocketAddrV4>>,
     /// Sondes vers des adresses privées permises (essais locaux seulement).
     allow_private: bool,
 }
 
 #[derive(Deserialize)]
 pub struct Registration {
-    pub bridge: String,
-    pub fingerprint: String,
+    /// Adresse du nœud : wss://nom/tor
+    pub url: String,
+    /// Identifiant du nœud (40 caractères hexadécimaux).
+    pub node: String,
     pub wallet: String,
     pub issued: i64,
     pub signature: String,
@@ -60,12 +67,11 @@ pub struct Registration {
 #[derive(Serialize)]
 pub struct Bridge {
     pub url: String,
-    pub fingerprint: String,
 }
 
 #[derive(Serialize)]
 pub struct NodeStats {
-    pub fingerprint: String,
+    pub node: String,
     pub host: String,
     pub online: bool,
     pub registered_at: i64,
@@ -73,13 +79,17 @@ pub struct NodeStats {
     pub last_ok: Option<i64>,
     pub uptime_24h: Option<f64>,
     pub uptime_7d: Option<f64>,
+    pub uptime_30d: Option<f64>,
+    /// Connexions et octets relayés sur 24 h, annoncés par le nœud.
+    pub connections_24h: i64,
+    pub bytes_24h: i64,
+    /// Part du nœud dans les sondes réussies de tout le réseau sur 7 jours.
+    pub share_7d: Option<f64>,
 }
 
-/// Le message que l'opérateur signe (construit à l'identique par la page /nodes du site).
-pub fn registration_message(bridge: &str, fingerprint: &str, wallet: &str, issued: i64) -> String {
-    format!(
-        "Mycel node registration\nbridge: {bridge}\nfingerprint: {fingerprint}\nwallet: {wallet}\nissued: {issued}"
-    )
+/// Le message que l'opérateur signe (construit à l'identique par l'onglet Mining de l'app).
+pub fn registration_message(url: &str, node: &str, wallet: &str, issued: i64) -> String {
+    format!("Mycel node registration\nurl: {url}\nnode: {node}\nwallet: {wallet}\nissued: {issued}")
 }
 
 fn now() -> i64 {
@@ -94,10 +104,10 @@ fn now() -> i64 {
 pub fn parse_bridge(url: &str) -> Result<String, &'static str> {
     let rest = url
         .strip_prefix("wss://")
-        .ok_or("the bridge address must start with wss://")?;
+        .ok_or("the node address must start with wss://")?;
     let host = rest
         .strip_suffix("/tor")
-        .ok_or("the bridge address must end with /tor")?;
+        .ok_or("the node address must end with /tor")?;
     let valid = !host.is_empty()
         && host.len() <= 253
         && host.contains('.')
@@ -112,16 +122,16 @@ pub fn parse_bridge(url: &str) -> Result<String, &'static str> {
     if valid {
         Ok(host.to_ascii_lowercase())
     } else {
-        Err("invalid bridge host name")
+        Err("invalid node host name")
     }
 }
 
-pub fn parse_fingerprint(fp: &str) -> Result<String, &'static str> {
-    let fp = fp.trim().to_ascii_uppercase();
-    if fp.len() == 40 && fp.bytes().all(|b| b.is_ascii_hexdigit()) {
-        Ok(fp)
+pub fn parse_node_id(id: &str) -> Result<String, &'static str> {
+    let id = id.trim().to_ascii_uppercase();
+    if id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(id)
     } else {
-        Err("the fingerprint must be 40 hexadecimal characters")
+        Err("the node id must be 40 hexadecimal characters")
     }
 }
 
@@ -159,32 +169,63 @@ fn is_public(ip: IpAddr) -> bool {
     }
 }
 
+/// Relais de garde (Guard, Running, Valid) d'une carte du réseau Tor.
+pub fn guards_from_consensus(text: &str) -> Vec<SocketAddrV4> {
+    let mut out = Vec::new();
+    let mut current: Option<SocketAddrV4> = None;
+    for line in text.lines() {
+        if let Some(r) = line.strip_prefix("r ") {
+            let f: Vec<&str> = r.split(' ').collect();
+            current = (f.len() >= 7)
+                .then(|| Some(SocketAddrV4::new(f[4].parse().ok()?, f[5].parse().ok()?)))
+                .flatten();
+        } else if let Some(s) = line.strip_prefix("s ")
+            && let Some(addr) = current.take()
+        {
+            let flags: Vec<&str> = s.split(' ').collect();
+            if ["Guard", "Running", "Valid"]
+                .iter()
+                .all(|f| flags.contains(f))
+            {
+                out.push(addr);
+            }
+        }
+    }
+    out
+}
+
 impl Nodes {
     pub fn open(path: &Path, allow_private: bool) -> rusqlite::Result<Arc<Self>> {
         let db = Connection::open(path)?;
         db.execute_batch(
             "PRAGMA journal_mode = WAL;
              CREATE TABLE IF NOT EXISTS nodes (
-                 fingerprint   TEXT PRIMARY KEY,
+                 node          TEXT PRIMARY KEY,
                  wallet        TEXT NOT NULL,
-                 bridge        TEXT NOT NULL,
+                 url           TEXT NOT NULL,
                  registered_at INTEGER NOT NULL,
                  last_check    INTEGER,
                  last_ok       INTEGER,
                  -- Résultat de la dernière sonde (1 : réussie).
-                 up            INTEGER NOT NULL DEFAULT 0
+                 up            INTEGER NOT NULL DEFAULT 0,
+                 -- Derniers compteurs annoncés par le nœud (pour les écarts par heure).
+                 seen_connections INTEGER NOT NULL DEFAULT 0,
+                 seen_bytes       INTEGER NOT NULL DEFAULT 0
              );
              CREATE INDEX IF NOT EXISTS nodes_wallet ON nodes(wallet);
              CREATE TABLE IF NOT EXISTS node_hours (
-                 fingerprint TEXT NOT NULL,
+                 node        TEXT NOT NULL,
                  hour        INTEGER NOT NULL,
                  ok          INTEGER NOT NULL,
                  total       INTEGER NOT NULL,
-                 PRIMARY KEY (fingerprint, hour)
+                 connections INTEGER NOT NULL DEFAULT 0,
+                 bytes       INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (node, hour)
              );",
         )?;
         Ok(Arc::new(Self {
             db: Mutex::new(db),
+            guards: Mutex::new(Vec::new()),
             allow_private,
         }))
     }
@@ -194,11 +235,21 @@ impl Nodes {
         Self::open(Path::new(":memory:"), true).unwrap()
     }
 
+    /// Un relais de garde au hasard, pour une sonde.
+    fn some_guard(&self) -> Option<SocketAddrV4> {
+        let guards = self.guards.lock().ok()?;
+        if guards.is_empty() {
+            return None;
+        }
+        let i = u64::from_le_bytes(rand_bytes()) as usize % guards.len();
+        Some(guards[i])
+    }
+
     /// Enregistre (ou met à jour) un nœud dont l'opérateur a prouvé qu'il le tient.
     pub async fn register(&self, req: &Registration) -> Result<(), (u16, String)> {
         let bad = |m: &str| (400u16, m.to_string());
-        let host = parse_bridge(&req.bridge).map_err(bad)?;
-        let fingerprint = parse_fingerprint(&req.fingerprint).map_err(bad)?;
+        let host = parse_bridge(&req.url).map_err(bad)?;
+        let node = parse_node_id(&req.node).map_err(bad)?;
         let wallet: alloy::primitives::Address = req
             .wallet
             .trim()
@@ -213,7 +264,7 @@ impl Nodes {
             .trim()
             .parse()
             .map_err(|_| bad("invalid signature"))?;
-        let message = registration_message(&req.bridge, &fingerprint, &wallet_hex, req.issued);
+        let message = registration_message(&req.url, &node, &wallet_hex, req.issued);
         let signer = sig
             .recover_address_from_msg(message)
             .map_err(|_| bad("invalid signature"))?;
@@ -224,33 +275,29 @@ impl Nodes {
             let db = self.db.lock().map_err(|_| (500, "database error".into()))?;
             let (mine, all): (i64, i64) = db
                 .query_row(
-                    "SELECT (SELECT COUNT(*) FROM nodes WHERE wallet = ?1 AND fingerprint != ?2),
+                    "SELECT (SELECT COUNT(*) FROM nodes WHERE wallet = ?1 AND node != ?2),
                             (SELECT COUNT(*) FROM nodes)",
-                    params![wallet_hex, fingerprint],
+                    params![wallet_hex, node],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .map_err(|_| (500, "database error".into()))?;
             if mine >= MAX_NODES_PER_WALLET || all >= MAX_NODES {
                 return Err((429, "too many nodes registered".into()));
             }
-            // Les empreintes des ponts sont publiques (liste des ponts) : on ne laisse pas un
-            // autre serveur reprendre celle d'un pont qui tourne. Une autre adresse n'est
-            // acceptée que si l'ancienne ne répond plus depuis un jour (le pont a déménagé).
+            // Une adresse déjà tenue par un autre nœud en ligne n'est pas reprise (sauf si
+            // l'ancien ne répond plus depuis un jour).
             let taken: bool = db
                 .prepare(
-                    "SELECT 1 FROM nodes WHERE fingerprint = ?1 AND bridge != ?2
+                    "SELECT 1 FROM nodes WHERE url = ?1 AND node != ?2
                      AND COALESCE(last_ok, registered_at) >= ?3",
                 )
-                .and_then(|mut s| s.exists(params![fingerprint, req.bridge, now() - 86_400]))
+                .and_then(|mut s| s.exists(params![req.url, node, now() - 86_400]))
                 .map_err(|_| (500, "database error".into()))?;
             if taken {
-                return Err((
-                    409,
-                    "this Tor bridge is already registered at another address".into(),
-                ));
+                return Err((409, "this address is already used by another node".into()));
             }
         }
-        // Le nœud lui-même doit confirmer : même portefeuille, même pont.
+        // Le nœud lui-même doit confirmer : même portefeuille, même identifiant.
         let addr = self.resolve(&host).await.map_err(|e| (422, e))?;
         let claim = well_known(&host, addr).await.map_err(|e| {
             (
@@ -259,31 +306,40 @@ impl Nodes {
             )
         })?;
         let claimed_wallet = claim["wallet"].as_str().unwrap_or("").to_ascii_lowercase();
-        let claimed_fp = claim["fingerprint"]
-            .as_str()
-            .unwrap_or("")
-            .to_ascii_uppercase();
-        if claimed_wallet != wallet_hex || claimed_fp != fingerprint {
+        let claimed_node = claim["node"].as_str().unwrap_or("").to_ascii_uppercase();
+        if claimed_wallet != wallet_hex || claimed_node != node {
             return Err((
                 422,
-                "the node announces another wallet or bridge than the signed message".into(),
+                "the node announces another wallet or id than the signed message".into(),
             ));
         }
-        probe_tunnel(&host, addr)
+        let guard = self.some_guard().ok_or((
+            503,
+            "the Tor network map is not loaded yet: try again in a minute".into(),
+        ))?;
+        probe_tunnel(&host, addr, guard)
             .await
-            .map_err(|e| (422, format!("the node's Tor bridge did not answer: {e}")))?;
+            .map_err(|e| (422, format!("the node did not relay to Tor: {e}")))?;
         let t = now();
         let db = self.db.lock().map_err(|_| (500, "database error".into()))?;
         db.execute(
-            "INSERT INTO nodes (fingerprint, wallet, bridge, registered_at, last_check, last_ok, up)
-             VALUES (?1, ?2, ?3, ?4, ?4, ?4, 1)
-             ON CONFLICT(fingerprint) DO UPDATE SET
-                 wallet = excluded.wallet, bridge = excluded.bridge,
+            "INSERT INTO nodes (node, wallet, url, registered_at, last_check, last_ok, up,
+                                seen_connections, seen_bytes)
+             VALUES (?1, ?2, ?3, ?4, ?4, ?4, 1, ?5, ?6)
+             ON CONFLICT(node) DO UPDATE SET
+                 wallet = excluded.wallet, url = excluded.url,
                  last_check = excluded.last_check, last_ok = excluded.last_ok, up = 1",
-            params![fingerprint, wallet_hex, req.bridge, t],
+            params![
+                node,
+                wallet_hex,
+                req.url,
+                t,
+                counter(&claim, "connections"),
+                counter(&claim, "bytes")
+            ],
         )
         .map_err(|_| (500, "database error".into()))?;
-        record_hour(&db, &fingerprint, t, true);
+        record_hour(&db, &node, t, true, 0, 0);
         Ok(())
     }
 
@@ -304,37 +360,33 @@ impl Nodes {
         Ok(addrs[0])
     }
 
-    /// Quelques ponts en ligne, au hasard.
+    /// Quelques nœuds en ligne, au hasard.
     pub fn bridges(&self) -> Vec<Bridge> {
         let Ok(db) = self.db.lock() else {
             return Vec::new();
         };
-        let cutoff = now() - ONLINE_WITHIN;
         let Ok(mut stmt) = db.prepare(
-            "SELECT bridge, fingerprint FROM nodes
-             WHERE up = 1 AND last_check >= ?1
+            "SELECT url FROM nodes WHERE up = 1 AND last_check >= ?1
              ORDER BY random() LIMIT ?2",
         ) else {
             return Vec::new();
         };
-        stmt.query_map(params![cutoff, BRIDGES_GIVEN as i64], |r| {
-            Ok(Bridge {
-                url: r.get(0)?,
-                fingerprint: r.get(1)?,
-            })
+        stmt.query_map(params![now() - ONLINE_WITHIN, BRIDGES_GIVEN as i64], |r| {
+            Ok(Bridge { url: r.get(0)? })
         })
         .map(|rows| rows.flatten().collect())
         .unwrap_or_default()
     }
 
-    /// Nœuds d'un portefeuille et leur disponibilité.
+    /// Nœuds d'un portefeuille et leurs mesures.
     pub fn stats(&self, wallet: &str) -> Vec<NodeStats> {
         let Ok(db) = self.db.lock() else {
             return Vec::new();
         };
         let t = now();
+        let hour = t / 3600;
         let Ok(mut stmt) = db.prepare(
-            "SELECT fingerprint, bridge, registered_at, last_check, last_ok, up FROM nodes
+            "SELECT node, url, registered_at, last_check, last_ok, up FROM nodes
              WHERE wallet = ?1 ORDER BY registered_at",
         ) else {
             return Vec::new();
@@ -352,58 +404,83 @@ impl Nodes {
             })
             .map(|rows| rows.flatten().collect())
             .unwrap_or_default();
-        let uptime = |fp: &str, hours: i64| -> Option<f64> {
-            let (ok, total): (i64, i64) = db
-                .query_row(
-                    "SELECT COALESCE(SUM(ok), 0), COALESCE(SUM(total), 0) FROM node_hours
-                     WHERE fingerprint = ?1 AND hour >= ?2",
-                    params![fp, t / 3600 - hours],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .ok()?;
-            (total > 0).then(|| ok as f64 / total as f64)
+        let sums = |node: &str, hours: i64| -> (i64, i64, i64, i64) {
+            db.query_row(
+                "SELECT COALESCE(SUM(ok), 0), COALESCE(SUM(total), 0),
+                        COALESCE(SUM(connections), 0), COALESCE(SUM(bytes), 0)
+                 FROM node_hours WHERE node = ?1 AND hour > ?2",
+                params![node, hour - hours],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap_or((0, 0, 0, 0))
         };
+        let network_ok_7d: i64 = db
+            .query_row(
+                "SELECT COALESCE(SUM(ok), 0) FROM node_hours WHERE hour > ?1",
+                params![hour - 24 * 7],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let ratio =
+            |(ok, total, _, _): (i64, i64, i64, i64)| (total > 0).then(|| ok as f64 / total as f64);
         rows.into_iter()
-            .map(
-                |(fp, bridge, registered_at, last_check, last_ok, up)| NodeStats {
-                    host: parse_bridge(&bridge).unwrap_or_default(),
+            .map(|(node, url, registered_at, last_check, last_ok, up)| {
+                let day = sums(&node, 24);
+                let week = sums(&node, 24 * 7);
+                NodeStats {
+                    host: parse_bridge(&url).unwrap_or_default(),
                     online: up && last_check.is_some_and(|c| c >= t - ONLINE_WITHIN),
-                    uptime_24h: uptime(&fp, 24),
-                    uptime_7d: uptime(&fp, 24 * 7),
-                    fingerprint: fp,
+                    uptime_24h: ratio(day),
+                    uptime_7d: ratio(week),
+                    uptime_30d: ratio(sums(&node, 24 * 30)),
+                    connections_24h: day.2,
+                    bytes_24h: day.3,
+                    share_7d: (network_ok_7d > 0).then(|| week.0 as f64 / network_ok_7d as f64),
+                    node,
                     registered_at,
                     last_check,
                     last_ok,
-                },
-            )
+                }
+            })
             .collect()
     }
 
-    /// Nœuds en ligne, nœuds enregistrés, opérateurs.
+    /// Nœuds en ligne, nœuds enregistrés, opérateurs, trafic annoncé sur 24 h.
     pub fn summary(&self) -> serde_json::Value {
         let Ok(db) = self.db.lock() else {
             return serde_json::json!({});
         };
-        let cutoff = now() - ONLINE_WITHIN;
+        let t = now();
         let (online, total, operators): (i64, i64, i64) = db
             .query_row(
                 "SELECT
-                    (SELECT COUNT(*) FROM nodes
-                     WHERE up = 1 AND last_check >= ?1),
+                    (SELECT COUNT(*) FROM nodes WHERE up = 1 AND last_check >= ?1),
                     (SELECT COUNT(*) FROM nodes),
                     (SELECT COUNT(DISTINCT wallet) FROM nodes)",
-                params![cutoff],
+                params![t - ONLINE_WITHIN],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap_or((0, 0, 0));
-        serde_json::json!({ "online": online, "registered": total, "operators": operators })
+        let connections: i64 = db
+            .query_row(
+                "SELECT COALESCE(SUM(connections), 0) FROM node_hours WHERE hour > ?1",
+                params![t / 3600 - 24],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        serde_json::json!({
+            "online": online,
+            "registered": total,
+            "operators": operators,
+            "connections_24h": connections,
+        })
     }
 
     fn all(&self) -> Vec<(String, String)> {
         let Ok(db) = self.db.lock() else {
             return Vec::new();
         };
-        let Ok(mut stmt) = db.prepare("SELECT fingerprint, bridge FROM nodes") else {
+        let Ok(mut stmt) = db.prepare("SELECT node, url FROM nodes") else {
             return Vec::new();
         };
         stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -411,15 +488,34 @@ impl Nodes {
             .unwrap_or_default()
     }
 
-    fn record(&self, fingerprint: &str, ok: bool) {
+    /// Résultat d'une sonde, et trafic annoncé depuis la précédente.
+    fn record(&self, node: &str, ok: bool, counters: Option<(i64, i64)>) {
         let Ok(db) = self.db.lock() else { return };
         let t = now();
+        let (mut connections, mut bytes) = (0, 0);
+        if let Some((c, b)) = counters {
+            let (seen_c, seen_b): (i64, i64) = db
+                .query_row(
+                    "SELECT seen_connections, seen_bytes FROM nodes WHERE node = ?1",
+                    params![node],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap_or((0, 0));
+            // Compteurs remis à zéro (nœud redémarré) : tout ce qui est annoncé est nouveau.
+            connections = if c >= seen_c { c - seen_c } else { c };
+            bytes = if b >= seen_b { b - seen_b } else { b };
+            let _ = db.execute(
+                "UPDATE nodes SET seen_connections = ?2, seen_bytes = ?3 WHERE node = ?1",
+                params![node, c, b],
+            );
+        }
         let _ = db.execute(
-            "UPDATE nodes SET last_check = ?2, up = ?3, last_ok = CASE WHEN ?3 THEN ?2 ELSE last_ok END
-             WHERE fingerprint = ?1",
-            params![fingerprint, t, ok],
+            "UPDATE nodes SET last_check = ?2, up = ?3,
+                 last_ok = CASE WHEN ?3 THEN ?2 ELSE last_ok END
+             WHERE node = ?1",
+            params![node, t, ok],
         );
-        record_hour(&db, fingerprint, t, ok);
+        record_hour(&db, node, t, ok, connections, bytes);
     }
 
     /// Oubli des vieux nœuds injoignables et des vieilles mesures.
@@ -432,27 +528,51 @@ impl Nodes {
         );
         let _ = db.execute(
             "DELETE FROM node_hours WHERE hour < ?1
-                OR fingerprint NOT IN (SELECT fingerprint FROM nodes)",
+                OR node NOT IN (SELECT node FROM nodes)",
             params![t / 3600 - HOURS_KEPT],
         );
     }
 
-    async fn probe(&self, bridge: &str) -> bool {
-        let Ok(host) = parse_bridge(bridge) else {
-            return false;
+    /// Une sonde : le nœud répond-il, relaie-t-il vers Tor ? Avec ses compteurs annoncés.
+    async fn probe(&self, node: &str, url: &str) -> (bool, Option<(i64, i64)>) {
+        let Ok(host) = parse_bridge(url) else {
+            return (false, None);
         };
         let Ok(addr) = self.resolve(&host).await else {
-            return false;
+            return (false, None);
         };
-        probe_tunnel(&host, addr).await.is_ok()
+        let counters = match well_known(&host, addr).await {
+            Ok(claim)
+                if claim["node"]
+                    .as_str()
+                    .map(str::to_ascii_uppercase)
+                    .as_deref()
+                    == Some(node) =>
+            {
+                Some((counter(&claim, "connections"), counter(&claim, "bytes")))
+            }
+            // Un autre nœud répond à cette adresse : pas celui-ci.
+            _ => return (false, None),
+        };
+        let Some(guard) = self.some_guard() else {
+            return (false, counters);
+        };
+        (probe_tunnel(&host, addr, guard).await.is_ok(), counters)
     }
 }
 
-fn record_hour(db: &Connection, fingerprint: &str, t: i64, ok: bool) {
+fn counter(claim: &serde_json::Value, key: &str) -> i64 {
+    claim[key].as_i64().unwrap_or(0).max(0)
+}
+
+fn record_hour(db: &Connection, node: &str, t: i64, ok: bool, connections: i64, bytes: i64) {
     let _ = db.execute(
-        "INSERT INTO node_hours (fingerprint, hour, ok, total) VALUES (?1, ?2, ?3, 1)
-         ON CONFLICT(fingerprint, hour) DO UPDATE SET ok = ok + excluded.ok, total = total + 1",
-        params![fingerprint, t / 3600, i64::from(ok)],
+        "INSERT INTO node_hours (node, hour, ok, total, connections, bytes)
+         VALUES (?1, ?2, ?3, 1, ?4, ?5)
+         ON CONFLICT(node, hour) DO UPDATE SET
+             ok = ok + excluded.ok, total = total + 1,
+             connections = connections + excluded.connections, bytes = bytes + excluded.bytes",
+        params![node, t / 3600, i64::from(ok), connections, bytes],
     );
 }
 
@@ -472,7 +592,7 @@ async fn well_known(host: &str, addr: SocketAddr) -> Result<serde_json::Value, S
         .get(format!("https://{host}/.well-known/mycel-node"))
         .send()
         .await
-        .map_err(|_| "unreachable (ports 80 and 443 open? HTTPS certificate ready?)".to_string())?;
+        .map_err(|_| "unreachable (port 443 open? HTTPS certificate ready?)".to_string())?;
     if !resp.status().is_success() {
         return Err(format!("status {}", resp.status()));
     }
@@ -483,12 +603,12 @@ async fn well_known(host: &str, addr: SocketAddr) -> Result<serde_json::Value, S
     serde_json::from_slice(&body).map_err(|_| "not JSON".to_string())
 }
 
-/// Le chemin du navigateur : WebSocket sur `/tor`, puis un ClientHello TLS envoyé au pont Tor
-/// derrière. Toute réponse TLS (poignée de main ou alerte) prouve que le pont répond.
-async fn probe_tunnel(host: &str, addr: SocketAddr) -> Result<(), String> {
+/// Le chemin du navigateur : WebSocket sur `/tor?relay=…` vers un relais de garde, puis un
+/// ClientHello TLS. Toute réponse TLS (poignée de main ou alerte) prouve que le relais répond.
+async fn probe_tunnel(host: &str, addr: SocketAddr, guard: SocketAddrV4) -> Result<(), String> {
     let key: [u8; 16] = rand_bytes();
     let resp = pinned_client(host, addr)?
-        .get(format!("https://{host}/tor"))
+        .get(format!("https://{host}/tor?relay={guard}"))
         .header("Connection", "Upgrade")
         .header("Upgrade", "websocket")
         .header("Sec-WebSocket-Version", "13")
@@ -519,10 +639,10 @@ async fn probe_tunnel(host: &str, addr: SocketAddr) -> Result<(), String> {
         Ok::<_, std::io::Error>((opcode, first[0]))
     })
     .await
-    .map_err(|_| "the Tor bridge did not answer in time".to_string())?
-    .map_err(|_| "the tunnel closed without an answer from the Tor bridge".to_string())
+    .map_err(|_| "the Tor relay did not answer in time".to_string())?
+    .map_err(|_| "the tunnel closed without an answer from the Tor relay".to_string())
     .and_then(|(opcode, first)| {
-        // 0x16 : poignée de main TLS ; 0x15 : alerte TLS. Les deux viennent du pont.
+        // 0x16 : poignée de main TLS ; 0x15 : alerte TLS. Les deux viennent du relais Tor.
         if opcode == 2 && (first == 0x16 || first == 0x15) {
             Ok(())
         } else {
@@ -575,17 +695,37 @@ fn ws_frame(payload: &[u8]) -> Vec<u8> {
     f
 }
 
+/// Reprend la liste des relais de garde dans la carte du réseau Tor de la passerelle.
+async fn load_guards(nodes: &Nodes, tordir: &crate::tordir::TorDir) {
+    let Some(compressed) = tordir.files.read().await.consensus.clone() else {
+        return;
+    };
+    let mut text = String::new();
+    if brotli::Decompressor::new(&compressed[..], 4096)
+        .read_to_string(&mut text)
+        .is_ok()
+    {
+        let guards = guards_from_consensus(&text);
+        if !guards.is_empty()
+            && let Ok(mut g) = nodes.guards.lock()
+        {
+            *g = guards;
+        }
+    }
+}
+
 /// Sonde tous les nœuds, sans fin.
-pub async fn run(nodes: Arc<Nodes>) {
+pub async fn run(nodes: Arc<Nodes>, tordir: Arc<crate::tordir::TorDir>) {
     use futures_util::StreamExt;
     loop {
+        load_guards(&nodes, &tordir).await;
         let all = nodes.all();
         futures_util::stream::iter(all)
-            .for_each_concurrent(PROBE_PARALLEL, |(fp, bridge)| {
+            .for_each_concurrent(PROBE_PARALLEL, |(node, url)| {
                 let nodes = nodes.clone();
                 async move {
-                    let ok = nodes.probe(&bridge).await;
-                    nodes.record(&fp, ok);
+                    let (ok, counters) = nodes.probe(&node, &url).await;
+                    nodes.record(&node, ok, counters);
                 }
             })
             .await;
@@ -599,7 +739,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bridge_addresses_are_checked() {
+    fn node_addresses_are_checked() {
         assert_eq!(
             parse_bridge("wss://1-2-3-4.sslip.io/tor"),
             Ok("1-2-3-4.sslip.io".into())
@@ -654,22 +794,32 @@ mod tests {
         assert_eq!(f[1], 0x80 | h.len() as u8);
     }
 
+    #[test]
+    fn guards_are_read_from_the_consensus() {
+        let text = "r A x 2026-12-02 10:00:00 1.2.3.4 9001 0\ns Fast Guard Running Stable Valid\n\
+                    r B y 2026-12-02 10:00:00 5.6.7.8 443 0\ns Fast Running Valid\n";
+        assert_eq!(
+            guards_from_consensus(text),
+            vec!["1.2.3.4:9001".parse().unwrap()]
+        );
+    }
+
     #[tokio::test]
     async fn registration_needs_the_wallet_signature() {
         use alloy::signers::{SignerSync, local::PrivateKeySigner};
         let nodes = Nodes::in_memory();
         let signer = PrivateKeySigner::random();
         let wallet = format!("{:#x}", signer.address());
-        let fp = "A".repeat(40);
-        let bridge = "wss://node.invalid/tor";
+        let node = "A".repeat(40);
+        let url = "wss://node.invalid/tor";
         let issued = now();
         let other = PrivateKeySigner::random();
         let sig = other
-            .sign_message_sync(registration_message(bridge, &fp, &wallet, issued).as_bytes())
+            .sign_message_sync(registration_message(url, &node, &wallet, issued).as_bytes())
             .unwrap();
         let req = Registration {
-            bridge: bridge.into(),
-            fingerprint: fp.clone(),
+            url: url.into(),
+            node: node.clone(),
             wallet: wallet.clone(),
             issued,
             signature: sig.to_string(),
@@ -678,7 +828,7 @@ mod tests {
         // Bonne signature, mais un message trop ancien.
         let old = issued - 2 * SIGNED_FOR;
         let sig = signer
-            .sign_message_sync(registration_message(bridge, &fp, &wallet, old).as_bytes())
+            .sign_message_sync(registration_message(url, &node, &wallet, old).as_bytes())
             .unwrap();
         let req = Registration {
             issued: old,
@@ -688,7 +838,7 @@ mod tests {
         assert_eq!(nodes.register(&req).await.unwrap_err().0, 400);
         // Bonne signature, à jour : le nœud doit encore répondre (ici, nom inexistant).
         let sig = signer
-            .sign_message_sync(registration_message(bridge, &fp, &wallet, issued).as_bytes())
+            .sign_message_sync(registration_message(url, &node, &wallet, issued).as_bytes())
             .unwrap();
         let req = Registration {
             issued,
@@ -697,39 +847,54 @@ mod tests {
         };
         assert_eq!(nodes.register(&req).await.unwrap_err().0, 422);
         assert!(nodes.stats(&wallet).is_empty());
-        // Empreinte déjà tenue par un pont en ligne ailleurs : refusée avant toute sonde.
+        // Adresse déjà tenue par un autre nœud en ligne : refusée avant toute sonde.
         nodes
             .db
             .lock()
             .unwrap()
             .execute(
-                "INSERT INTO nodes (fingerprint, wallet, bridge, registered_at, last_ok, up)
-                 VALUES (?1, '0xvictim', 'wss://victim.example.org/tor', ?2, ?2, 1)",
-                params![fp, now()],
+                "INSERT INTO nodes (node, wallet, url, registered_at, last_ok, up)
+                 VALUES ('B', '0xvictim', ?1, ?2, ?2, 1)",
+                params![url, now()],
             )
             .unwrap();
         assert_eq!(nodes.register(&req).await.unwrap_err().0, 409);
     }
 
     #[test]
-    fn uptime_and_bridges_follow_probes() {
+    fn uptime_traffic_and_share_follow_probes() {
         let nodes = Nodes::in_memory();
         {
             let db = nodes.db.lock().unwrap();
-            db.execute(
-                "INSERT INTO nodes (fingerprint, wallet, bridge, registered_at) VALUES ('F1', '0xabc', 'wss://a.example.org/tor', 0)",
-                [],
-            )
-            .unwrap();
+            for (id, url) in [
+                ("N1", "wss://a.example.org/tor"),
+                ("N2", "wss://b.example.org/tor"),
+            ] {
+                db.execute(
+                    "INSERT INTO nodes (node, wallet, url, registered_at) VALUES (?1, '0xabc', ?2, 0)",
+                    params![id, url],
+                )
+                .unwrap();
+            }
         }
         assert!(nodes.bridges().is_empty());
-        nodes.record("F1", true);
-        assert_eq!(nodes.bridges().len(), 1);
-        nodes.record("F1", false);
-        assert!(nodes.bridges().is_empty());
-        let s = &nodes.stats("0xABC")[0];
-        assert!(!s.online);
-        assert_eq!(s.uptime_24h, Some(0.5));
-        assert_eq!(s.host, "a.example.org");
+        nodes.record("N1", true, Some((10, 1000)));
+        nodes.record("N2", true, None);
+        assert_eq!(nodes.bridges().len(), 2);
+        nodes.record("N1", false, Some((15, 1500)));
+        // Compteurs repartis de zéro (redémarrage) : 3 nouvelles connexions.
+        nodes.record("N1", true, Some((3, 300)));
+        assert_eq!(nodes.bridges().len(), 2);
+        let s = nodes.stats("0xABC");
+        let n1 = s.iter().find(|n| n.node == "N1").unwrap();
+        assert!(n1.online);
+        assert_eq!(n1.uptime_24h, Some(2.0 / 3.0));
+        assert_eq!(n1.connections_24h, 10 + 5 + 3);
+        assert_eq!(n1.bytes_24h, 1000 + 500 + 300);
+        assert_eq!(n1.share_7d, Some(2.0 / 3.0));
+        assert_eq!(n1.host, "a.example.org");
+        let summary = nodes.summary();
+        assert_eq!(summary["online"], 2);
+        assert_eq!(summary["operators"], 1);
     }
 }

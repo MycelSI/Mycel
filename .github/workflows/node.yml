@@ -1,0 +1,44 @@
+name: Mycel node binaries
+
+# Programme du nœud pour chaque système. Lancé à la main, ou par une étiquette node-v*.
+# Les binaires sont à déposer dans https://mycels.xyz/node/ (voir deploy/node/package.sh).
+on:
+  workflow_dispatch:
+  push:
+    tags: ["node-v*"]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, file: mycel-node-linux-x86_64 }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, file: mycel-node-linux-aarch64 }
+          - { os: macos-14, target: aarch64-apple-darwin, file: mycel-node-macos-arm64 }
+          - { os: macos-13, target: x86_64-apple-darwin, file: mycel-node-macos-x86_64 }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, file: mycel-node-windows-x86_64.exe }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: musl tools
+        if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools cmake
+      - name: Build
+        run: cargo build --release --locked -p mycel-node --target ${{ matrix.target }}
+      - name: Rename
+        shell: bash
+        run: |
+          src=target/${{ matrix.target }}/release/mycel-node
+          [ -f "$src.exe" ] && src="$src.exe"
+          cp "$src" "${{ matrix.file }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.file }}
+          path: ${{ matrix.file }}

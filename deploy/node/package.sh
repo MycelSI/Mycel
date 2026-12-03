@@ -1,32 +1,32 @@
 #!/bin/sh
-# Prépare le kit du nœud à publier sur le site (https://mycels.xyz/node/…) :
-# binaires statiques de mycel-node (x86_64, aarch64), fichiers du kit, SHA256SUMS.
+# Prépare les fichiers du nœud publiés sur le site (https://mycels.xyz/node/…) :
+#   mycel-node-linux-x86_64        binaire statique (musl), construit dans Docker
+#   mycel-node-windows-x86_64.exe  construit avec cargo (sous Windows)
+#   install.sh, SHA256SUMS
+# Les autres systèmes (macOS, Linux ARM) viennent de la CI (.github/workflows/node.yml) : déposer
+# leurs binaires dans le dossier de sortie avant de relancer ce script pour le SHA256SUMS.
 #
 #   sh deploy/node/package.sh apps/landing/dist/node
-#
-# Les binaires sont construits dans Docker (rust:alpine, musl), depuis la racine du dépôt.
-# aarch64 passe par l'émulation (lent) : MYCEL_NODE_ARCHES="x86_64 aarch64" pour l'inclure.
 set -eu
-ARCHES="${MYCEL_NODE_ARCHES:-x86_64}"
 OUT="${1:?dossier de sortie}"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-mkdir -p "$OUT/tor" "$OUT/node"
+mkdir -p "$OUT"
 
-for ARCH in $ARCHES; do
-  case "$ARCH" in
-    x86_64) PLATFORM=linux/amd64 ;;
-    aarch64) PLATFORM=linux/arm64 ;;
-  esac
-  docker run --rm --platform "$PLATFORM" -v "$ROOT:/src" -w /src \
-    -e CARGO_TARGET_DIR=/src/target/node-$ARCH rust:1-alpine \
+if [ "${MYCEL_NODE_SKIP_BUILD:-}" != 1 ]; then
+  # Chemin du dépôt pour Docker (sous Git Bash : C:/…).
+  MOUNT="$( (cd "$ROOT" && pwd -W) 2>/dev/null || echo "$ROOT")"
+  MSYS_NO_PATHCONV=1 docker run --rm -v "$MOUNT:/src" -w /src \
+    -e CARGO_TARGET_DIR=/src/target/node-x86_64 rust:1-alpine \
     sh -c 'apk add --no-cache musl-dev gcc g++ make cmake perl >/dev/null && cargo build --release --locked -p mycel-node'
-  cp "$ROOT/target/node-$ARCH/release/mycel-node" "$OUT/mycel-node-$ARCH"
-done
-
-cp "$ROOT/deploy/node/install.sh" "$ROOT/deploy/node/compose.yaml" "$ROOT/deploy/node/Caddyfile" "$OUT/"
-cp "$ROOT/deploy/node/tor/Dockerfile" "$ROOT/deploy/node/tor/torrc" "$OUT/tor/"
-cp "$ROOT/deploy/node/node/Dockerfile" "$OUT/node/"
+  case "$(uname -s)" in
+    MINGW* | MSYS* | CYGWIN*) (cd "$ROOT" && cargo build --release --locked -p mycel-node) ;;
+  esac
+fi
+cp "$ROOT/target/node-x86_64/release/mycel-node" "$OUT/mycel-node-linux-x86_64"
+[ -f "$ROOT/target/release/mycel-node.exe" ] && cp "$ROOT/target/release/mycel-node.exe" "$OUT/mycel-node-windows-x86_64.exe"
+cp "$ROOT/deploy/node/install.sh" "$OUT/"
 # Fins de ligne Unix, même si le dépôt a été extrait sous Windows.
-find "$OUT" -type f ! -name 'mycel-node-*' -exec sed -i 's/\r$//' {} +
-(cd "$OUT" && sha256sum mycel-node-* > SHA256SUMS)
-echo "Kit du nœud prêt dans $OUT"
+sed -i 's/\r$//' "$OUT/install.sh"
+(cd "$OUT" && sha256sum mycel-node-* | sed 's/ \*/  /' > SHA256SUMS)
+echo "Fichiers du nœud prêts dans $OUT :"
+cat "$OUT/SHA256SUMS"

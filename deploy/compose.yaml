@@ -98,6 +98,26 @@ services:
     restart: unless-stopped
     logging: *logs
 
+  # Nœud Mycel du serveur (porte d'entrée dans Tor, voir crates/mycel-node). Facultatif : dans
+  # .env, COMPOSE_PROFILES=node et MYCEL_NODE_WALLET=0x… ; DNS : node.<domaine> vers ce serveur.
+  # Caddy fait le HTTPS ; le nœud ne publie aucun port.
+  node:
+    image: mycel-node:latest
+    profiles: [node]
+    environment:
+      MYCEL_NODE_WALLET: ${MYCEL_NODE_WALLET:-}
+      MYCEL_NODE_PUBLIC_URL: wss://node.${MYCEL_DOMAIN}/tor
+      MYCEL_NODE_LISTEN: 0.0.0.0:8090
+      MYCEL_NODE_DIR: /data
+    expose: ["8090"]
+    volumes:
+      - node_data:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    logging: *logs
+
 networks:
   onion:
     ipam:
@@ -109,3 +129,4 @@ volumes:
   caddy_data:
   caddy_config:
   tor_data:
+  node_data:

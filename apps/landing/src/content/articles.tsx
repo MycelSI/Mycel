@@ -360,14 +360,14 @@ export const articles: Article[] = [
   {
     slug: 'run-a-mycel-node',
     title: 'Run a Mycel node',
-    summary: 'Lend a little bandwidth so people can reach Mycel anonymously — and help decentralize the network.',
+    summary: 'Turn a computer that stays on into a door into Tor for Mycel users — and help decentralize the network.',
     minutes: 5,
     body: () => (
       <>
         <p>
-          A Mycel node is a small program you run on a server that stays online. It is one of the doors
-          through which the Mycel app enters the Tor network. It carries sealed bytes only: it never sees
-          a message, never runs a model, and never learns what anyone says.
+          A Mycel node is a small program you run on a computer or a server that stays on. It is one of the
+          doors through which the Mycel app enters the Tor network. It carries sealed bytes only: it never
+          sees a message, never runs a model, and never learns what anyone says.
         </p>
         <h2>Why nodes matter</h2>
         <p>
@@ -379,42 +379,59 @@ export const articles: Article[] = [
         <h2>What a node does</h2>
         <ul>
           <li>
-            It runs a private Tor bridge, reached by the browser over a secure WebSocket: to the outside
-            world it looks like an ordinary HTTPS website.
+            The browser of a Mycel user opens a secure WebSocket to the node — to the outside world, an
+            ordinary HTTPS connection. The node passes the bytes on to a Tor guard relay that the browser
+            picked itself from the signed Tor network map.
           </li>
           <li>
-            The Mycel app picks bridges among online nodes at random. Traffic through a node is encrypted
-            by Tor end to end with the bridge, three times over across the Tor relays, and once more for
-            the enclave.
+            The Tor connection is encrypted end to end between the browser and that relay, whose identity the
+            browser checks: the node cannot read it or pretend to be the relay. Behind it, the traffic crosses
+            two more Tor relays, and is encrypted once more for the enclave.
           </li>
           <li>
-            Like any first Tor relay, a node sees the IP address of the people who connect through it — but
-            never what they send, nor where it goes.
+            Like the first relay of any Tor connection, a node sees the IP address of the people who connect
+            through it — but never what they send, nor where it goes.
           </li>
-          <li>It needs very little: a Linux server with Docker, a public IP address, ports 80 and 443.</li>
+          <li>The node only connects to Tor guard relays from the current network map: it is not an open proxy.</li>
         </ul>
         <h2>How it works</h2>
         <ol>
           <li>
-            Install the node with one command in a terminal:{' '}
-            <code>curl -fsSL https://mycels.xyz/node/install.sh | sh -s -- 0xYOUR_WALLET</code>
+            Download the program from the <a href="https://app.mycels.xyz/mining">Mining tab</a> of the app
+            (Windows, Linux; macOS soon) and open it. It asks for your wallet address. On a Linux server, one
+            command does it: <code>curl -fsSL https://mycels.xyz/node/install.sh | sudo sh -s -- 0xYOUR_WALLET</code>
           </li>
-          <li>Open the link it prints and sign with your wallet — no email, no name, no transaction.</li>
-          <li>Leave it running. Mycel checks every node every 10 minutes, the way the app connects to it.</li>
           <li>
-            Follow its uptime on the <Link href="/nodes">nodes page</Link>, or in the terminal with{' '}
-            <code>~/mycel-node/mycel-node status</code>.
+            It opens port 443 on your router by itself (UPnP), gets its own HTTPS certificate, and registers
+            as a service: it starts again every time the computer restarts.
+          </li>
+          <li>Open the link it shows and sign with your wallet — no email, no name, no transaction.</li>
+          <li>
+            Mycel checks every node every 10 minutes, the way the app connects to it. Follow uptime,
+            connections and traffic in the Mining tab, for as many wallets as you like.
           </li>
         </ol>
+        <h2>Stopping a node</h2>
+        <p>
+          Closing the status window does not stop the node. Only <code>mycel-node stop</code> does: it closes
+          the port it opened on the router, and the node stays off — even after a restart — until you run{' '}
+          <code>mycel-node start</code>. If the computer is switched off abruptly, the router closes the port
+          by itself within an hour. <code>mycel-node uninstall</code> removes everything.
+        </p>
+        <h2>What it needs</h2>
+        <p>
+          A computer that stays on and port 443 reachable from the Internet. Most home routers allow it
+          automatically; if UPnP is off, open the port by hand. Connections whose public address is shared by
+          the operator (CGNAT, common on 4G/5G) cannot host a node yet — the program tells you if so.
+        </p>
         <h2>Rewards</h2>
         <p>
-          How nodes will be rewarded is still being defined, and nothing here is an offer or a promise.
-          What is measured from day one is each node’s uptime, from those regular checks.
+          Node operators are meant to share in the fees of the Mycel token and in part of Mycel’s revenue,
+          based on what their nodes carry. Nothing is distributed yet, and nothing here is an offer: uptime
+          and traffic are recorded from the day each node is registered.
         </p>
-        <h2>Get started</h2>
         <p>
-          Everything is on the <Link href="/nodes">nodes page</Link>: the install command, registration, and
-          your nodes’ status. The node’s source code is in the Mycel repository.
+          More on the <Link href="/nodes">nodes page</Link>. The node’s source code is in the Mycel repository.
         </p>
       </>
     ),

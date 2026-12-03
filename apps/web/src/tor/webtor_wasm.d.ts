@@ -117,9 +117,9 @@ export class TorClientOptions {
     free(): void;
     [Symbol.dispose](): void;
     /**
-     * Mycel: options for a Tor bridge run by a Mycel node (wss:// URL, bridge fingerprint)
+     * Mycel: options for a Mycel node (wss:// URL); the client picks the Tor guard behind it
      */
-    static mycelNode(url: string, fingerprint: string): TorClientOptions;
+    static mycelNode(url: string): TorClientOptions;
     /**
      * Create options for Snowflake bridge (default)
      */
@@ -221,7 +221,7 @@ export interface InitOutput {
     readonly torclient_update_circuit_rust: (a: number, b: bigint) => any;
     readonly torclient_waitForCircuit: (a: number) => any;
     readonly torclient_wait_for_circuit_rust: (a: number) => any;
-    readonly torclientoptions_mycelNode: (a: number, b: number, c: number, d: number) => number;
+    readonly torclientoptions_mycelNode: (a: number, b: number) => number;
     readonly torclientoptions_new: (a: number, b: number) => number;
     readonly torclientoptions_snowflakeWebRtc: () => number;
     readonly torclientoptions_webtunnel: (a: number, b: number, c: number, d: number) => number;

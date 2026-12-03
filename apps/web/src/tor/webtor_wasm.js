@@ -506,24 +506,14 @@ export class TorClientOptions {
         wasm.__wbg_torclientoptions_free(ptr, 0);
     }
     /**
-     * Mycel: options for a Tor bridge run by a Mycel node (wss:// URL, bridge fingerprint)
+     * Mycel: options for a Mycel node (wss:// URL); the client picks the Tor guard behind it
      * @param {string} url
-     * @param {string} fingerprint
      * @returns {TorClientOptions}
      */
-    static mycelNode(url, fingerprint) {
-        let ptr0, len0, ptr1, len1;
-        try {
-            ptr0 = passStringToWasm0(url, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len0 = WASM_VECTOR_LEN;
-            ptr1 = passStringToWasm0(fingerprint, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len1 = WASM_VECTOR_LEN;
-        } catch (e) {
-            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
-            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
-            throw e;
-        }
-        const ret = wasm.torclientoptions_mycelNode(ptr0, len0, ptr1, len1);
+    static mycelNode(url) {
+        const ptr0 = passStringToWasm0(url, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.torclientoptions_mycelNode(ptr0, len0);
         return TorClientOptions.__wrap(ret);
     }
     /**

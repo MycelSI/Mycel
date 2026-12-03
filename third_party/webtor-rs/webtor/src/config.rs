@@ -36,7 +36,8 @@ pub enum BridgeType {
         /// Broker URL for WebRTC signaling (via CORS proxy)
         broker_url: String,
     },
-    /// Mycel: a Tor bridge run by a Mycel node, over a plain WebSocket (TLS to the bridge inside)
+    /// Mycel: a Mycel node, over a plain WebSocket, forwarding to a public Tor guard picked by
+    /// the client (TLS to the guard inside: the node sees only TLS records)
     MycelNode {
         /// WebSocket URL of the node (e.g., wss://node.example/tor)
         url: String,
@@ -209,11 +210,11 @@ impl TorClientOptions {
         }
     }
 
-    /// Mycel: options for a Mycel node bridge
-    pub fn mycel_node(url: String, fingerprint: String) -> Self {
+    /// Mycel: options for a Mycel node (the guard behind it is picked by the client)
+    pub fn mycel_node(url: String) -> Self {
         Self {
             bridge: BridgeType::MycelNode { url },
-            bridge_fingerprint: Some(fingerprint),
+            bridge_fingerprint: None,
             ..Default::default()
         }
     }
