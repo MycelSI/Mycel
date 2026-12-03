@@ -420,9 +420,11 @@ export const articles: Article[] = [
         </p>
         <h2>What it needs</h2>
         <p>
-          A computer that stays on and port 443 reachable from the Internet. Most home routers allow it
-          automatically; if UPnP is off, open the port by hand. Connections whose public address is shared by
-          the operator (CGNAT, common on 4G/5G) cannot host a node yet — the program tells you if so.
+          A computer that stays on and an Internet connection, behind any router. When people can reach the
+          node directly (port 443, opened automatically on most routers), it uses that. Otherwise — a 4G/5G
+          box, two routers chained, a VPN — it works in WebRTC mode: the node connects out to Mycel, Mycel
+          introduces each user to it, and then they connect directly, the way Tor's Snowflake volunteers do.
+          Mycel only does the introduction: the traffic goes straight between the user and the node.
         </p>
         <h2>Rewards</h2>
         <p>

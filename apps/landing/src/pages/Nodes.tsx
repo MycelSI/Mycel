@@ -42,7 +42,7 @@ const facts: [title: string, text: string][] = [
   ],
   [
     'What it needs',
-    'A computer that stays on, and port 443 reachable from the Internet. Most home routers allow it automatically. Connections shared by the operator (CGNAT, common on 4G/5G) cannot host a node yet — the program tells you.',
+    'A computer that stays on and an Internet connection — any router. When people can reach the node directly it uses that; otherwise (4G/5G box, two routers, VPN) it switches to WebRTC mode: Mycel introduces each user to your node, then they connect directly.',
   ],
   [
     'Rewards',

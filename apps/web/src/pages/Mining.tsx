@@ -441,9 +441,9 @@ export default function Mining() {
             </li>
           </ul>
           <p className="mt-4 text-[13px] text-faint">
-            It needs port 443 reachable from the Internet. Most home routers allow it automatically; if UPnP is off, open the
-            port by hand. Connections shared by the operator (CGNAT, common on 4G/5G) cannot host a node yet — the program tells
-            you if that is the case.
+            It works behind any router. When people can reach it directly (port 443 open, which most routers allow
+            automatically), it uses that; otherwise — 4G/5G box, two routers, VPN — it switches to WebRTC mode: Mycel introduces
+            each user to your node, then they connect directly. Nothing to configure either way.
           </p>
         </div>
       </div>
