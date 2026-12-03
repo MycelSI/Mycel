@@ -175,7 +175,9 @@ function nodeView(s) {
   const portText = {
     proxy: 'behind the HTTPS proxy',
     upnp: 'port 443 opened on your router automatically (UPnP), renewed every 20 minutes',
-    cgnat: 'your connection has no public address of its own (CGNAT): nobody can reach the node',
+    cgnat: 'your router has no public address of its own (CGNAT): nobody can reach the node',
+    double_nat: 'another router sits in front of yours (double NAT): the port is open on one of them only',
+    vpn: 'a VPN is on: the Internet sees the VPN\'s address, not yours',
     manual: 'your router did not open port 443 automatically. Open it to this computer in your router settings (or turn UPnP on).',
     closed: 'closed',
   }[st.port_code] || '—'
@@ -185,6 +187,11 @@ function nodeView(s) {
     ready: 'ready',
     error: 'failed — is port 443 reachable from the Internet?',
   }[st.cert_code] || '—'
+  const advice = {
+        vpn: 'A VPN is on: people connecting to your node would reach the VPN\'s server, not your computer. Turn the VPN off (or exclude Mycel Node from it), then press Stop and Start so the node finds your real address.',
+        cgnat: 'Your provider shares one public address between several customers (CGNAT): nobody can reach your node from the Internet. If a VPN is on, turn it off first and restart the node. Otherwise ask your provider for a public IP address (often free, e.g. “full-stack IPv4”), or run the node on another connection or a small server.',
+        double_nat: 'Two routers are chained (for example your own router behind the provider\'s box). Put the provider\'s box in bridge mode, or open port 443 to this computer on both. If a VPN is on, turn it off first and restart the node.',
+      }[st.port_code]
   const certOk = st.cert_code === 'ready' || st.cert_code === 'proxy'
   const checks = [
     checkRow(running ? '●' : '○', running ? 'ok' : 'bad', 'Node', running ? 'running' : err ? 'stopped: ' + err : s.enabled ? 'starting…' : 'stopped'),
@@ -236,7 +243,7 @@ function nodeView(s) {
         <div class="stat"><span class="label">Relayed</span><b>${bytes(st.bytes || 0)}</b></div>
         <div class="stat"><span class="label">Running for</span><b>${since(st.started_at || Date.now() / 1000)}</b></div>
       </div>` : ''}
-      ${st.cgnat ? '<p class="msg warn">Your internet connection shares its public address with other customers (CGNAT): nobody can reach your node from the Internet. Ask your provider for a public IP address, or run the node on another connection.</p>' : ''}
+      ${advice ? `<p class="msg warn">${esc(advice)}</p>` : ''}
       ${message.text ? `<p class="msg ${message.kind}">${esc(message.text)}</p>` : ''}
     </div>
     ${register}

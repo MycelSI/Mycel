@@ -380,16 +380,12 @@ async fn run() -> i32 {
     // Box : ouverture automatique du port 443.
     let map = match net::open_port(443, local_port).await {
         Ok(m) => {
-            let shared = m.external_ip.is_some_and(net::is_shared);
+            let (code, text) = net::diagnose(ip, m.external_ip);
             let mut s = status.lock().await;
-            s.port = if shared {
-                "votre box n'a pas d'adresse publique à elle (IP partagée par l'opérateur, CGNAT) : le nœud ne peut pas être joint depuis Internet".into()
-            } else {
-                m.describe()
-            };
-            s.port_ok = !shared;
-            s.port_code = if shared { "cgnat" } else { "upnp" }.into();
-            s.cgnat = shared;
+            s.port = text.unwrap_or_else(|| m.describe());
+            s.port_ok = code == "upnp";
+            s.cgnat = code == "cgnat";
+            s.port_code = code.into();
             Some(Arc::new(m))
         }
         Err(e) => {

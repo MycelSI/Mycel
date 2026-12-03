@@ -420,7 +420,13 @@ mod tests {
     fn registry_value_keeps_its_quotes() {
         let key = r"HKCU\Software\MycelNodeTest";
         let value = r#""C:\Users\x y\AppData\Local\MycelNode\mycel-node.exe" supervise"#;
-        run("reg", &["add", key, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", value, "/f"]).unwrap();
+        run(
+            "reg",
+            &[
+                "add", key, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", value, "/f",
+            ],
+        )
+        .unwrap();
         let out = run("reg", &["query", key, "/v", RUN_VALUE]).unwrap();
         let _ = run("reg", &["delete", key, "/f"]);
         assert!(out.contains(value), "{out}");

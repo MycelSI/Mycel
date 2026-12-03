@@ -47,6 +47,30 @@ pub fn is_shared(ip: IpAddr) -> bool {
     }
 }
 
+/// Pourquoi le nœud serait injoignable malgré l'ouverture du port : `public` est l'adresse vue
+/// depuis Internet, `wan` celle que la box annonce. Renvoie un code (pour le panneau) et, en
+/// cas de problème, le texte pour le terminal.
+pub fn diagnose(public: Option<IpAddr>, wan: Option<IpAddr>) -> (&'static str, Option<String>) {
+    match wan {
+        // 100.64.0.0/10 : adresse partagée par l'opérateur.
+        Some(IpAddr::V4(v4)) if v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]) => (
+            "cgnat",
+            Some("votre box n'a pas d'adresse publique à elle (CGNAT de l'opérateur) : demandez une IP publique à votre opérateur".into()),
+        ),
+        // Adresse privée : un autre routeur est devant la box.
+        Some(w) if is_shared(w) => (
+            "double_nat",
+            Some("un autre routeur est devant votre box (double NAT) : mettez-le en mode bridge, ou ouvrez le port 443 sur les deux".into()),
+        ),
+        // La box a une adresse publique, mais Internet en voit une autre : un VPN (ou un proxy).
+        Some(w) if public.is_some_and(|p| p != w) => (
+            "vpn",
+            Some("un VPN est actif : Internet voit l'adresse du VPN, pas la vôtre. Coupez-le pour le nœud, puis arrêtez et relancez le nœud".into()),
+        ),
+        _ => ("upnp", None),
+    }
+}
+
 pub fn sslip(ip: IpAddr) -> String {
     match ip {
         IpAddr::V4(v4) => format!("{}.sslip.io", v4.to_string().replace('.', "-")),
@@ -136,5 +160,21 @@ impl PortMap {
                 ", renouvelé toutes les 20 min"
             }
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unreachable_setups_are_told_apart() {
+        let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
+        assert_eq!(diagnose(ip("8.8.8.8"), ip("8.8.8.8")).0, "upnp");
+        assert_eq!(diagnose(ip("8.8.8.8"), ip("100.72.1.2")).0, "cgnat");
+        assert_eq!(diagnose(ip("8.8.8.8"), ip("192.168.1.1")).0, "double_nat");
+        // Box publique, mais Internet voit une autre adresse : VPN.
+        assert_eq!(diagnose(ip("103.96.242.20"), ip("82.64.1.2")).0, "vpn");
+        assert_eq!(diagnose(None, ip("82.64.1.2")).0, "upnp");
     }
 }
