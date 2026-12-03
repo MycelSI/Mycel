@@ -201,12 +201,24 @@ function nodeView(s) {
     checkRow(seen?.online ? '✓' : s.registered ? '!' : '…', seen?.online ? 'ok' : 'warn', 'Seen by Mycel', !s.reached_mycel ? 'Mycel could not be reached' : !s.registered ? 'not linked to your wallet yet' : seen.online ? 'online' : 'offline — Mycel cannot reach your node'),
   ].join('')
 
+  // Mycel doit pouvoir joindre le nœud pour l'enregistrer : tant qu'il est injoignable, on dit
+  // pourquoi au lieu de laisser signer pour rien.
+  const blocker = !running
+    ? 'Start the node first.'
+    : !st.port_ok
+      ? 'Your node cannot be reached from the Internet yet (see “Router / port” above). Mycel checks the node before registering it, so fix that first.'
+      : st.cert_code === 'error'
+        ? 'Your node has no HTTPS certificate: port 443 is not reachable from the Internet. Fix the router first, then Stop and Start the node.'
+        : st.cert_code !== 'ready' && st.cert_code !== 'proxy'
+          ? 'Waiting for the HTTPS certificate (about a minute after start)…'
+          : ''
   const register = !s.registered ? `<div class="card">
       <span class="label">Link to your wallet</span>
       <h2>Register this node</h2>
       <p>Your wallet signs a short message — no transaction, no fee. Mycel then connects to your node to check that it works, and starts counting its uptime.</p>
       <p class="mono" style="color:var(--faint)">${esc(s.wallet)}</p>
-      <div class="row"><button class="primary" id="register" ${busy || !s.url ? 'disabled' : ''}>${busy === 'register' ? 'Checking your node…' : 'Sign with my wallet'}</button></div>
+      ${blocker ? `<p class="msg warn">${esc(blocker)}</p>` : ''}
+      <div class="row"><button class="primary" id="register" ${busy || !s.url || blocker ? 'disabled' : ''}>${busy === 'register' ? 'Checking your node…' : 'Sign with my wallet'}</button></div>
     </div>` : ''
 
   const revenue = s.registered && rw ? `<div class="card">
