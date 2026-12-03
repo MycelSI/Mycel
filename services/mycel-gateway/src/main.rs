@@ -2850,6 +2850,10 @@ async fn main() {
     };
     // Cagnotte des mineurs : les récompenses des nœuds la lisent dans le registre.
     nodes.set_ledger(ledger.clone());
+    // Nœuds de Mycel : servent les utilisateurs, sans part de la cagnotte des mineurs.
+    if let Some(wallets) = crate::env_set("MYCEL_REWARD_EXCLUDE") {
+        nodes.set_excluded(&wallets);
+    }
     // Nœuds en mode WebRTC : mise en relation, et serveur STUN si une adresse est donnée.
     let broker = rtc::Broker::new();
     nodes.set_broker(broker.clone());

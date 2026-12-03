@@ -71,6 +71,9 @@ pub struct Nodes {
     ledger: std::sync::OnceLock<Arc<crate::billing::Ledger>>,
     /// Mise en relation WebRTC : présence et compteurs des nœuds de ce mode.
     broker: std::sync::OnceLock<Arc<crate::rtc::Broker>>,
+    /// Portefeuilles exclus des récompenses (nœuds de Mycel) : leurs nœuds servent les
+    /// utilisateurs et comptent dans les mesures, mais leur part va aux autres mineurs.
+    excluded: Mutex<std::collections::HashSet<String>>,
 }
 
 #[derive(Deserialize)]
@@ -276,7 +279,23 @@ impl Nodes {
             allow_private,
             ledger: std::sync::OnceLock::new(),
             broker: std::sync::OnceLock::new(),
+            excluded: Mutex::new(Default::default()),
         }))
+    }
+
+    /// Portefeuilles exclus des récompenses (MYCEL_REWARD_EXCLUDE, séparés par des virgules).
+    pub fn set_excluded(&self, wallets: &str) {
+        if let Ok(mut set) = self.excluded.lock() {
+            *set = wallets
+                .split(',')
+                .map(|w| w.trim().to_ascii_lowercase())
+                .filter(|w| w.len() == 42 && w.starts_with("0x"))
+                .collect();
+        }
+    }
+
+    fn excluded(&self) -> std::collections::HashSet<String> {
+        self.excluded.lock().map(|s| s.clone()).unwrap_or_default()
     }
 
     /// Branche la mise en relation WebRTC (présence des nœuds).
@@ -766,7 +785,12 @@ impl Nodes {
             let pool_week = self.pool(week, week_start(week + 1));
             let Ok(mut db) = self.db.lock() else { return };
             let pool = pool_week + Self::carry_in(&db, week);
-            let scores = wallet_scores(&db, week_start(week) / 3600, week_start(week + 1) / 3600);
+            let scores = wallet_scores(
+                &db,
+                week_start(week) / 3600,
+                week_start(week + 1) / 3600,
+                &self.excluded(),
+            );
             let total: f64 = scores.iter().map(|(_, s)| s).sum();
             let Ok(tx) = db.transaction() else { return };
             if total <= 0.0 {
@@ -896,7 +920,8 @@ impl Nodes {
             return serde_json::json!({});
         };
         let pool = pool_week + Self::carry_in(&db, week);
-        let scores = wallet_scores(&db, week_start(week) / 3600, t / 3600 + 1);
+        let excluded = self.excluded();
+        let scores = wallet_scores(&db, week_start(week) / 3600, t / 3600 + 1, &excluded);
         let total: f64 = scores.iter().map(|(_, s)| s).sum();
         let mine = scores
             .iter()
@@ -928,6 +953,8 @@ impl Nodes {
             "paid_usd": 0.0,
             "pending_usd": crate::billing::nano_to_usd(earned),
             "min_payout_usd": MIN_PAYOUT_USD,
+            // Nœud de Mycel : pas de part de la cagnotte.
+            "excluded": excluded.contains(&wallet),
             "history": history.iter().map(|(w, ppm, usdc)| serde_json::json!({
                 "week": w,
                 "start": week_start(*w),
@@ -951,7 +978,12 @@ pub fn week_start(week: i64) -> i64 {
 /// Score de chaque portefeuille sur les heures `[from_hour, to_hour)` : sondes réussies, une
 /// seule part par adresse IP (le nœud qui a le plus de sondes réussies), et un bonus de trafic
 /// plafonné à [`TRAFFIC_BONUS`] (trafic annoncé, comparé à la moyenne des nœuds retenus).
-fn wallet_scores(db: &Connection, from_hour: i64, to_hour: i64) -> Vec<(String, f64)> {
+fn wallet_scores(
+    db: &Connection,
+    from_hour: i64,
+    to_hour: i64,
+    excluded: &std::collections::HashSet<String>,
+) -> Vec<(String, f64)> {
     let rows: Vec<(String, String, Option<String>, i64, i64)> = db
         .prepare(
             "SELECT n.node, n.wallet, n.ip, SUM(h.ok), SUM(h.connections)
@@ -968,7 +1000,8 @@ fn wallet_scores(db: &Connection, from_hour: i64, to_hour: i64) -> Vec<(String, 
         .unwrap_or_default();
     let mut by_ip: std::collections::HashMap<String, (String, i64, i64)> = Default::default();
     for (node, wallet, ip, ok, connections) in rows {
-        if ok <= 0 {
+        // Exclu avant le choix par adresse : il ne prend pas la place d'un mineur sur la même IP.
+        if ok <= 0 || excluded.contains(&wallet.to_ascii_lowercase()) {
             continue;
         }
         let key = ip.unwrap_or_else(|| format!("node:{node}"));
@@ -1456,12 +1489,20 @@ mod tests {
         // Beaucoup de trafic annoncé : bonus plafonné à +25 %.
         hour(&db, "C", 10, 6, 1_000_000);
         let scores: std::collections::HashMap<String, f64> =
-            wallet_scores(&db, 0, 100).into_iter().collect();
+            wallet_scores(&db, 0, 100, &Default::default())
+                .into_iter()
+                .collect();
         assert_eq!(scores["0xaaaa"], 6.0);
         assert_eq!(scores["0xbbbb"], 6.0);
         assert_eq!(scores["0xcccc"], 6.0 * 1.25);
         // Hors de la fenêtre : rien.
-        assert!(wallet_scores(&db, 11, 100).is_empty());
+        assert!(wallet_scores(&db, 11, 100, &Default::default()).is_empty());
+        // Le nœud de Mycel (exclu) ne compte plus ; les autres, si.
+        let excluded = ["0xcccc".to_string()].into_iter().collect();
+        let scores: std::collections::HashMap<String, f64> =
+            wallet_scores(&db, 0, 100, &excluded).into_iter().collect();
+        assert!(!scores.contains_key("0xcccc"));
+        assert_eq!(scores["0xaaaa"], 6.0);
     }
 
     #[test]

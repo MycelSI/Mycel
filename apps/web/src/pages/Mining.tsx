@@ -32,6 +32,7 @@ type Rewards = {
   paid_usd: number
   pending_usd: number
   min_payout_usd: number
+  excluded?: boolean
   history: { week: number; start: number; share: number; usd: number }[]
 }
 
@@ -238,6 +239,12 @@ function WalletCard({ wallet, onRemove }: { wallet: string; onRemove: () => void
       {rewards && (
         <>
           <p className="mt-6 text-[11px] uppercase tracking-[0.14em] text-faint">Revenue</p>
+          {rewards.excluded && (
+            <p className="mt-2 text-[13px] text-mute">
+              This is a node run by Mycel: it serves users like any other node, but takes no share of the miners pool — its
+              share goes to the other miners.
+            </p>
+          )}
           <div className="mt-2 grid grid-cols-2 gap-3 sm:grid-cols-4">
             <Stat
               label="This week (estimate)"

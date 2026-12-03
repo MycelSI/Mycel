@@ -39,6 +39,8 @@ services:
       ONECLICK_JWT: ${ONECLICK_JWT:-}
       # Serveur STUN des nœuds en mode WebRTC (UDP 3478) : navigateurs et nœuds découvrent leur
       # adresse publique sans serveur tiers.
+      # Portefeuilles exclus des récompenses (par défaut : celui du nœud de ce serveur).
+      MYCEL_REWARD_EXCLUDE: ${MYCEL_REWARD_EXCLUDE:-${MYCEL_NODE_WALLET:-}}
       MYCEL_STUN_ADDR: 0.0.0.0:3478
       MYCEL_STUN_URL: stun:api.${MYCEL_DOMAIN}:3478
     # Seul port publié : le STUN (UDP). L'HTTP de la passerelle n'est joint que par Caddy.
