@@ -16,6 +16,7 @@ mod config;
 mod net;
 mod panel;
 mod relay;
+mod rtc;
 mod service;
 mod view;
 
@@ -204,7 +205,11 @@ pub fn install_for(wallet: &str, domain: Option<String>) -> Result<(), String> {
         domain: domain.or_else(|| previous.as_ref().and_then(|c| c.domain.clone())),
         behind_proxy: None,
         enabled: true,
-        autostart: previous.map(|c| c.autostart).unwrap_or(true),
+        autostart: previous.as_ref().map(|c| c.autostart).unwrap_or(true),
+        secret: previous
+            .map(|c| c.secret)
+            .filter(|s| s.len() >= 32)
+            .unwrap_or_else(config::new_secret),
     };
     cfg.save()
         .map_err(|e| format!("réglages ({}) : {e}", dir().display()))?;
@@ -231,6 +236,11 @@ pub struct Status {
     /// Pour le panneau : proxy, pending, ready, error.
     #[serde(default)]
     pub cert_code: String,
+    /// Mode WebRTC : connected (Mycel joint, en attente de navigateurs), error, ou vide.
+    #[serde(default)]
+    pub rtc_code: String,
+    #[serde(default)]
+    pub rtc_detail: String,
     pub cert: String,
     pub cgnat: bool,
     pub guards: usize,
@@ -317,6 +327,15 @@ async fn run() -> i32 {
 
     let handle = axum_server::Handle::new();
     let app = relay.router();
+
+    // Mode WebRTC, toujours actif : le nœud reste utile même quand personne ne peut le joindre
+    // en direct (box sans adresse publique, double NAT, VPN).
+    tokio::spawn(rtc::run(
+        relay.clone(),
+        cfg.node.clone(),
+        cfg.secret.clone(),
+        status.clone(),
+    ));
 
     // Derrière le proxy HTTPS du serveur Mycel : en clair, ni box ni certificat.
     if let Some(proxy) = &cfg.behind_proxy {

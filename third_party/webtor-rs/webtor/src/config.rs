@@ -42,6 +42,14 @@ pub enum BridgeType {
         /// WebSocket URL of the node (e.g., wss://node.example/tor)
         url: String,
     },
+    /// Mycel: a Mycel node in WebRTC mode (it cannot receive connections), introduced by Mycel's
+    /// signaling endpoint; same guard forwarding as `MycelNode`
+    MycelRtc {
+        /// Mycel's signaling URL (same origin as the app)
+        signal_url: String,
+        /// Mycel's STUN server (stun:host:port)
+        stun_url: Option<String>,
+    },
     /// WebTunnel bridge (HTTPS with HTTP Upgrade)
     WebTunnel {
         /// Full URL to the WebTunnel endpoint (e.g., https://example.com/secret-path)
@@ -206,6 +214,18 @@ impl TorClientOptions {
                 broker_url: "https://snowflake-broker.torproject.net/".to_string(),
             },
             bridge_fingerprint: Some(SNOWFLAKE_FINGERPRINT_PRIMARY.to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// Mycel: options for a Mycel node in WebRTC mode
+    pub fn mycel_rtc(signal_url: String, stun_url: Option<String>) -> Self {
+        Self {
+            bridge: BridgeType::MycelRtc {
+                signal_url,
+                stun_url,
+            },
+            bridge_fingerprint: None,
             ..Default::default()
         }
     }

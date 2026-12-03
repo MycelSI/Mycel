@@ -86,7 +86,8 @@ app.{$MYCEL_DOMAIN} {
 	# Carte du réseau Tor pour le client Tor de la page (lib/tor.ts), et ponts des nœuds Mycel.
 	# Servis à la même adresse que l'app (Tor n'est pas encore ouvert) ; le navigateur vérifie la
 	# carte (signatures des autorités Tor), et chaque pont (empreinte, dans la poignée de main Tor).
-	@tormap path /mycel/tor/* /mycel/nodes/bridges
+	# Et la mise en relation avec les nœuds en mode WebRTC (/mycel/nodes/rtc/offer).
+	@tormap path /mycel/tor/* /mycel/nodes/bridges /mycel/nodes/rtc/offer
 	handle @tormap {
 		reverse_proxy gateway:8080 {
 			header_up -X-Forwarded-For
@@ -145,6 +146,16 @@ api.{$MYCEL_DOMAIN} {
 	# Pages d'admin : jamais depuis Internet. On y accède par le tunnel SSH (127.0.0.1:8080).
 	handle /mycel/admin/* {
 		respond 404
+	}
+	# Nœuds en mode WebRTC qui demandent du travail : leur adresse est transmise à la passerelle
+	# (une seule part de récompense par adresse). Les adresses des utilisateurs, jamais.
+	handle /mycel/nodes/rtc/poll {
+		reverse_proxy gateway:8080 {
+			header_up -X-Forwarded-For
+			header_up -X-Real-IP
+			header_up -Forwarded
+			header_up X-Mycel-Node-Ip {remote_host}
+		}
 	}
 	# Installation d'un nœud Mycel : il demande son adresse IP publique (renvoyée, jamais notée).
 	handle /mycel/nodes/whoami {

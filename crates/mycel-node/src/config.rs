@@ -12,6 +12,14 @@ use serde::{Deserialize, Serialize};
 pub const APP: &str = "https://app.mycels.xyz";
 pub const API: &str = "https://api.mycels.xyz";
 
+/// Adresse de l'API de Mycel (MYCEL_NODE_API : essais avec une passerelle locale).
+pub fn api() -> String {
+    std::env::var("MYCEL_NODE_API")
+        .ok()
+        .filter(|a| !a.is_empty())
+        .unwrap_or_else(|| API.to_string())
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Config {
     /// Adresse du portefeuille de l'opérateur (minuscules).
@@ -30,6 +38,26 @@ pub struct Config {
     /// Démarrage automatique avec le système.
     #[serde(default = "yes")]
     pub autostart: bool,
+    /// Secret du nœud (mode WebRTC : il s'en sert pour demander du travail à Mycel ; seule son
+    /// empreinte est enregistrée chez Mycel). Tiré au premier lancement.
+    #[serde(default)]
+    pub secret: String,
+}
+
+/// Secret aléatoire (64 caractères hexadécimaux).
+pub fn new_secret() -> String {
+    let mut b = [0u8; 32];
+    let _ = getrandom::fill(&mut b);
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Empreinte du secret, telle que Mycel l'enregistre.
+pub fn secret_hash(secret: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(secret.as_bytes())
+        .iter()
+        .map(|x| format!("{x:02x}"))
+        .collect()
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -137,10 +165,28 @@ impl Config {
                 }),
                 enabled: true,
                 autostart: true,
+                secret: {
+                    let file = dir().join("node-secret");
+                    std::fs::read_to_string(&file)
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| s.len() >= 32)
+                        .unwrap_or_else(|| {
+                            let s = new_secret();
+                            let _ = std::fs::write(&file, &s);
+                            s
+                        })
+                },
             });
         }
         let text = std::fs::read_to_string(dir().join("config.json")).ok()?;
-        serde_json::from_str(&text).ok()
+        let mut cfg: Self = serde_json::from_str(&text).ok()?;
+        // Réglages d'avant le mode WebRTC : un secret est tiré et gardé.
+        if cfg.secret.len() < 32 {
+            cfg.secret = new_secret();
+            let _ = cfg.save();
+        }
+        Some(cfg)
     }
 
     pub fn save(&self) -> std::io::Result<()> {

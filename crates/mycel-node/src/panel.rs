@@ -22,7 +22,7 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use serde::Deserialize;
 
-use crate::config::{API, APP, Config};
+use crate::config::{APP, Config};
 
 const PAGE: &str = include_str!("../assets/panel.html");
 const LOGO: &[u8] = include_bytes!("../assets/logo.png");
@@ -163,7 +163,10 @@ async fn seen_by_mycel(p: &Panel, wallet: &str) -> Option<serde_json::Value> {
         return Some(v.clone());
     }
     let v: serde_json::Value = reqwest::Client::new()
-        .get(format!("{API}/mycel/nodes/stats?wallet={wallet}"))
+        .get(format!(
+            "{}/mycel/nodes/stats?wallet={wallet}",
+            crate::config::api()
+        ))
         .timeout(Duration::from_secs(15))
         .send()
         .await
@@ -192,6 +195,7 @@ async fn state(State(p): State<Shared>, headers: HeaderMap) -> Response {
         now.saturating_sub(s.updated_at) < 10 && (s.state == "running" || s.state == "starting")
     });
     let url = status.as_ref().map(|s| s.url.clone()).unwrap_or_default();
+    let register_url = register_url(status.as_ref());
     let seen = seen_by_mycel(&p, &cfg.wallet).await;
     let mine = seen.as_ref().and_then(|v| {
         v["nodes"]
@@ -210,6 +214,7 @@ async fn state(State(p): State<Shared>, headers: HeaderMap) -> Response {
         "running": running,
         "status": status,
         "url": url,
+        "register_url": register_url,
         "mining": format!("{APP}/mining"),
         "reached_mycel": seen.is_some(),
         "registered": mine.is_some(),
@@ -314,10 +319,27 @@ async fn uninstall(State(p): State<Shared>, headers: HeaderMap) -> Response {
     .await
 }
 
+/// Adresse à enregistrer : la directe si le nœud est joignable (port ouvert, certificat prêt),
+/// sinon le mode WebRTC s'il est connecté à Mycel, sinon rien (pas encore enregistrable).
+fn register_url(status: Option<&crate::Status>) -> Option<String> {
+    let s = status?;
+    let direct = s.port_ok && (s.cert_code == "ready" || s.cert_code == "proxy");
+    if direct && !s.url.is_empty() {
+        Some(s.url.clone())
+    } else if s.rtc_code == "connected" {
+        Some("webrtc".into())
+    } else {
+        None
+    }
+}
+
 #[derive(Deserialize)]
 struct RegisterBody {
     issued: i64,
     signature: String,
+    /// L'adresse signée dans la page (directe ou « webrtc ») : elle doit être l'une de celles
+    /// que le nœud peut annoncer maintenant.
+    url: String,
 }
 
 /// Transmet l'enregistrement signé dans la page à Mycel (adresse, nœud et portefeuille
@@ -333,17 +355,21 @@ async fn register(
     let Some(cfg) = Config::load() else {
         return error(StatusCode::BAD_REQUEST, "nœud pas encore installé");
     };
-    let url = crate::view::read_status()
-        .map(|s| s.url)
-        .unwrap_or_default();
-    if url.is_empty() {
+    let Some(allowed) = register_url(crate::view::read_status().as_ref()) else {
         return error(
             StatusCode::BAD_REQUEST,
-            "the node has no public address yet: start it and wait a minute",
+            "the node cannot be registered yet: start it and wait a minute",
+        );
+    };
+    if body.url != allowed {
+        return error(
+            StatusCode::CONFLICT,
+            "the node's address changed meanwhile: sign again",
         );
     }
+    let url = allowed;
     let resp = reqwest::Client::new()
-        .post(format!("{API}/mycel/nodes/register"))
+        .post(format!("{}/mycel/nodes/register", crate::config::api()))
         .timeout(Duration::from_secs(60))
         .json(&serde_json::json!({
             "url": url,
@@ -351,6 +377,7 @@ async fn register(
             "wallet": cfg.wallet,
             "issued": body.issued,
             "signature": body.signature,
+            "secret_hash": crate::config::secret_hash(&cfg.secret),
         }))
         .send()
         .await;

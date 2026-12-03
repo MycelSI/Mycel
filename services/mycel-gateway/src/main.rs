@@ -41,6 +41,7 @@ mod executor;
 mod invoices;
 mod nodes;
 mod reconcile;
+mod rtc;
 mod swaps;
 mod tordir;
 mod usage;
@@ -78,6 +79,8 @@ const PRICES_REFRESH: Duration = Duration::from_secs(5 * 60);
 const INSTANCES_PER_MINUTE: usize = 10;
 /// Enregistrements de nœuds (chacun lance des sondes sortantes) : par minute, pour tous.
 const NODE_REGISTRATIONS_PER_MINUTE: usize = 10;
+/// Offres WebRTC des navigateurs vers les nœuds : par minute, pour tous.
+const RTC_OFFERS_PER_MINUTE: usize = 600;
 const EVIDENCE_PER_MINUTE: usize = 60;
 /// Limites par jeton d'accès, pour qu'un utilisateur ne puisse pas bloquer les autres.
 /// Un message coûte environ 4 requêtes (modèles, instances, preuve, envoi).
@@ -344,6 +347,11 @@ struct AppState {
     /// Ponts Tor des nœuds Mycel (voir [`nodes`]).
     nodes: Arc<nodes::Nodes>,
     node_window: Mutex<Window>,
+    /// Mise en relation des navigateurs et des nœuds en mode WebRTC (voir [`rtc`]).
+    broker: Arc<rtc::Broker>,
+    rtc_window: Mutex<Window>,
+    /// Serveur STUN annoncé aux navigateurs et aux nœuds (MYCEL_STUN_URL).
+    stun_url: Option<String>,
 }
 
 type Shared = Arc<AppState>;
@@ -544,13 +552,132 @@ async fn node_register(
     Ok(Json(serde_json::json!({ "registered": true })).into_response())
 }
 
-/// Quelques ponts en ligne, pour le client Tor de l'application (public).
+/// Quelques ponts en ligne, pour le client Tor de l'application (public). `rtc` : des nœuds en
+/// mode WebRTC sont présents (le navigateur peut passer par `/mycel/nodes/rtc/offer`).
 async fn node_bridges(State(state): State<Shared>) -> Response {
+    let registered = state.nodes.rtc_nodes();
+    let present = state.broker.present_nodes();
+    let rtc = registered.iter().any(|n| present.contains(n));
     (
         [(header::CACHE_CONTROL, "no-store")],
-        Json(serde_json::json!({ "bridges": state.nodes.bridges() })),
+        Json(serde_json::json!({
+            "bridges": state.nodes.bridges(),
+            "rtc": rtc,
+            "stun": state.stun_url,
+        })),
     )
         .into_response()
+}
+
+#[derive(Deserialize)]
+struct RtcPoll {
+    node: String,
+    secret: String,
+    #[serde(default)]
+    connections: Option<i64>,
+    #[serde(default)]
+    bytes: Option<i64>,
+}
+
+/// Un nœud demande du travail (attente longue) : il reçoit une offre WebRTC à laquelle répondre,
+/// ou rien. L'adresse du nœud vient de Caddy (en-tête posé pour cette route seulement).
+async fn rtc_poll(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<RtcPoll>,
+) -> Result<Response, ApiError> {
+    let node =
+        nodes::parse_node_id(&req.node).map_err(|m| ApiError::new(StatusCode::BAD_REQUEST, m))?;
+    if req.secret.len() < 32 || req.secret.len() > 128 {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid secret"));
+    }
+    let ip = headers
+        .get("x-mycel-node-ip")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| v.parse::<std::net::IpAddr>().is_ok())
+        .map(str::to_string);
+    let counters = req.connections.zip(req.bytes);
+    let registered = state.nodes.secret_hash_of(&node);
+    let stun = state.stun_url.clone();
+    Ok(
+        match state
+            .broker
+            .poll(&node, &req.secret, registered, ip, counters)
+            .await
+        {
+            rtc::PollResult::Offer(id, offer) => {
+                Json(serde_json::json!({ "id": id, "offer": offer, "stun": stun })).into_response()
+            }
+            rtc::PollResult::Nothing => {
+                Json(serde_json::json!({ "id": null, "stun": stun })).into_response()
+            }
+            rtc::PollResult::Refused => {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "wrong secret for this node",
+                ));
+            }
+        },
+    )
+}
+
+#[derive(Deserialize)]
+struct RtcAnswer {
+    node: String,
+    secret: String,
+    id: u64,
+    answer: String,
+}
+
+async fn rtc_answer(
+    State(state): State<Shared>,
+    Json(req): Json<RtcAnswer>,
+) -> Result<Response, ApiError> {
+    if req.answer.len() > rtc::MAX_SDP {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "answer too large",
+        ));
+    }
+    let node = req.node.to_ascii_uppercase();
+    if state.broker.answer(&node, &req.secret, req.id, req.answer) {
+        Ok(StatusCode::NO_CONTENT.into_response())
+    } else {
+        Err(ApiError::new(
+            StatusCode::GONE,
+            "this offer is no longer waiting",
+        ))
+    }
+}
+
+#[derive(Deserialize)]
+struct RtcOffer {
+    offer: String,
+}
+
+/// Le navigateur envoie son offre WebRTC ; Mycel la passe à un nœud présent et renvoie sa
+/// réponse. Ensuite navigateur et nœud se parlent directement.
+async fn rtc_offer(
+    State(state): State<Shared>,
+    Json(req): Json<RtcOffer>,
+) -> Result<Response, ApiError> {
+    if req.offer.len() > rtc::MAX_SDP {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "offer too large",
+        ));
+    }
+    if let Err(wait) = state.rtc_window.lock().await.try_hit() {
+        return Err(ApiError::rate_limited(wait));
+    }
+    let candidates = state.nodes.rtc_nodes();
+    match state.broker.offer(&candidates, req.offer).await {
+        Some(answer) => Ok(Json(serde_json::json!({ "answer": answer })).into_response()),
+        None => Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no Mycel node answered",
+        )),
+    }
 }
 
 #[derive(Deserialize)]
@@ -2630,6 +2757,9 @@ fn app(state: Shared) -> Router {
         .route("/mycel/nodes/stats", get(node_stats))
         .route("/mycel/nodes/summary", get(node_summary))
         .route("/mycel/nodes/rewards", get(node_rewards))
+        .route("/mycel/nodes/rtc/poll", post(rtc_poll))
+        .route("/mycel/nodes/rtc/answer", post(rtc_answer))
+        .route("/mycel/nodes/rtc/offer", post(rtc_offer))
         .route("/mycel/nodes/rewards/{week}", get(node_rewards_week))
         .route("/e2e/invoke", post(invoke))
         .route(
@@ -2720,6 +2850,21 @@ async fn main() {
     };
     // Cagnotte des mineurs : les récompenses des nœuds la lisent dans le registre.
     nodes.set_ledger(ledger.clone());
+    // Nœuds en mode WebRTC : mise en relation, et serveur STUN si une adresse est donnée.
+    let broker = rtc::Broker::new();
+    nodes.set_broker(broker.clone());
+    if let Some(addr) = crate::env_set("MYCEL_STUN_ADDR").and_then(|a| a.parse().ok()) {
+        tokio::spawn(rtc::stun::serve(addr));
+    }
+    {
+        let broker = broker.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(600)).await;
+                broker.prune();
+            }
+        });
+    }
     // Clés des crédits anonymes : créées au premier démarrage (quelques secondes).
     let data_dir = cfg.data_dir.clone();
     let in_use = ledger.credits_in_use();
@@ -2808,6 +2953,9 @@ async fn main() {
         meter,
         nodes,
         node_window: Mutex::new(Window::new(NODE_REGISTRATIONS_PER_MINUTE)),
+        broker: broker.clone(),
+        rtc_window: Mutex::new(Window::new(RTC_OFFERS_PER_MINUTE)),
+        stun_url: crate::env_set("MYCEL_STUN_URL"),
     });
     tokio::spawn(nodes::run(state.nodes.clone(), state.tordir.clone()));
 

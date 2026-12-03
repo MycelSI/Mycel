@@ -11,8 +11,6 @@ use igd_next::PortMappingProtocol;
 use igd_next::aio::Gateway;
 use igd_next::aio::tokio::Tokio;
 
-use crate::config::API;
-
 /// Durée de l'ouverture demandée à la box (secondes).
 pub const LEASE: u32 = 3600;
 /// Renouvellement bien avant la fin.
@@ -22,7 +20,7 @@ const DESCRIPTION: &str = "Mycel node";
 /// IP publique vue depuis Internet (Mycel la renvoie sans la noter).
 pub async fn public_ip() -> Option<IpAddr> {
     let text = reqwest::Client::new()
-        .get(format!("{API}/mycel/nodes/whoami"))
+        .get(format!("{}/mycel/nodes/whoami", crate::config::api()))
         .timeout(Duration::from_secs(10))
         .send()
         .await

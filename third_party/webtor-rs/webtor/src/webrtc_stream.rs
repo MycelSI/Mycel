@@ -72,9 +72,56 @@ mod wasm {
         /// Connect to a Snowflake proxy via the broker
         pub async fn connect(broker_url: &str, fingerprint: &str) -> Result<Self> {
             info!("Creating WebRTC connection for Snowflake");
+            let broker_url = broker_url.to_string();
+            let fingerprint = fingerprint.to_string();
+            Self::open(create_rtc_config()?, move |offer| {
+                Box::pin(async move {
+                    BrokerClient::new(&broker_url)
+                        .with_fingerprint(fingerprint)
+                        .negotiate(&offer)
+                        .await
+                })
+            })
+            .await
+        }
 
+        /// Mycel: connect to a Mycel node in WebRTC mode. The offer goes through Mycel's
+        /// signaling endpoint (`signal_url`, same origin as the app), only Mycel's STUN server is
+        /// used (public STUN servers would see the user's IP), and the first message names the
+        /// Tor guard the node must relay to.
+        pub async fn connect_mycel(
+            signal_url: &str,
+            stun_url: Option<&str>,
+            first_message: &[u8],
+        ) -> Result<Self> {
+            info!("Creating WebRTC connection to a Mycel node");
+            let config = RtcConfiguration::new();
+            let ice_servers = Array::new();
+            if let Some(stun) = stun_url {
+                let server = Object::new();
+                let urls = Array::new();
+                urls.push(&JsValue::from_str(stun));
+                Reflect::set(&server, &JsValue::from_str("urls"), &urls)
+                    .map_err(|_| TorError::Internal("Failed to set STUN URL".to_string()))?;
+                ice_servers.push(&server);
+            }
+            config.set_ice_servers(&ice_servers);
+            let signal_url = signal_url.to_string();
+            let stream = Self::open(config, move |offer| {
+                Box::pin(async move { mycel_signal(&signal_url, &offer).await })
+            })
+            .await?;
+            stream.send(first_message)?;
+            Ok(stream)
+        }
+
+        /// Peer connection, data channel, offer, then `negotiate` (offer JSON -> answer JSON),
+        /// then wait for the channel to open.
+        async fn open<F>(config: RtcConfiguration, negotiate: F) -> Result<Self>
+        where
+            F: FnOnce(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>>>>,
+        {
             // 1. Create RTCPeerConnection with STUN servers
-            let config = create_rtc_config()?;
             let pc = RtcPeerConnection::new_with_configuration(&config).map_err(|e| {
                 TorError::Network(format!("Failed to create RTCPeerConnection: {:?}", e))
             })?;
@@ -130,10 +177,9 @@ mod wasm {
             let offer_sdp = create_and_gather_offer(&pc).await?;
             info!("SDP offer created ({} bytes)", offer_sdp.len());
 
-            // 5. Exchange offer/answer via broker
-            let broker = BrokerClient::new(broker_url).with_fingerprint(fingerprint.to_string());
-            let answer_json = broker.negotiate(&offer_sdp).await?;
-            info!("Got SDP answer from broker");
+            // 5. Exchange offer/answer (Snowflake broker, or Mycel)
+            let answer_json = negotiate(offer_sdp).await?;
+            info!("Got SDP answer");
 
             // 6. Parse and set remote description
             // Answer is JSON: {"type":"answer","sdp":"..."}
@@ -175,6 +221,49 @@ mod wasm {
                 .send_with_u8_array(data)
                 .map_err(|e| TorError::Network(format!("Failed to send: {:?}", e)))
         }
+    }
+
+    /// Mycel: POST {"offer": <offer JSON>} to Mycel's signaling endpoint, get {"answer": ...}.
+    async fn mycel_signal(url: &str, offer: &str) -> Result<String> {
+        use wasm_bindgen_futures::JsFuture;
+        use web_sys::{Request, RequestInit, Response};
+        let opts = RequestInit::new();
+        opts.set_method("POST");
+        let body = serde_json::json!({ "offer": offer }).to_string();
+        opts.set_body(&JsValue::from_str(&body));
+        let request = Request::new_with_str_and_init(url, &opts)
+            .map_err(|e| TorError::Network(format!("Failed to create request: {:?}", e)))?;
+        request
+            .headers()
+            .set("Content-Type", "application/json")
+            .map_err(|e| TorError::Network(format!("Failed to set header: {:?}", e)))?;
+        let window =
+            web_sys::window().ok_or_else(|| TorError::Internal("No window object".to_string()))?;
+        let resp: Response = JsFuture::from(window.fetch_with_request(&request))
+            .await
+            .map_err(|e| TorError::Network(format!("Signaling failed: {:?}", e)))?
+            .dyn_into()
+            .map_err(|_| TorError::Internal("Response cast failed".to_string()))?;
+        if !resp.ok() {
+            return Err(TorError::Network(format!(
+                "No Mycel node answered (HTTP {})",
+                resp.status()
+            )));
+        }
+        let text = JsFuture::from(
+            resp.text()
+                .map_err(|e| TorError::Network(format!("Failed to read body: {:?}", e)))?,
+        )
+        .await
+        .map_err(|e| TorError::Network(format!("Failed to read body: {:?}", e)))?
+        .as_string()
+        .unwrap_or_default();
+        let v: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| TorError::Protocol(format!("Bad signaling answer: {}", e)))?;
+        v.get("answer")
+            .and_then(|a| a.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| TorError::Protocol("Signaling answer without answer".to_string()))
     }
 
     /// Create RTCConfiguration with STUN servers
@@ -433,6 +522,16 @@ mod native {
     }
 
     impl WebRtcStream {
+        pub async fn connect_mycel(
+            _signal_url: &str,
+            _stun_url: Option<&str>,
+            _first_message: &[u8],
+        ) -> Result<Self> {
+            Err(TorError::Internal(
+                "Mycel WebRTC nodes are only available in WASM".to_string(),
+            ))
+        }
+
         pub async fn connect(_broker_url: &str, _fingerprint: &str) -> Result<Self> {
             // For native, we would use the webrtc-rs crate
             // For now, return an error since native Snowflake is less common

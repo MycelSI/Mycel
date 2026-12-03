@@ -172,6 +172,14 @@ impl TorClientOptions {
         }
     }
 
+    /// Mycel: options for a Mycel node in WebRTC mode (Mycel's signaling URL, Mycel's STUN)
+    #[wasm_bindgen(js_name = mycelRtc)]
+    pub fn mycel_rtc(signal_url: String, stun_url: Option<String>) -> Self {
+        Self {
+            inner: NativeTorClientOptions::mycel_rtc(signal_url, stun_url),
+        }
+    }
+
     /// Mycel: options for a Mycel node (wss:// URL); the client picks the Tor guard behind it
     #[wasm_bindgen(js_name = mycelNode)]
     pub fn mycel_node(url: String) -> Self {

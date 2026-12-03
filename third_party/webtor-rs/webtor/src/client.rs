@@ -433,7 +433,7 @@ impl TorClient {
         let mut guard_target: Option<String> = None;
         // Get fingerprint - use default for Snowflake if not provided
         let fingerprint = match &self.options.bridge {
-            BridgeType::MycelNode { .. } => {
+            BridgeType::MycelNode { .. } | BridgeType::MycelRtc { .. } => {
                 let relays = self.directory_manager.relay_manager.read().await;
                 let guard = relays.select_relay(&crate::relay::selection::guard_relays())?;
                 guard_target = Some(format!("{}:{}", guard.address, guard.or_port));
@@ -508,6 +508,21 @@ impl TorClient {
                     crate::mycel_node::MycelNodeStream::connect(&format!("{url}?relay={target}"))
                         .await?;
                 self.log("Connected to a Tor guard through a Mycel node", LogType::Success);
+                self.create_channel_from_stream(stream, rsa_id).await?
+            }
+            BridgeType::MycelRtc {
+                signal_url,
+                stun_url,
+            } => {
+                let target = guard_target.clone().unwrap_or_default();
+                self.log("Connecting to a Mycel node over WebRTC", LogType::Info);
+                let stream = crate::mycel_node::MycelNodeStream::connect_rtc(
+                    signal_url,
+                    stun_url.as_deref(),
+                    &target,
+                )
+                .await?;
+                self.log("Connected to a Tor guard through a Mycel node (WebRTC)", LogType::Success);
                 self.create_channel_from_stream(stream, rsa_id).await?
             }
             BridgeType::SnowflakeWebRtc { broker_url } => {

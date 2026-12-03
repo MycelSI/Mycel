@@ -198,27 +198,29 @@ function nodeView(s) {
     checkRow(st.port_ok ? '✓' : '!', st.port_ok ? 'ok' : 'warn', 'Router / port', portText + (st.port_code === 'manual' && st.port_detail ? ' — ' + st.port_detail : '')),
     checkRow(certOk ? '✓' : st.cert_code === 'error' ? '!' : '…', certOk ? 'ok' : st.cert_code === 'error' ? 'bad' : 'warn', 'HTTPS certificate', certText),
     checkRow(st.guards > 0 ? '✓' : '…', st.guards > 0 ? 'ok' : 'warn', 'Tor network', st.guards > 0 ? `${st.guards} guard relays known` : 'loading the network map…'),
+    checkRow(st.rtc_code === 'connected' ? '✓' : st.rtc_code === 'error' ? '!' : '…', st.rtc_code === 'connected' ? 'ok' : 'warn', 'WebRTC', st.rtc_code === 'connected' ? 'connected to Mycel — people can reach your node even if your router is closed' : st.rtc_code === 'error' ? (st.rtc_detail || 'cannot reach Mycel') : 'connecting to Mycel…'),
     checkRow(seen?.online ? '✓' : s.registered ? '!' : '…', seen?.online ? 'ok' : 'warn', 'Seen by Mycel', !s.reached_mycel ? 'Mycel could not be reached' : !s.registered ? 'not linked to your wallet yet' : seen.online ? 'online' : 'offline — Mycel cannot reach your node'),
   ].join('')
 
   // Mycel doit pouvoir joindre le nœud pour l'enregistrer : tant qu'il est injoignable, on dit
   // pourquoi au lieu de laisser signer pour rien.
+  // Direct si le nœud est joignable, sinon WebRTC (connecté à Mycel) ; sinon on attend.
   const blocker = !running
     ? 'Start the node first.'
-    : !st.port_ok
-      ? 'Your node cannot be reached from the Internet yet (see “Router / port” above). Mycel checks the node before registering it, so fix that first.'
-      : st.cert_code === 'error'
-        ? 'Your node has no HTTPS certificate: port 443 is not reachable from the Internet. Fix the router first, then Stop and Start the node.'
-        : st.cert_code !== 'ready' && st.cert_code !== 'proxy'
-          ? 'Waiting for the HTTPS certificate (about a minute after start)…'
-          : ''
+    : s.register_url
+      ? ''
+      : 'Your node is connecting to Mycel (about a minute after start)…'
+  const modeNote = s.register_url === 'webrtc'
+    ? '<p>Your router does not let people reach your node directly, so it will work in <b>WebRTC mode</b>: Mycel introduces each user to your node, then they connect directly.</p>'
+    : ''
   const register = !s.registered ? `<div class="card">
       <span class="label">Link to your wallet</span>
       <h2>Register this node</h2>
       <p>Your wallet signs a short message — no transaction, no fee. Mycel then connects to your node to check that it works, and starts counting its uptime.</p>
       <p class="mono" style="color:var(--faint)">${esc(s.wallet)}</p>
+      ${modeNote}
       ${blocker ? `<p class="msg warn">${esc(blocker)}</p>` : ''}
-      <div class="row"><button class="primary" id="register" ${busy || !s.url || blocker ? 'disabled' : ''}>${busy === 'register' ? 'Checking your node…' : 'Sign with my wallet'}</button></div>
+      <div class="row"><button class="primary" id="register" ${busy || blocker ? 'disabled' : ''}>${busy === 'register' ? 'Checking your node…' : 'Sign with my wallet'}</button></div>
     </div>` : ''
 
   const revenue = s.registered && rw ? `<div class="card">
@@ -277,9 +279,10 @@ function bindNode(s) {
     const account = (accounts || []).find((a) => a.toLowerCase() === s.wallet)
     if (!account) throw new Error(`Switch your wallet to ${s.wallet}: this node was set up for that address.`)
     const issued = Math.floor(Date.now() / 1000)
-    const text = `Mycel node registration\nurl: ${s.url}\nnode: ${s.node}\nwallet: ${s.wallet}\nissued: ${issued}`
+    const url = s.register_url
+    const text = `Mycel node registration\nurl: ${url}\nnode: ${s.node}\nwallet: ${s.wallet}\nissued: ${issued}`
     const signature = await p.request({ method: 'personal_sign', params: [toHex(text), account] })
-    await api('register', { issued, signature })
+    await api('register', { issued, signature, url })
     message = { text: '✓ Registered. Mycel reached your node: it is now offered to people entering Tor.', kind: 'ok' }
   })
 }

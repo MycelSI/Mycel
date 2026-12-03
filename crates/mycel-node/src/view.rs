@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use crossterm::{cursor, execute, terminal};
 
 use crate::Status;
-use crate::config::{API, APP, Config, dir};
+use crate::config::{APP, Config, dir};
 
 pub fn read_status() -> Option<Status> {
     let text = std::fs::read_to_string(dir().join("status.json")).ok()?;
@@ -28,7 +28,10 @@ struct Seen {
 
 async fn seen_by_mycel(wallet: &str, node: &str) -> Option<Seen> {
     let v: serde_json::Value = reqwest::Client::new()
-        .get(format!("{API}/mycel/nodes/stats?wallet={wallet}"))
+        .get(format!(
+            "{}/mycel/nodes/stats?wallet={wallet}",
+            crate::config::api()
+        ))
         .timeout(Duration::from_secs(15))
         .send()
         .await

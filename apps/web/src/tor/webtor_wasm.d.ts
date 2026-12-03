@@ -121,6 +121,10 @@ export class TorClientOptions {
      */
     static mycelNode(url: string): TorClientOptions;
     /**
+     * Mycel: options for a Mycel node in WebRTC mode (Mycel's signaling URL, Mycel's STUN)
+     */
+    static mycelRtc(signal_url: string, stun_url?: string | null): TorClientOptions;
+    /**
      * Create options for Snowflake bridge (default)
      */
     constructor(snowflake_url: string);
@@ -222,6 +226,7 @@ export interface InitOutput {
     readonly torclient_waitForCircuit: (a: number) => any;
     readonly torclient_wait_for_circuit_rust: (a: number) => any;
     readonly torclientoptions_mycelNode: (a: number, b: number) => number;
+    readonly torclientoptions_mycelRtc: (a: number, b: number, c: number, d: number) => number;
     readonly torclientoptions_new: (a: number, b: number) => number;
     readonly torclientoptions_snowflakeWebRtc: () => number;
     readonly torclientoptions_webtunnel: (a: number, b: number, c: number, d: number) => number;
@@ -234,9 +239,9 @@ export interface InitOutput {
     readonly wasm_bindgen_b5c4bc6febee3560___convert__closures_____invoke___js_sys_18692476d2f3c2b9___Function_fn_wasm_bindgen_b5c4bc6febee3560___JsValue_____wasm_bindgen_b5c4bc6febee3560___sys__Undefined___js_sys_18692476d2f3c2b9___Function_fn_wasm_bindgen_b5c4bc6febee3560___JsValue_____wasm_bindgen_b5c4bc6febee3560___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
     readonly wasm_bindgen_b5c4bc6febee3560___convert__closures_____invoke___wasm_bindgen_b5c4bc6febee3560___JsValue__core_d941ad8722425d2e___result__Result_____wasm_bindgen_b5c4bc6febee3560___JsError___true_: (a: number, b: number, c: any) => [number, number];
     readonly wasm_bindgen_b5c4bc6febee3560___convert__closures_____invoke___web_sys_b21a377b6553a537___features__gen_CloseEvent__CloseEvent______true_: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen_b5c4bc6febee3560___convert__closures_____invoke___web_sys_b21a377b6553a537___features__gen_CloseEvent__CloseEvent______true__54: (a: number, b: number, c: any) => void;
     readonly wasm_bindgen_b5c4bc6febee3560___convert__closures_____invoke___web_sys_b21a377b6553a537___features__gen_CloseEvent__CloseEvent______true__55: (a: number, b: number, c: any) => void;
     readonly wasm_bindgen_b5c4bc6febee3560___convert__closures_____invoke___web_sys_b21a377b6553a537___features__gen_CloseEvent__CloseEvent______true__56: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen_b5c4bc6febee3560___convert__closures_____invoke___web_sys_b21a377b6553a537___features__gen_CloseEvent__CloseEvent______true__57: (a: number, b: number, c: any) => void;
     readonly wasm_bindgen_b5c4bc6febee3560___convert__closures_____invoke_______true_: (a: number, b: number) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;

@@ -21,6 +21,8 @@ const SNOWFLAKE = 'wss://snowflake.torproject.net/'
 const OPEN_TIMEOUT = 60_000
 /** Un nœud Mycel qui ne répond pas dans ce délai est laissé pour le suivant (ou Snowflake). */
 const NODE_TIMEOUT = 20_000
+/** Mise en relation et connexion WebRTC : un peu plus longues qu'un nœud direct. */
+const RTC_TIMEOUT = 45_000
 /** Nœuds Mycel essayés avant de passer au pont Snowflake. */
 const NODES_TRIED = 2
 /** Délai pour recevoir le début d'une réponse. */
@@ -84,11 +86,13 @@ async function waitForDirectory() {
 }
 
 type NodeBridge = { url: string }
+type Nodes = { direct: NodeBridge[]; rtc: boolean; stun: string | null }
 
-/** Ponts des nœuds Mycel en ligne, tirés au hasard par la passerelle (même adresse que l'app :
- *  la requête ne passe pas par Tor, qui n'est pas encore ouvert). Un pont choisi à la main
- *  (essai d'un opérateur : localStorage « mycel.tor.bridge ») passe en premier. */
-async function nodeBridges(): Promise<NodeBridge[]> {
+/** Nœuds Mycel en ligne (même adresse que l'app : la requête ne passe pas par Tor, qui n'est
+ *  pas encore ouvert) : quelques ponts directs tirés au hasard, et s'il y a des nœuds en mode
+ *  WebRTC (joints par la mise en relation de Mycel, avec son serveur STUN). Un pont choisi à la
+ *  main (essai d'un opérateur : localStorage « mycel.tor.bridge ») passe en premier. */
+async function onlineNodes(): Promise<Nodes> {
   const forced: NodeBridge[] = []
   try {
     const f = JSON.parse(localStorage.getItem('mycel.tor.bridge') ?? 'null')
@@ -96,12 +100,19 @@ async function nodeBridges(): Promise<NodeBridge[]> {
   } catch {
     /* réglage illisible : ignoré */
   }
-  const listed = await fetch(`${location.origin}/mycel/nodes/bridges`, { cache: 'no-store' })
-    .then((r) => (r.ok ? r.json() : { bridges: [] }))
-    .then((j: { bridges?: NodeBridge[] }) => j.bridges ?? [])
-    .catch(() => [] as NodeBridge[])
+  const listed: { bridges?: NodeBridge[]; rtc?: unknown; stun?: unknown } = await fetch(
+    `${location.origin}/mycel/nodes/bridges`,
+    { cache: 'no-store' },
+  )
+    .then((r) => (r.ok ? r.json() : {}))
+    .catch(() => ({}))
   const valid = (b: NodeBridge) => /^wss?:\/\/[^/]+\/tor$/.test(b.url)
-  return [...forced, ...listed].filter(valid)
+  const stun = typeof listed.stun === 'string' && /^stuns?:[^\s]+$/.test(listed.stun) ? listed.stun : null
+  return {
+    direct: [...forced, ...((listed.bridges as NodeBridge[]) ?? [])].filter(valid),
+    rtc: listed.rtc === true,
+    stun,
+  }
 }
 
 /** Télécharge et compile les deux WebAssembly (cœur, puis Tor) à l'avance, pendant que
@@ -139,7 +150,8 @@ export function torTransport() {
           return c
         }
         // Un nœud Mycel d'abord (pont tenu par la communauté), sinon le pont du Tor Project.
-        for (const b of (await nodeBridges()).slice(0, NODES_TRIED)) {
+        const nodes = await onlineNodes()
+        for (const b of nodes.direct.slice(0, NODES_TRIED)) {
           setNetState('connecting', '', 'Opening a circuit through a Mycel node and 3 Tor relays…')
           try {
             const c = await connect(tor.TorClientOptions.mycelNode(b.url), NODE_TIMEOUT)
@@ -147,6 +159,20 @@ export function torTransport() {
             return c
           } catch {
             /* nœud injoignable : le suivant */
+          }
+        }
+        // Puis un nœud en mode WebRTC (chez un mineur dont la box ne reçoit pas de connexions).
+        if (nodes.rtc) {
+          setNetState('connecting', '', 'Opening a circuit through a Mycel node (WebRTC) and 3 Tor relays…')
+          try {
+            const c = await connect(
+              tor.TorClientOptions.mycelRtc(`${location.origin}/mycel/nodes/rtc/offer`, nodes.stun),
+              RTC_TIMEOUT,
+            )
+            setNetState('ready')
+            return c
+          } catch {
+            /* aucun nœud n'a répondu : le pont du Tor Project */
           }
         }
         setNetState('connecting', '', 'Checking the Tor network map and opening a circuit through 3 relays…')

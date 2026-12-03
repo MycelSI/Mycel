@@ -20,9 +20,16 @@ use tracing::info;
 #[cfg(target_arch = "wasm32")]
 use subtle_tls::{TlsConfig, TlsConnector, TlsStream};
 
+/// Mycel: transport under the Tor link TLS (WebSocket in direct mode, WebRTC data channel in
+/// WebRTC mode).
+#[cfg(target_arch = "wasm32")]
+trait Transport: AsyncRead + AsyncWrite + Unpin {}
+#[cfg(target_arch = "wasm32")]
+impl<T: AsyncRead + AsyncWrite + Unpin> Transport for T {}
+
 pub struct MycelNodeStream {
     #[cfg(target_arch = "wasm32")]
-    tls: TlsStream<WebSocketStream>,
+    tls: TlsStream<Box<dyn Transport>>,
     #[cfg(not(target_arch = "wasm32"))]
     _never: std::convert::Infallible,
 }
@@ -35,17 +42,51 @@ impl MycelNodeStream {
     pub async fn connect(url: &str) -> Result<Self> {
         info!("Connecting to Mycel node bridge: {}", url);
         let ws = WebSocketStream::connect(url).await?;
+        let stream = Self::tls(Box::new(ws)).await?;
+        info!("Mycel node bridge connected: WebSocket → TLS");
+        Ok(stream)
+    }
+
+    /// Mycel: a node in WebRTC mode, introduced by Mycel (`signal_url`); `target` is the Tor
+    /// guard (ip:port) the node relays to.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn connect_rtc(signal_url: &str, stun_url: Option<&str>, target: &str) -> Result<Self> {
+        info!("Connecting to a Mycel node over WebRTC");
+        let first = format!("relay={target}");
+        let rtc = crate::webrtc_stream::WebRtcStream::connect_mycel(
+            signal_url,
+            stun_url,
+            first.as_bytes(),
+        )
+        .await?;
+        let stream = Self::tls(Box::new(rtc)).await?;
+        info!("Mycel node connected: WebRTC → TLS");
+        Ok(stream)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    async fn tls(transport: Box<dyn Transport>) -> Result<Self> {
         let connector = TlsConnector::with_config(TlsConfig {
             skip_verification: true, // Tor link certs are self-signed, checked via CERTS cells
             alpn_protocols: vec![],
             ..Default::default()
         });
         let tls = connector
-            .connect(ws, "www.example.com")
+            .connect(transport, "www.example.com")
             .await
             .map_err(|e| TorError::tls(format!("TLS handshake failed: {}", e)))?;
-        info!("Mycel node bridge connected: WebSocket → TLS");
         Ok(Self { tls })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn connect_rtc(
+        _signal_url: &str,
+        _stun_url: Option<&str>,
+        _target: &str,
+    ) -> Result<Self> {
+        Err(TorError::Internal(
+            "Mycel node bridges are only available in WASM".to_string(),
+        ))
     }
 
     #[cfg(not(target_arch = "wasm32"))]

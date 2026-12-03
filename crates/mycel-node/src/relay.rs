@@ -60,6 +60,15 @@ impl Relay {
         self.guards.read().await.len()
     }
 
+    pub async fn is_guard(&self, addr: &SocketAddrV4) -> bool {
+        self.guards.read().await.contains(addr)
+    }
+
+    /// Une place pour une connexion de plus (mode WebRTC), ou rien si le nœud est plein.
+    pub fn try_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.slots.clone().try_acquire_owned().ok()
+    }
+
     pub fn router(self: &Arc<Self>) -> Router {
         Router::new()
             .route("/tor", get(tunnel))

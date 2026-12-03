@@ -37,8 +37,14 @@ services:
       CHANGENOW_API_KEY: ${CHANGENOW_API_KEY:-}
       # Facultatif : jeton NEAR Intents (1Click) pour le ZEC, sans lui les frais sont un peu plus hauts.
       ONECLICK_JWT: ${ONECLICK_JWT:-}
-    # Aucun port publié : seul Caddy peut joindre la passerelle.
+      # Serveur STUN des nœuds en mode WebRTC (UDP 3478) : navigateurs et nœuds découvrent leur
+      # adresse publique sans serveur tiers.
+      MYCEL_STUN_ADDR: 0.0.0.0:3478
+      MYCEL_STUN_URL: stun:api.${MYCEL_DOMAIN}:3478
+    # Seul port publié : le STUN (UDP). L'HTTP de la passerelle n'est joint que par Caddy.
     expose: ["8080"]
+    ports:
+      - "3478:3478/udp"
     # Soldes et cumuls par jour (SQLite). Le reste du système de fichiers est en lecture seule.
     volumes:
       - mycel_data:/data

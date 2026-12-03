@@ -30,6 +30,10 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+/// Adresse enregistrée des nœuds en mode WebRTC (ils ne reçoivent pas de connexions : le
+/// navigateur passe par la mise en relation de Mycel, voir `rtc`).
+pub const WEBRTC: &str = "webrtc";
+
 /// Intervalle entre deux sondes d'un nœud.
 pub const PROBE_EVERY: Duration = Duration::from_secs(10 * 60);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(12);
@@ -51,6 +55,9 @@ const TRAFFIC_BONUS: f64 = 0.25;
 /// En dessous, le montant dû est reporté à la semaine suivante au moment du paiement.
 pub const MIN_PAYOUT_USD: f64 = 5.0;
 
+/// Nœud vérifié à l'enregistrement : adresse IP vue, compteurs annoncés (connexions, octets).
+type Checked = (Option<String>, (i64, i64));
+
 /// Identifiant, adresse, enregistrement, dernière sonde, dernière réussie, dernière sonde réussie ?
 type NodeRow = (String, String, i64, Option<i64>, Option<i64>, bool);
 
@@ -62,6 +69,8 @@ pub struct Nodes {
     allow_private: bool,
     /// Registre des soldes : la cagnotte des mineurs par jour.
     ledger: std::sync::OnceLock<Arc<crate::billing::Ledger>>,
+    /// Mise en relation WebRTC : présence et compteurs des nœuds de ce mode.
+    broker: std::sync::OnceLock<Arc<crate::rtc::Broker>>,
 }
 
 #[derive(Deserialize)]
@@ -73,6 +82,10 @@ pub struct Registration {
     pub wallet: String,
     pub issued: i64,
     pub signature: String,
+    /// Empreinte (SHA-256, hex) du secret du nœud : il s'en sert pour demander du travail en
+    /// mode WebRTC. Obligatoire pour l'adresse [`WEBRTC`].
+    #[serde(default)]
+    pub secret_hash: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -223,7 +236,9 @@ impl Nodes {
                  seen_connections INTEGER NOT NULL DEFAULT 0,
                  seen_bytes       INTEGER NOT NULL DEFAULT 0,
                  -- Adresse IP vue à la dernière sonde (une seule part par adresse).
-                 ip            TEXT
+                 ip            TEXT,
+                 -- Empreinte du secret du nœud (mode WebRTC).
+                 secret_hash   TEXT
              );
              CREATE INDEX IF NOT EXISTS nodes_wallet ON nodes(wallet);
              CREATE TABLE IF NOT EXISTS node_hours (
@@ -253,12 +268,46 @@ impl Nodes {
                  PRIMARY KEY (week, wallet)
              );",
         )?;
+        // Bases créées avant le mode WebRTC.
+        let _ = db.execute("ALTER TABLE nodes ADD COLUMN secret_hash TEXT", []);
         Ok(Arc::new(Self {
             db: Mutex::new(db),
             guards: Mutex::new(Vec::new()),
             allow_private,
             ledger: std::sync::OnceLock::new(),
+            broker: std::sync::OnceLock::new(),
         }))
+    }
+
+    /// Branche la mise en relation WebRTC (présence des nœuds).
+    pub fn set_broker(&self, broker: Arc<crate::rtc::Broker>) {
+        let _ = self.broker.set(broker);
+    }
+
+    /// Empreinte du secret enregistrée pour ce nœud.
+    pub fn secret_hash_of(&self, node: &str) -> Option<String> {
+        let db = self.db.lock().ok()?;
+        db.query_row(
+            "SELECT secret_hash FROM nodes WHERE node = ?1",
+            params![node],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+    }
+
+    /// Nœuds enregistrés qui peuvent servir en WebRTC (ils ont un secret).
+    pub fn rtc_nodes(&self) -> Vec<String> {
+        let Ok(db) = self.db.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) = db.prepare("SELECT node FROM nodes WHERE secret_hash IS NOT NULL")
+        else {
+            return Vec::new();
+        };
+        stmt.query_map([], |r| r.get(0))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
     }
 
     /// Branche le registre des soldes (cagnotte des mineurs).
@@ -284,8 +333,21 @@ impl Nodes {
     /// Enregistre (ou met à jour) un nœud dont l'opérateur a prouvé qu'il le tient.
     pub async fn register(&self, req: &Registration) -> Result<(), (u16, String)> {
         let bad = |m: &str| (400u16, m.to_string());
-        let host = parse_bridge(&req.url).map_err(bad)?;
+        let webrtc = req.url == WEBRTC;
+        let host = if webrtc {
+            String::new()
+        } else {
+            parse_bridge(&req.url).map_err(bad)?
+        };
         let node = parse_node_id(&req.node).map_err(bad)?;
+        let secret_hash = match &req.secret_hash {
+            Some(h) if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                Some(h.to_ascii_lowercase())
+            }
+            Some(_) => return Err(bad("invalid secret hash")),
+            None if webrtc => return Err(bad("a WebRTC node needs its secret hash")),
+            None => None,
+        };
         let wallet: alloy::primitives::Address = req
             .wallet
             .trim()
@@ -320,22 +382,93 @@ impl Nodes {
             if mine >= MAX_NODES_PER_WALLET || all >= MAX_NODES {
                 return Err((429, "too many nodes registered".into()));
             }
-            // Une adresse déjà tenue par un autre nœud en ligne n'est pas reprise (sauf si
-            // l'ancien ne répond plus depuis un jour).
-            let taken: bool = db
-                .prepare(
-                    "SELECT 1 FROM nodes WHERE url = ?1 AND node != ?2
-                     AND COALESCE(last_ok, registered_at) >= ?3",
+            // Un nœud déjà enregistré avec un autre secret n'est pas repris.
+            let previous: Option<String> = db
+                .query_row(
+                    "SELECT secret_hash FROM nodes WHERE node = ?1",
+                    params![node],
+                    |r| r.get::<_, Option<String>>(0),
                 )
-                .and_then(|mut s| s.exists(params![req.url, node, now() - 86_400]))
-                .map_err(|_| (500, "database error".into()))?;
+                .ok()
+                .flatten();
+            if previous.is_some() && secret_hash.is_some() && previous != secret_hash {
+                return Err((
+                    409,
+                    "this node is already registered with another secret".into(),
+                ));
+            }
+            // Une adresse déjà tenue par un autre nœud en ligne n'est pas reprise (sauf si
+            // l'ancien ne répond plus depuis un jour). Tous les nœuds WebRTC partagent la leur.
+            let taken: bool = !webrtc
+                && db
+                    .prepare(
+                        "SELECT 1 FROM nodes WHERE url = ?1 AND node != ?2
+                     AND COALESCE(last_ok, registered_at) >= ?3",
+                    )
+                    .and_then(|mut s| s.exists(params![req.url, node, now() - 86_400]))
+                    .map_err(|_| (500, "database error".into()))?;
             if taken {
                 return Err((409, "this address is already used by another node".into()));
             }
         }
-        // Le nœud lui-même doit confirmer : même portefeuille, même identifiant.
-        let addr = self.resolve(&host).await.map_err(|e| (422, e))?;
-        let claim = well_known(&host, addr).await.map_err(|e| {
+        let (ip, counters) = if webrtc {
+            self.check_webrtc(&node, secret_hash.as_deref().unwrap_or(""))?
+        } else {
+            self.check_direct(&host, &node, &wallet_hex).await?
+        };
+        let t = now();
+        let db = self.db.lock().map_err(|_| (500, "database error".into()))?;
+        db.execute(
+            "INSERT INTO nodes (node, wallet, url, registered_at, last_check, last_ok, up,
+                                seen_connections, seen_bytes, ip, secret_hash)
+             VALUES (?1, ?2, ?3, ?4, ?4, ?4, 1, ?5, ?6, ?7, ?8)
+             ON CONFLICT(node) DO UPDATE SET
+                 wallet = excluded.wallet, url = excluded.url, ip = excluded.ip,
+                 secret_hash = COALESCE(excluded.secret_hash, nodes.secret_hash),
+                 last_check = excluded.last_check, last_ok = excluded.last_ok, up = 1",
+            params![
+                node,
+                wallet_hex,
+                req.url,
+                t,
+                counters.0,
+                counters.1,
+                ip,
+                secret_hash
+            ],
+        )
+        .map_err(|_| (500, "database error".into()))?;
+        record_hour(&db, &node, t, true, 0, 0);
+        Ok(())
+    }
+
+    /// Mode WebRTC : le nœud doit être en train de demander du travail avec ce secret.
+    fn check_webrtc(&self, node: &str, hash: &str) -> Result<Checked, (u16, String)> {
+        let broker = self
+            .broker
+            .get()
+            .ok_or((503, "WebRTC nodes are not available".into()))?;
+        if !broker.present_with(node, hash) {
+            return Err((
+                422,
+                "the node is not connected to Mycel yet: keep it running and try again in a minute"
+                    .into(),
+            ));
+        }
+        let (_, ip, counters) = broker.presence(node).unwrap_or((true, None, None));
+        Ok((ip, counters.unwrap_or((0, 0))))
+    }
+
+    /// Mode direct : le nœud répond à son adresse, annonce le même portefeuille et le même
+    /// identifiant, et relaie vers un relais de garde Tor.
+    async fn check_direct(
+        &self,
+        host: &str,
+        node: &str,
+        wallet_hex: &str,
+    ) -> Result<Checked, (u16, String)> {
+        let addr = self.resolve(host).await.map_err(|e| (422, e))?;
+        let claim = well_known(host, addr).await.map_err(|e| {
             (
                 422,
                 format!("the node did not answer at https://{host}/.well-known/mycel-node: {e}"),
@@ -353,31 +486,13 @@ impl Nodes {
             503,
             "the Tor network map is not loaded yet: try again in a minute".into(),
         ))?;
-        probe_tunnel(&host, addr, guard)
+        probe_tunnel(host, addr, guard)
             .await
             .map_err(|e| (422, format!("the node did not relay to Tor: {e}")))?;
-        let t = now();
-        let db = self.db.lock().map_err(|_| (500, "database error".into()))?;
-        db.execute(
-            "INSERT INTO nodes (node, wallet, url, registered_at, last_check, last_ok, up,
-                                seen_connections, seen_bytes, ip)
-             VALUES (?1, ?2, ?3, ?4, ?4, ?4, 1, ?5, ?6, ?7)
-             ON CONFLICT(node) DO UPDATE SET
-                 wallet = excluded.wallet, url = excluded.url, ip = excluded.ip,
-                 last_check = excluded.last_check, last_ok = excluded.last_ok, up = 1",
-            params![
-                node,
-                wallet_hex,
-                req.url,
-                t,
-                counter(&claim, "connections"),
-                counter(&claim, "bytes"),
-                addr.ip().to_string()
-            ],
-        )
-        .map_err(|_| (500, "database error".into()))?;
-        record_hour(&db, &node, t, true, 0, 0);
-        Ok(())
+        Ok((
+            Some(addr.ip().to_string()),
+            (counter(&claim, "connections"), counter(&claim, "bytes")),
+        ))
     }
 
     /// Résout le nom ; toutes ses adresses doivent être publiques. Renvoie la première.
@@ -403,7 +518,7 @@ impl Nodes {
             return Vec::new();
         };
         let Ok(mut stmt) = db.prepare(
-            "SELECT url FROM nodes WHERE up = 1 AND last_check >= ?1
+            "SELECT url FROM nodes WHERE up = 1 AND last_check >= ?1 AND url LIKE 'wss://%'
              ORDER BY random() LIMIT ?2",
         ) else {
             return Vec::new();
@@ -465,7 +580,11 @@ impl Nodes {
                 let day = sums(&node, 24);
                 let week = sums(&node, 24 * 7);
                 NodeStats {
-                    host: parse_bridge(&url).unwrap_or_default(),
+                    host: if url == WEBRTC {
+                        "WebRTC".into()
+                    } else {
+                        parse_bridge(&url).unwrap_or_default()
+                    },
                     online: up && last_check.is_some_and(|c| c >= t - ONLINE_WITHIN),
                     uptime_24h: ratio(day),
                     uptime_7d: ratio(week),
@@ -1111,7 +1230,17 @@ pub async fn run(nodes: Arc<Nodes>, tordir: Arc<crate::tordir::TorDir>) {
             .for_each_concurrent(PROBE_PARALLEL, |(node, url)| {
                 let nodes = nodes.clone();
                 async move {
-                    let (ok, counters, ip) = nodes.probe(&node, &url).await;
+                    let (ok, counters, ip) = if url == WEBRTC {
+                        // Mode WebRTC : présent s'il demande du travail à Mycel.
+                        nodes
+                            .broker
+                            .get()
+                            .and_then(|b| b.presence(&node))
+                            .map(|(present, ip, counters)| (present, counters, ip))
+                            .unwrap_or((false, None, None))
+                    } else {
+                        nodes.probe(&node, &url).await
+                    };
                     nodes.record(&node, ok, counters, ip);
                 }
             })
@@ -1211,6 +1340,7 @@ mod tests {
             wallet: wallet.clone(),
             issued,
             signature: sig.to_string(),
+            secret_hash: None,
         };
         assert_eq!(nodes.register(&req).await.unwrap_err().0, 403);
         // Bonne signature, mais un message trop ancien.
@@ -1404,5 +1534,54 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[tokio::test]
+    async fn webrtc_nodes_register_while_connected_with_their_secret() {
+        use alloy::signers::{SignerSync, local::PrivateKeySigner};
+        let nodes = Nodes::in_memory();
+        let broker = crate::rtc::Broker::new();
+        nodes.set_broker(broker.clone());
+        let signer = PrivateKeySigner::random();
+        let wallet = format!("{:#x}", signer.address());
+        let node = "C".repeat(40);
+        let secret = "s".repeat(40);
+        let request = |hash: &str| {
+            let issued = now();
+            let sig = signer
+                .sign_message_sync(registration_message(WEBRTC, &node, &wallet, issued).as_bytes())
+                .unwrap();
+            Registration {
+                url: WEBRTC.into(),
+                node: node.clone(),
+                wallet: wallet.clone(),
+                issued,
+                signature: sig.to_string(),
+                secret_hash: Some(hash.to_string()),
+            }
+        };
+        let hash = crate::rtc::secret_hash(&secret);
+        // Pas encore connecté à Mycel : refusé.
+        assert_eq!(nodes.register(&request(&hash)).await.unwrap_err().0, 422);
+        // Le nœud demande du travail (attente longue, laissée en cours).
+        {
+            let (broker, node, secret) = (broker.clone(), node.clone(), secret.clone());
+            tokio::spawn(async move {
+                broker
+                    .poll(&node, &secret, None, Some("9.9.9.9".into()), Some((4, 400)))
+                    .await
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        nodes.register(&request(&hash)).await.unwrap();
+        assert_eq!(nodes.secret_hash_of(&node).as_deref(), Some(hash.as_str()));
+        assert_eq!(nodes.rtc_nodes(), vec![node.clone()]);
+        let s = &nodes.stats(&wallet)[0];
+        assert_eq!(s.host, "WebRTC");
+        // Pas proposé comme pont direct.
+        assert!(nodes.bridges().is_empty());
+        // Un autre secret pour ce nœud : refusé.
+        let other = crate::rtc::secret_hash("other-secret-other-secret-other-secret");
+        assert_eq!(nodes.register(&request(&other)).await.unwrap_err().0, 409);
     }
 }
