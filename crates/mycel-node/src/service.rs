@@ -2,7 +2,9 @@
 //!
 //! - Linux : service systemd (système avec sudo, sinon service de l'utilisateur) ;
 //! - macOS : LaunchAgent (à l'ouverture de la session) ;
-//! - Windows : tâche planifiée à l'ouverture de session, sans fenêtre.
+//! - Windows : clé « Exécuter » de l'utilisateur (HKCU\\…\\Run), sans droits d'administrateur
+//!   (une tâche planifiée « à l'ouverture de session » en demande) ; un petit superviseur
+//!   (`mycel-node supervise`) relance le nœud s'il plante.
 //!
 //! Trois réglages séparés :
 //! - **démarrer / arrêter** maintenant. Arrêté, le nœud referme le port de la box et ne repart
@@ -23,7 +25,9 @@ const NAME: &str = "mycel-node";
 #[cfg(target_os = "macos")]
 const LABEL: &str = "xyz.mycels.node";
 #[cfg(windows)]
-const TASK: &str = "MycelNode";
+const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(windows)]
+const RUN_VALUE: &str = "MycelNode";
 
 /// Windows : aucun processus lancé d'ici n'ouvre de fenêtre de console.
 fn command(cmd: &str) -> Command {
@@ -158,13 +162,8 @@ pub fn install(cfg: &Config) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        let action = format!("\"{bin_s}\" run");
-        run(
-            "schtasks",
-            &[
-                "/Create", "/F", "/SC", "ONLOGON", "/RL", "LIMITED", "/TN", TASK, "/TR", &action,
-            ],
-        )?;
+        // Ancienne installation par tâche planifiée : retirée si elle existe.
+        let _ = run("schtasks", &["/Delete", "/F", "/TN", "MycelNode"]);
         // Pare-feu Windows : la règle demande les droits d'administrateur ; sinon Windows le
         // demandera lui-même au premier démarrage (« Autoriser l'accès »).
         let rule = format!("program={bin_s}");
@@ -221,8 +220,20 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        let flag = if on { "/ENABLE" } else { "/DISABLE" };
-        run("schtasks", &["/Change", "/TN", TASK, flag]).map(|_| ())
+        if on {
+            let value = format!("\"{}\" supervise", installed_binary().to_string_lossy());
+            run(
+                "reg",
+                &[
+                    "add", RUN_KEY, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", &value, "/f",
+                ],
+            )
+            .map(|_| ())
+        } else {
+            // Absente : rien à retirer.
+            let _ = run("reg", &["delete", RUN_KEY, "/v", RUN_VALUE, "/f"]);
+            Ok(())
+        }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
@@ -247,13 +258,13 @@ fn start_now() -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        // Lancé directement (une tâche désactivée ne peut pas être lancée à la main).
+        // Le superviseur, détaché : il lance le nœud et le relance s'il plante.
         use std::os::windows::process::CommandExt;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         Command::new(installed_binary())
-            .arg("run")
+            .arg("supervise")
             .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
             .spawn()
             .map(|_| ())
@@ -350,7 +361,8 @@ pub fn uninstall(cfg: &mut Config) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        let _ = run("schtasks", &["/Delete", "/F", "/TN", TASK]);
+        let _ = run("reg", &["delete", RUN_KEY, "/v", RUN_VALUE, "/f"]);
+        let _ = run("schtasks", &["/Delete", "/F", "/TN", "MycelNode"]);
         let _ = run(
             "netsh",
             &[
@@ -373,4 +385,44 @@ pub fn uninstall(cfg: &mut Config) -> Result<(), String> {
         };
     }
     Ok(())
+}
+
+/// Windows : lance le nœud et le relance s'il plante (pas de gestionnaire de services sans
+/// droits d'administrateur). S'arrête quand le nœud s'arrête normalement ou a été arrêté par
+/// l'opérateur.
+pub fn supervise() -> i32 {
+    let Ok(exe) = std::env::current_exe() else {
+        return 1;
+    };
+    loop {
+        if !Config::load().is_some_and(|c| c.enabled) {
+            return 0;
+        }
+        let ok = command(&exe.to_string_lossy())
+            .arg("run")
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            return 0;
+        }
+        std::thread::sleep(Duration::from_secs(10));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    /// Guillemets autour d'un chemin avec espaces, tels qu'ils arrivent dans le registre.
+    /// Écrit et efface une clé d'essai (pas la clé « Exécuter ») : lancé à la main.
+    #[test]
+    #[ignore]
+    fn registry_value_keeps_its_quotes() {
+        let key = r"HKCU\Software\MycelNodeTest";
+        let value = r#""C:\Users\x y\AppData\Local\MycelNode\mycel-node.exe" supervise"#;
+        run("reg", &["add", key, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", value, "/f"]).unwrap();
+        let out = run("reg", &["query", key, "/v", RUN_VALUE]).unwrap();
+        let _ = run("reg", &["delete", key, "/f"]);
+        assert!(out.contains(value), "{out}");
+    }
 }

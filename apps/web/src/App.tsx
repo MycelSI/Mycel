@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { AppProvider, useApp } from './lib/app'
 import { usd, usdBalance } from './lib/models'
 import { loadSession, type Session } from './lib/session'
@@ -129,6 +129,10 @@ function Page() {
 
 export default function App() {
   const [session, setSession] = useState<Session | null>(loadSession)
+  // Dès l'ouverture : les moteurs se téléchargent pendant que l'utilisateur se connecte.
+  useEffect(() => {
+    import('./lib/tor').then((m) => m.preloadTor())
+  }, [])
   if (!session) return <Connect onSession={setSession} />
   // Rien ne part vers Mycel avant que Tor soit prêt (ou que l'utilisateur ait choisi de s'en
   // passer pour cet onglet).

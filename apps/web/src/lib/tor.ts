@@ -104,6 +104,16 @@ async function nodeBridges(): Promise<NodeBridge[]> {
   return [...forced, ...listed].filter(valid)
 }
 
+/** Télécharge et compile les deux WebAssembly (cœur, puis Tor) à l'avance, pendant que
+ *  l'utilisateur se connecte : la connexion privée démarre ensuite sans attendre. Les erreurs
+ *  sont ignorées ici (l'écran de connexion réessaie et les affiche). */
+export function preloadTor() {
+  import('./core')
+    .then((m) => m.core())
+    .then(() => loadWebtor())
+    .catch(() => {})
+}
+
 export function torTransport() {
   let client: Promise<Client> | null = null
 

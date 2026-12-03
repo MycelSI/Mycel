@@ -70,6 +70,9 @@ enum Cmd {
     Link,
     /// Le nœud lui-même (lancé par le système ; pas besoin de le lancer à la main).
     Run,
+    /// Windows : lance le nœud et le relance s'il plante (lancé au démarrage).
+    #[command(hide = true)]
+    Supervise,
 }
 
 fn now() -> u64 {
@@ -86,6 +89,9 @@ fn main() {
         match cli.cmd {
             Some(Cmd::Setup { wallet, domain }) => setup(&wallet, domain).await,
             Some(Cmd::Run) => run().await,
+            Some(Cmd::Supervise) => tokio::task::spawn_blocking(service::supervise)
+                .await
+                .unwrap_or(1),
             Some(Cmd::View) => view::show().await,
             Some(Cmd::Panel) => panel::serve().await,
             // Double-clic (Windows, macOS) : le panneau. Dans un terminal sans écran : l'état,
