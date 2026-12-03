@@ -26,6 +26,25 @@ type NodeStats = {
 
 type Summary = { online: number; registered: number; operators: number; connections_24h: number }
 
+type Rewards = {
+  current: { week: number; end: number; pool_usd: number; share: number; estimate_usd: number }
+  earned_usd: number
+  paid_usd: number
+  pending_usd: number
+  min_payout_usd: number
+  history: { week: number; start: number; share: number; usd: number }[]
+}
+
+type Overview = { share_of_margin: number; current: { pool_usd: number; end: number } }
+
+const money = (v: number) =>
+  v === 0 ? '$0' : v >= 100 ? `$${v.toFixed(0)}` : v >= 1 ? `$${v.toFixed(2)}` : `$${v.toFixed(4)}`
+const day = (t: number) => new Date(t * 1000).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })
+const left = (t: number) => {
+  const h = Math.max(0, Math.round((t - Date.now() / 1000) / 3600))
+  return h >= 48 ? `${Math.round(h / 24)} days left` : `${h} h left`
+}
+
 const SITE = 'https://mycels.xyz'
 const isWallet = (w: string) => /^0x[0-9a-fA-F]{40}$/.test(w)
 const short = (w: string) => `${w.slice(0, 6)}…${w.slice(-4)}`
@@ -121,13 +140,16 @@ function Register({ node, url, wallet, onDone }: { node: string; url: string; wa
 
 function WalletCard({ wallet, onRemove }: { wallet: string; onRemove: () => void }) {
   const [nodes, setNodes] = useState<NodeStats[] | null>(null)
+  const [rewards, setRewards] = useState<Rewards | null>(null)
   const [error, setError] = useState('')
 
   const load = useCallback(async () => {
     try {
       const r = await fetch(`${API_URL}/mycel/nodes/stats?wallet=${wallet}`)
       if (!r.ok) throw new Error(await apiError(r))
-      setNodes(((await r.json()) as { nodes: NodeStats[] }).nodes)
+      const j = (await r.json()) as { nodes: NodeStats[]; rewards?: Rewards }
+      setNodes(j.nodes)
+      setRewards(j.rewards ?? null)
       setError('')
     } catch (e) {
       setError(errorText(e))
@@ -172,12 +194,11 @@ function WalletCard({ wallet, onRemove }: { wallet: string; onRemove: () => void
       )}
       {nodes && nodes.length > 0 && (
         <>
-          <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-5">
+          <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
             <Stat label="Nodes online" value={`${total.online} / ${nodes.length}`} />
             <Stat label="Uptime 7 days" value={pct(total.uptime)} hint="Share of Mycel's checks (every 10 min) that succeeded" />
             <Stat label="Connections 24 h" value={String(total.connections)} hint="People who entered Tor through your nodes (reported by the nodes)" />
             <Stat label="Data 24 h" value={data(total.bytes)} hint="Encrypted traffic relayed (reported by the nodes)" />
-            <Stat label="Network share" value={pct(total.share)} hint="Your part of all successful checks over 7 days" />
           </div>
           <div className="mt-4 overflow-x-auto rounded-lg border border-rule/70">
             <table className="w-full text-left text-[13px]">
@@ -214,13 +235,48 @@ function WalletCard({ wallet, onRemove }: { wallet: string; onRemove: () => void
           </div>
         </>
       )}
-      <div className="mt-4 grid gap-3 sm:grid-cols-2">
-        <Stat label="Token fees" value="—" hint="Not distributed yet" />
-        <Stat label="Share of Mycel revenue" value="—" hint="Not distributed yet" />
-      </div>
-      <p className="mt-2 text-[12px] text-faint">
-        Rewards are not distributed yet. Uptime and traffic are recorded from the day each node is registered.
-      </p>
+      {rewards && (
+        <>
+          <p className="mt-6 text-[11px] uppercase tracking-[0.14em] text-faint">Revenue</p>
+          <div className="mt-2 grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <Stat
+              label="This week (estimate)"
+              value={money(rewards.current.estimate_usd)}
+              hint={`Your share so far (${pct(rewards.current.share)}) of this week's miners pool (${money(rewards.current.pool_usd)}). Final on ${day(rewards.current.end)}.`}
+            />
+            <Stat label="Your share this week" value={pct(rewards.current.share)} hint={left(rewards.current.end)} />
+            <Stat label="Earned" value={money(rewards.earned_usd)} hint="Closed weeks, in USDC value" />
+            <Stat label="Paid in token" value={money(rewards.paid_usd)} hint="Sent to this wallet" />
+          </div>
+          <p className="mt-2 text-[12px] text-faint">
+            Earnings are paid to this wallet in the Mycel token, bought with the USDC earned. Until the token launches they
+            are kept for you; amounts under {money(rewards.min_payout_usd)} roll over to the next payment. Token fees are
+            also shared among miners, by the same weekly shares.
+          </p>
+          {rewards.history.length > 0 && (
+            <div className="mt-3 overflow-x-auto rounded-lg border border-rule/70">
+              <table className="w-full text-left text-[13px]">
+                <thead className="text-faint">
+                  <tr className="border-b border-rule/70">
+                    <th className="px-3 py-2.5 font-normal">Week</th>
+                    <th className="px-3 py-2.5 font-normal">Share of the network</th>
+                    <th className="px-3 py-2.5 font-normal">Earned</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {rewards.history.map((h) => (
+                    <tr key={h.week} className="border-b border-rule/50 last:border-0">
+                      <td className="px-3 py-2.5 text-mute">{day(h.start)}</td>
+                      <td className="px-3 py-2.5 font-mono">{pct(h.share)}</td>
+                      <td className="px-3 py-2.5 font-mono">{money(h.usd)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
+      )}
     </div>
   )
 }
@@ -239,6 +295,7 @@ export default function Mining() {
   const [adding, setAdding] = useState('')
   const [error, setError] = useState('')
   const [summary, setSummary] = useState<Summary | null>(null)
+  const [overview, setOverview] = useState<Overview | null>(null)
 
   const q = new URLSearchParams(location.search)
   const reg = {
@@ -252,6 +309,10 @@ export default function Mining() {
     fetch(`${API_URL}/mycel/nodes/summary`)
       .then((r) => (r.ok ? r.json() : null))
       .then(setSummary)
+      .catch(() => {})
+    fetch(`${API_URL}/mycel/nodes/rewards`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then(setOverview)
       .catch(() => {})
   }, [])
 
@@ -295,6 +356,12 @@ export default function Mining() {
           <p className="mt-4 font-mono text-[13px] text-mint">
             ● {summary.online} node{summary.online === 1 ? '' : 's'} online · {summary.operators} operator
             {summary.operators === 1 ? '' : 's'} · {summary.connections_24h} connections in 24 h
+          </p>
+        )}
+        {overview && (
+          <p className="mt-1 font-mono text-[13px] text-mute">
+            Miners pool this week: {money(overview.current.pool_usd)} · {Math.round(overview.share_of_margin * 100)}% of
+            Mycel&apos;s margin, shared every Monday
           </p>
         )}
 

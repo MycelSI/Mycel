@@ -568,12 +568,31 @@ async fn node_stats(
     Ok(Json(serde_json::json!({
         "wallet": wallet,
         "nodes": state.nodes.stats(&wallet),
+        "rewards": state.nodes.wallet_rewards(&wallet),
     }))
     .into_response())
 }
 
 async fn node_summary(State(state): State<Shared>) -> Response {
     Json(state.nodes.summary()).into_response()
+}
+
+/// Récompenses des mineurs : semaine en cours et semaines closes (public).
+async fn node_rewards(State(state): State<Shared>) -> Response {
+    Json(state.nodes.rewards_overview()).into_response()
+}
+
+/// Répartition d'une semaine close, avec racine et preuves de Merkle (public) : elle sert au
+/// paiement en jeton et au reversement des frais du jeton.
+async fn node_rewards_week(
+    State(state): State<Shared>,
+    Path(week): Path<i64>,
+) -> Result<Response, ApiError> {
+    state
+        .nodes
+        .rewards_week(week)
+        .map(|v| Json(v).into_response())
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "this week is not closed yet"))
 }
 
 /// Carte du réseau Tor pour l'application (public). Le navigateur la vérifie lui-même.
@@ -2610,6 +2629,8 @@ fn app(state: Shared) -> Router {
         .route("/mycel/nodes/bridges", get(node_bridges))
         .route("/mycel/nodes/stats", get(node_stats))
         .route("/mycel/nodes/summary", get(node_summary))
+        .route("/mycel/nodes/rewards", get(node_rewards))
+        .route("/mycel/nodes/rewards/{week}", get(node_rewards_week))
         .route("/e2e/invoke", post(invoke))
         .route(
             "/mycel/nras/gpu",
@@ -2697,6 +2718,8 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    // Cagnotte des mineurs : les récompenses des nœuds la lisent dans le registre.
+    nodes.set_ledger(ledger.clone());
     // Clés des crédits anonymes : créées au premier démarrage (quelques secondes).
     let data_dir = cfg.data_dir.clone();
     let in_use = ledger.credits_in_use();

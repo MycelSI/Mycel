@@ -9,8 +9,13 @@
 //!   (WebSocket sur `/tor?relay=…` vers un vrai relais de garde), et le relais doit répondre en
 //!   TLS. Les compteurs de trafic annoncés par le nœud sont relevés au passage (déclaratifs).
 //! - L'application reçoit quelques nœuds en ligne au hasard ([`Nodes::bridges`]).
-//! - Mesures par heure : sondes réussies, connexions et octets ; la part de chaque nœud dans
-//!   la disponibilité du réseau sert de base aux récompenses (pas encore distribuées).
+//! - Mesures par heure : sondes réussies, connexions et octets.
+//! - Récompenses ([`Nodes::close_weeks`]) : chaque semaine (lundi 00:00 UTC), la cagnotte des
+//!   mineurs (25 % de la marge de Mycel, voir `billing`) est répartie entre les portefeuilles
+//!   selon leur score : sondes réussies (mesurées par Mycel), une seule part par adresse IP,
+//!   et un bonus de trafic plafonné (le trafic est annoncé par le nœud, pas vérifiable). La
+//!   répartition est publiée avec une racine de Merkle (feuilles au format OpenZeppelin) : elle
+//!   sert au paiement en jeton et au reversement des frais du jeton.
 //!
 //! Sondes protégées contre la redirection vers le réseau interne : le nom est résolu ici, toutes
 //! ses adresses doivent être publiques, et la connexion part vers l'adresse vérifiée.
@@ -41,6 +46,10 @@ const ONLINE_WITHIN: i64 = 30 * 60;
 /// Nœud retiré après tant de jours sans une sonde réussie.
 const FORGET_AFTER_DAYS: i64 = 30;
 const HOURS_KEPT: i64 = 90 * 24;
+/// Bonus de trafic au plus (+25 % du score), pour un nœud qui relaie autant que la moyenne.
+const TRAFFIC_BONUS: f64 = 0.25;
+/// En dessous, le montant dû est reporté à la semaine suivante au moment du paiement.
+pub const MIN_PAYOUT_USD: f64 = 5.0;
 
 /// Identifiant, adresse, enregistrement, dernière sonde, dernière réussie, dernière sonde réussie ?
 type NodeRow = (String, String, i64, Option<i64>, Option<i64>, bool);
@@ -51,6 +60,8 @@ pub struct Nodes {
     guards: Mutex<Vec<SocketAddrV4>>,
     /// Sondes vers des adresses privées permises (essais locaux seulement).
     allow_private: bool,
+    /// Registre des soldes : la cagnotte des mineurs par jour.
+    ledger: std::sync::OnceLock<Arc<crate::billing::Ledger>>,
 }
 
 #[derive(Deserialize)]
@@ -210,7 +221,9 @@ impl Nodes {
                  up            INTEGER NOT NULL DEFAULT 0,
                  -- Derniers compteurs annoncés par le nœud (pour les écarts par heure).
                  seen_connections INTEGER NOT NULL DEFAULT 0,
-                 seen_bytes       INTEGER NOT NULL DEFAULT 0
+                 seen_bytes       INTEGER NOT NULL DEFAULT 0,
+                 -- Adresse IP vue à la dernière sonde (une seule part par adresse).
+                 ip            TEXT
              );
              CREATE INDEX IF NOT EXISTS nodes_wallet ON nodes(wallet);
              CREATE TABLE IF NOT EXISTS node_hours (
@@ -221,13 +234,36 @@ impl Nodes {
                  connections INTEGER NOT NULL DEFAULT 0,
                  bytes       INTEGER NOT NULL DEFAULT 0,
                  PRIMARY KEY (node, hour)
+             );
+             -- Semaines closes : cagnotte, racine de Merkle, reste reporté (personne en ligne).
+             CREATE TABLE IF NOT EXISTS rewards (
+                 week        INTEGER PRIMARY KEY,
+                 pool        INTEGER NOT NULL,
+                 total_score REAL NOT NULL,
+                 root        TEXT,
+                 carry_out   INTEGER NOT NULL DEFAULT 0,
+                 closed_at   INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS reward_shares (
+                 week      INTEGER NOT NULL,
+                 wallet    TEXT NOT NULL,
+                 score     REAL NOT NULL,
+                 share_ppm INTEGER NOT NULL,
+                 usdc      INTEGER NOT NULL,
+                 PRIMARY KEY (week, wallet)
              );",
         )?;
         Ok(Arc::new(Self {
             db: Mutex::new(db),
             guards: Mutex::new(Vec::new()),
             allow_private,
+            ledger: std::sync::OnceLock::new(),
         }))
+    }
+
+    /// Branche le registre des soldes (cagnotte des mineurs).
+    pub fn set_ledger(&self, ledger: Arc<crate::billing::Ledger>) {
+        let _ = self.ledger.set(ledger);
     }
 
     #[cfg(test)]
@@ -324,10 +360,10 @@ impl Nodes {
         let db = self.db.lock().map_err(|_| (500, "database error".into()))?;
         db.execute(
             "INSERT INTO nodes (node, wallet, url, registered_at, last_check, last_ok, up,
-                                seen_connections, seen_bytes)
-             VALUES (?1, ?2, ?3, ?4, ?4, ?4, 1, ?5, ?6)
+                                seen_connections, seen_bytes, ip)
+             VALUES (?1, ?2, ?3, ?4, ?4, ?4, 1, ?5, ?6, ?7)
              ON CONFLICT(node) DO UPDATE SET
-                 wallet = excluded.wallet, url = excluded.url,
+                 wallet = excluded.wallet, url = excluded.url, ip = excluded.ip,
                  last_check = excluded.last_check, last_ok = excluded.last_ok, up = 1",
             params![
                 node,
@@ -335,7 +371,8 @@ impl Nodes {
                 req.url,
                 t,
                 counter(&claim, "connections"),
-                counter(&claim, "bytes")
+                counter(&claim, "bytes"),
+                addr.ip().to_string()
             ],
         )
         .map_err(|_| (500, "database error".into()))?;
@@ -489,7 +526,7 @@ impl Nodes {
     }
 
     /// Résultat d'une sonde, et trafic annoncé depuis la précédente.
-    fn record(&self, node: &str, ok: bool, counters: Option<(i64, i64)>) {
+    fn record(&self, node: &str, ok: bool, counters: Option<(i64, i64)>, ip: Option<String>) {
         let Ok(db) = self.db.lock() else { return };
         let t = now();
         let (mut connections, mut bytes) = (0, 0);
@@ -511,9 +548,10 @@ impl Nodes {
         }
         let _ = db.execute(
             "UPDATE nodes SET last_check = ?2, up = ?3,
-                 last_ok = CASE WHEN ?3 THEN ?2 ELSE last_ok END
+                 last_ok = CASE WHEN ?3 THEN ?2 ELSE last_ok END,
+                 ip = COALESCE(?4, ip)
              WHERE node = ?1",
-            params![node, t, ok],
+            params![node, t, ok, ip],
         );
         record_hour(&db, node, t, ok, connections, bytes);
     }
@@ -534,13 +572,14 @@ impl Nodes {
     }
 
     /// Une sonde : le nœud répond-il, relaie-t-il vers Tor ? Avec ses compteurs annoncés.
-    async fn probe(&self, node: &str, url: &str) -> (bool, Option<(i64, i64)>) {
+    async fn probe(&self, node: &str, url: &str) -> (bool, Option<(i64, i64)>, Option<String>) {
         let Ok(host) = parse_bridge(url) else {
-            return (false, None);
+            return (false, None, None);
         };
         let Ok(addr) = self.resolve(&host).await else {
-            return (false, None);
+            return (false, None, None);
         };
+        let ip = Some(addr.ip().to_string());
         let counters = match well_known(&host, addr).await {
             Ok(claim)
                 if claim["node"]
@@ -552,13 +591,361 @@ impl Nodes {
                 Some((counter(&claim, "connections"), counter(&claim, "bytes")))
             }
             // Un autre nœud répond à cette adresse : pas celui-ci.
-            _ => return (false, None),
+            _ => return (false, None, ip),
         };
         let Some(guard) = self.some_guard() else {
-            return (false, counters);
+            return (false, counters, ip);
         };
-        (probe_tunnel(&host, addr, guard).await.is_ok(), counters)
+        (probe_tunnel(&host, addr, guard).await.is_ok(), counters, ip)
     }
+
+    // ------------------------------------------------------------------------------------
+    // Récompenses
+
+    fn pool(&self, week: i64, until: i64) -> i64 {
+        let Some(ledger) = self.ledger.get() else {
+            return 0;
+        };
+        let from_day = (week_start(week) / 86_400).max(0) as u64;
+        let to_day = (until / 86_400).max(0) as u64;
+        ledger.miners_pool(from_day, to_day)
+    }
+
+    /// Reste reporté par la dernière semaine close (personne en ligne cette semaine-là).
+    fn carry_in(db: &Connection, week: i64) -> i64 {
+        db.query_row(
+            "SELECT carry_out FROM rewards WHERE week = ?1",
+            params![week - 1],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    }
+
+    /// Clôt les semaines terminées : répartition de la cagnotte, racine de Merkle.
+    pub fn close_weeks(&self) {
+        let current = week_of(now());
+        let first = {
+            let Ok(db) = self.db.lock() else { return };
+            let last: Option<i64> = db
+                .query_row("SELECT MAX(week) FROM rewards", [], |r| r.get(0))
+                .unwrap_or(None);
+            match last {
+                Some(w) => w + 1,
+                None => {
+                    let first_hour: Option<i64> = db
+                        .query_row("SELECT MIN(hour) FROM node_hours", [], |r| r.get(0))
+                        .unwrap_or(None);
+                    match first_hour {
+                        Some(h) => week_of(h * 3600),
+                        None => return,
+                    }
+                }
+            }
+        };
+        for week in first..current {
+            // Cagnotte lue hors du verrou des nœuds (autre base).
+            let pool_week = self.pool(week, week_start(week + 1));
+            let Ok(mut db) = self.db.lock() else { return };
+            let pool = pool_week + Self::carry_in(&db, week);
+            let scores = wallet_scores(&db, week_start(week) / 3600, week_start(week + 1) / 3600);
+            let total: f64 = scores.iter().map(|(_, s)| s).sum();
+            let Ok(tx) = db.transaction() else { return };
+            if total <= 0.0 {
+                let _ = tx.execute(
+                    "INSERT OR IGNORE INTO rewards (week, pool, total_score, root, carry_out, closed_at)
+                     VALUES (?1, ?2, 0, NULL, ?2, ?3)",
+                    params![week, pool, now()],
+                );
+            } else {
+                let shares = split_pool(&scores, pool);
+                for s in &shares {
+                    let _ = tx.execute(
+                        "INSERT OR IGNORE INTO reward_shares (week, wallet, score, share_ppm, usdc)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![week, s.wallet, s.score, s.share_ppm as i64, s.usdc],
+                    );
+                }
+                let root = hex::encode(merkle(&shares).0);
+                let _ = tx.execute(
+                    "INSERT OR IGNORE INTO rewards (week, pool, total_score, root, carry_out, closed_at)
+                     VALUES (?1, ?2, ?3, ?4, 0, ?5)",
+                    params![week, pool, total, format!("0x{root}"), now()],
+                );
+            }
+            let _ = tx.commit();
+        }
+    }
+
+    /// Semaine en cours (estimation) et semaines closes : vue publique.
+    pub fn rewards_overview(&self) -> serde_json::Value {
+        let t = now();
+        let week = week_of(t);
+        let pool_week = self.pool(week, t + 86_400);
+        let Ok(db) = self.db.lock() else {
+            return serde_json::json!({});
+        };
+        let pool = pool_week + Self::carry_in(&db, week);
+        let weeks: Vec<serde_json::Value> = db
+            .prepare(
+                "SELECT r.week, r.pool, r.root, r.carry_out,
+                        (SELECT COUNT(*) FROM reward_shares s WHERE s.week = r.week)
+                 FROM rewards r ORDER BY r.week DESC LIMIT 52",
+            )
+            .and_then(|mut s| {
+                s.query_map([], |r| {
+                    let week: i64 = r.get(0)?;
+                    Ok(serde_json::json!({
+                        "week": week,
+                        "start": week_start(week),
+                        "pool_usd": crate::billing::nano_to_usd(r.get(1)?),
+                        "root": r.get::<_, Option<String>>(2)?,
+                        "carried_usd": crate::billing::nano_to_usd(r.get(3)?),
+                        "wallets": r.get::<_, i64>(4)?,
+                    }))
+                })
+                .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default();
+        serde_json::json!({
+            "share_of_margin": crate::billing::MINER_SHARE_BPS as f64 / 10_000.0,
+            "min_payout_usd": MIN_PAYOUT_USD,
+            "current": {
+                "week": week,
+                "start": week_start(week),
+                "end": week_start(week + 1),
+                "pool_usd": crate::billing::nano_to_usd(pool),
+            },
+            "weeks": weeks,
+        })
+    }
+
+    /// Répartition complète d'une semaine close, avec les preuves de Merkle.
+    pub fn rewards_week(&self, week: i64) -> Option<serde_json::Value> {
+        let db = self.db.lock().ok()?;
+        let (pool, root): (i64, Option<String>) = db
+            .query_row(
+                "SELECT pool, root FROM rewards WHERE week = ?1",
+                params![week],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok()?;
+        let shares: Vec<Share> = db
+            .prepare("SELECT wallet, score, share_ppm, usdc FROM reward_shares WHERE week = ?1")
+            .and_then(|mut s| {
+                s.query_map(params![week], |r| {
+                    Ok(Share {
+                        wallet: r.get(0)?,
+                        score: r.get(1)?,
+                        share_ppm: r.get::<_, i64>(2)? as u64,
+                        usdc: r.get(3)?,
+                    })
+                })
+                .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default();
+        let (_, proofs) = merkle(&shares);
+        let list: Vec<serde_json::Value> = shares
+            .iter()
+            .zip(proofs)
+            .map(|(s, proof)| {
+                serde_json::json!({
+                    "wallet": s.wallet,
+                    "share_ppm": s.share_ppm,
+                    "usdc": crate::billing::nano_to_usd(s.usdc),
+                    "proof": proof.iter().map(|h| format!("0x{}", hex::encode(h))).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        Some(serde_json::json!({
+            "week": week,
+            "start": week_start(week),
+            "end": week_start(week + 1),
+            "pool_usd": crate::billing::nano_to_usd(pool),
+            "root": root,
+            "leaf": "keccak256(bytes.concat(keccak256(abi.encode(address wallet, uint256 share_ppm))))",
+            "shares": list,
+        }))
+    }
+
+    /// Récompenses d'un portefeuille : estimation de la semaine, total gagné, historique.
+    pub fn wallet_rewards(&self, wallet: &str) -> serde_json::Value {
+        let wallet = wallet.to_ascii_lowercase();
+        let t = now();
+        let week = week_of(t);
+        let pool_week = self.pool(week, t + 86_400);
+        let Ok(db) = self.db.lock() else {
+            return serde_json::json!({});
+        };
+        let pool = pool_week + Self::carry_in(&db, week);
+        let scores = wallet_scores(&db, week_start(week) / 3600, t / 3600 + 1);
+        let total: f64 = scores.iter().map(|(_, s)| s).sum();
+        let mine = scores
+            .iter()
+            .find(|(w, _)| *w == wallet)
+            .map(|(_, s)| *s)
+            .unwrap_or(0.0);
+        let share = if total > 0.0 { mine / total } else { 0.0 };
+        let history: Vec<(i64, i64, i64)> = db
+            .prepare(
+                "SELECT week, share_ppm, usdc FROM reward_shares WHERE wallet = ?1
+                 ORDER BY week DESC LIMIT 52",
+            )
+            .and_then(|mut s| {
+                s.query_map(params![wallet], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default();
+        let earned: i64 = history.iter().map(|(_, _, u)| u).sum();
+        serde_json::json!({
+            "current": {
+                "week": week,
+                "end": week_start(week + 1),
+                "pool_usd": crate::billing::nano_to_usd(pool),
+                "share": share,
+                "estimate_usd": crate::billing::nano_to_usd((pool as f64 * share) as i64),
+            },
+            "earned_usd": crate::billing::nano_to_usd(earned),
+            // Le jeton n'est pas encore lancé : rien n'a été versé.
+            "paid_usd": 0.0,
+            "pending_usd": crate::billing::nano_to_usd(earned),
+            "min_payout_usd": MIN_PAYOUT_USD,
+            "history": history.iter().map(|(w, ppm, usdc)| serde_json::json!({
+                "week": w,
+                "start": week_start(*w),
+                "share": *ppm as f64 / 1e6,
+                "usd": crate::billing::nano_to_usd(*usdc),
+            })).collect::<Vec<_>>(),
+        })
+    }
+}
+
+/// Semaine de paiement : du lundi 00:00 UTC au lundi suivant (le 1er janvier 1970 était un
+/// jeudi, d'où le décalage de 3 jours).
+pub fn week_of(t: i64) -> i64 {
+    (t.div_euclid(86_400) + 3).div_euclid(7)
+}
+
+pub fn week_start(week: i64) -> i64 {
+    (week * 7 - 3) * 86_400
+}
+
+/// Score de chaque portefeuille sur les heures `[from_hour, to_hour)` : sondes réussies, une
+/// seule part par adresse IP (le nœud qui a le plus de sondes réussies), et un bonus de trafic
+/// plafonné à [`TRAFFIC_BONUS`] (trafic annoncé, comparé à la moyenne des nœuds retenus).
+fn wallet_scores(db: &Connection, from_hour: i64, to_hour: i64) -> Vec<(String, f64)> {
+    let rows: Vec<(String, String, Option<String>, i64, i64)> = db
+        .prepare(
+            "SELECT n.node, n.wallet, n.ip, SUM(h.ok), SUM(h.connections)
+             FROM node_hours h JOIN nodes n ON n.node = h.node
+             WHERE h.hour >= ?1 AND h.hour < ?2
+             GROUP BY n.node",
+        )
+        .and_then(|mut s| {
+            s.query_map(params![from_hour, to_hour], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .map(|rows| rows.flatten().collect())
+        })
+        .unwrap_or_default();
+    let mut by_ip: std::collections::HashMap<String, (String, i64, i64)> = Default::default();
+    for (node, wallet, ip, ok, connections) in rows {
+        if ok <= 0 {
+            continue;
+        }
+        let key = ip.unwrap_or_else(|| format!("node:{node}"));
+        let keep = by_ip.get(&key).is_none_or(|(_, best, _)| ok > *best);
+        if keep {
+            by_ip.insert(key, (wallet, ok, connections));
+        }
+    }
+    let kept: Vec<(String, i64, i64)> = by_ip.into_values().collect();
+    let average = if kept.is_empty() {
+        0.0
+    } else {
+        kept.iter().map(|(_, _, c)| *c as f64).sum::<f64>() / kept.len() as f64
+    };
+    let mut scores: std::collections::BTreeMap<String, f64> = Default::default();
+    for (wallet, ok, connections) in kept {
+        let bonus = if average > 0.0 {
+            TRAFFIC_BONUS * (connections as f64 / average).min(1.0)
+        } else {
+            0.0
+        };
+        *scores.entry(wallet).or_default() += ok as f64 * (1.0 + bonus);
+    }
+    scores.into_iter().collect()
+}
+
+struct Share {
+    wallet: String,
+    score: f64,
+    share_ppm: u64,
+    usdc: i64,
+}
+
+/// Part de chacun (millionièmes) et montant en nano-dollars ; les arrondis restent dans la cagnotte.
+fn split_pool(scores: &[(String, f64)], pool: i64) -> Vec<Share> {
+    let total: f64 = scores.iter().map(|(_, s)| s).sum();
+    scores
+        .iter()
+        .filter(|(_, s)| *s > 0.0)
+        .map(|(wallet, score)| Share {
+            wallet: wallet.clone(),
+            score: *score,
+            share_ppm: (score / total * 1e6).floor() as u64,
+            usdc: (pool as f64 * score / total).floor() as i64,
+        })
+        .collect()
+}
+
+/// Feuille au format « StandardMerkleTree » d'OpenZeppelin :
+/// keccak256(bytes.concat(keccak256(abi.encode(address, uint256)))).
+fn leaf(wallet: &str, share_ppm: u64) -> [u8; 32] {
+    let address: alloy::primitives::Address = wallet.parse().unwrap_or_default();
+    let mut encoded = [0u8; 64];
+    encoded[12..32].copy_from_slice(address.as_slice());
+    encoded[56..64].copy_from_slice(&share_ppm.to_be_bytes());
+    alloy::primitives::keccak256(alloy::primitives::keccak256(encoded)).0
+}
+
+/// Racine et preuve de chaque part (dans l'ordre de `shares`). Paires triées avant hachage,
+/// comme `MerkleProof.verify` d'OpenZeppelin.
+fn merkle(shares: &[Share]) -> ([u8; 32], Vec<Vec<[u8; 32]>>) {
+    let leaves: Vec<[u8; 32]> = shares
+        .iter()
+        .map(|s| leaf(&s.wallet, s.share_ppm))
+        .collect();
+    if leaves.is_empty() {
+        return ([0; 32], Vec::new());
+    }
+    let mut positions: Vec<usize> = (0..leaves.len()).collect();
+    let mut proofs: Vec<Vec<[u8; 32]>> = vec![Vec::new(); leaves.len()];
+    let mut level = leaves;
+    while level.len() > 1 {
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        for pair in level.chunks(2) {
+            next.push(match pair {
+                [a, b] => {
+                    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                    let mut buf = [0u8; 64];
+                    buf[..32].copy_from_slice(lo);
+                    buf[32..].copy_from_slice(hi);
+                    alloy::primitives::keccak256(buf).0
+                }
+                [a] => *a,
+                _ => unreachable!(),
+            });
+        }
+        for (i, pos) in positions.iter_mut().enumerate() {
+            let sibling = *pos ^ 1;
+            if sibling < level.len() {
+                proofs[i].push(level[sibling]);
+            }
+            *pos /= 2;
+        }
+        level = next;
+    }
+    (level[0], proofs)
 }
 
 fn counter(claim: &serde_json::Value, key: &str) -> i64 {
@@ -724,12 +1111,13 @@ pub async fn run(nodes: Arc<Nodes>, tordir: Arc<crate::tordir::TorDir>) {
             .for_each_concurrent(PROBE_PARALLEL, |(node, url)| {
                 let nodes = nodes.clone();
                 async move {
-                    let (ok, counters) = nodes.probe(&node, &url).await;
-                    nodes.record(&node, ok, counters);
+                    let (ok, counters, ip) = nodes.probe(&node, &url).await;
+                    nodes.record(&node, ok, counters, ip);
                 }
             })
             .await;
         nodes.prune();
+        nodes.close_weeks();
         tokio::time::sleep(PROBE_EVERY).await;
     }
 }
@@ -878,12 +1266,12 @@ mod tests {
             }
         }
         assert!(nodes.bridges().is_empty());
-        nodes.record("N1", true, Some((10, 1000)));
-        nodes.record("N2", true, None);
+        nodes.record("N1", true, Some((10, 1000)), Some("1.1.1.1".into()));
+        nodes.record("N2", true, None, Some("2.2.2.2".into()));
         assert_eq!(nodes.bridges().len(), 2);
-        nodes.record("N1", false, Some((15, 1500)));
+        nodes.record("N1", false, Some((15, 1500)), None);
         // Compteurs repartis de zéro (redémarrage) : 3 nouvelles connexions.
-        nodes.record("N1", true, Some((3, 300)));
+        nodes.record("N1", true, Some((3, 300)), None);
         assert_eq!(nodes.bridges().len(), 2);
         let s = nodes.stats("0xABC");
         let n1 = s.iter().find(|n| n.node == "N1").unwrap();
@@ -896,5 +1284,125 @@ mod tests {
         let summary = nodes.summary();
         assert_eq!(summary["online"], 2);
         assert_eq!(summary["operators"], 1);
+    }
+    #[test]
+    fn weeks_start_on_monday() {
+        // Lundi 30 novembre 2026, 00:00 UTC.
+        let monday = 1_795_996_800;
+        let w = week_of(monday);
+        assert_eq!(week_start(w), monday);
+        assert_eq!(week_of(monday - 1), w - 1);
+        assert_eq!(week_of(monday + 7 * 86_400 - 1), w);
+    }
+
+    fn hour(db: &Connection, node: &str, h: i64, ok: i64, connections: i64) {
+        db.execute(
+            "INSERT INTO node_hours (node, hour, ok, total, connections, bytes) VALUES (?1, ?2, ?3, 6, ?4, 0)",
+            params![node, h, ok, connections],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn one_share_per_ip_and_a_capped_traffic_bonus() {
+        let nodes = Nodes::in_memory();
+        let db = nodes.db.lock().unwrap();
+        for (node, wallet, ip) in [
+            ("A", "0xaaaa", "1.1.1.1"),
+            // Deux nœuds derrière la même adresse : une seule part (le meilleur).
+            ("B1", "0xbbbb", "2.2.2.2"),
+            ("B2", "0xbbbb", "2.2.2.2"),
+            ("C", "0xcccc", "3.3.3.3"),
+        ] {
+            db.execute(
+                "INSERT INTO nodes (node, wallet, url, registered_at, ip) VALUES (?1, ?2, 'wss://x.example.org/tor', 0, ?3)",
+                params![node, wallet, ip],
+            )
+            .unwrap();
+        }
+        hour(&db, "A", 10, 6, 0);
+        hour(&db, "B1", 10, 6, 0);
+        hour(&db, "B2", 10, 5, 0);
+        // Beaucoup de trafic annoncé : bonus plafonné à +25 %.
+        hour(&db, "C", 10, 6, 1_000_000);
+        let scores: std::collections::HashMap<String, f64> =
+            wallet_scores(&db, 0, 100).into_iter().collect();
+        assert_eq!(scores["0xaaaa"], 6.0);
+        assert_eq!(scores["0xbbbb"], 6.0);
+        assert_eq!(scores["0xcccc"], 6.0 * 1.25);
+        // Hors de la fenêtre : rien.
+        assert!(wallet_scores(&db, 11, 100).is_empty());
+    }
+
+    #[test]
+    fn closed_weeks_split_the_pool_with_a_verifiable_merkle_root() {
+        let nodes = Nodes::in_memory();
+        let ledger = crate::billing::Ledger::in_memory();
+        nodes.set_ledger(ledger.clone());
+        let id = crate::billing::account_id("payeur");
+        ledger.credit(&id, 100 * crate::billing::NANO).unwrap();
+        // Une semaine close (il y a deux semaines) : 4 $ de cagnotte ce jour-là.
+        let week = week_of(now()) - 2;
+        let day = (week_start(week) / 86_400 + 1) as u64;
+        let split = crate::billing::Split {
+            revenue: 20 * crate::billing::NANO,
+            chutes: 4 * crate::billing::NANO,
+            mycel: 12 * crate::billing::NANO,
+            miners: 4 * crate::billing::NANO,
+        };
+        ledger.settle(&id, 0, split, day);
+        let w1 = "0x1111111111111111111111111111111111111111";
+        let w2 = "0x2222222222222222222222222222222222222222";
+        {
+            let db = nodes.db.lock().unwrap();
+            for (node, wallet, ip) in [("N1", w1, "1.1.1.1"), ("N2", w2, "2.2.2.2")] {
+                db.execute(
+                    "INSERT INTO nodes (node, wallet, url, registered_at, ip) VALUES (?1, ?2, 'wss://x.example.org/tor', 0, ?3)",
+                    params![node, wallet, ip],
+                )
+                .unwrap();
+            }
+            let h = week_start(week) / 3600 + 30;
+            hour(&db, "N1", h, 6, 0);
+            hour(&db, "N2", h, 3, 0);
+            hour(&db, "N2", h + 1, 3, 0);
+        }
+        nodes.close_weeks();
+        let file = nodes.rewards_week(week).unwrap();
+        assert_eq!(file["pool_usd"], 4.0);
+        let shares = file["shares"].as_array().unwrap();
+        assert_eq!(shares.len(), 2);
+        for s in shares {
+            assert_eq!(s["share_ppm"], 500_000);
+            assert_eq!(s["usdc"], 2.0);
+            // La preuve remonte jusqu'à la racine publiée.
+            let mut h = leaf(s["wallet"].as_str().unwrap(), 500_000);
+            for p in s["proof"].as_array().unwrap() {
+                let p: [u8; 32] = hex::decode(&p.as_str().unwrap()[2..])
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+                let (lo, hi) = if h <= p { (h, p) } else { (p, h) };
+                h = alloy::primitives::keccak256([lo, hi].concat()).0;
+            }
+            assert_eq!(
+                format!("0x{}", hex::encode(h)),
+                file["root"].as_str().unwrap()
+            );
+        }
+        // La semaine sans personne en ligne (la suivante) reporte sa cagnotte : elle est close aussi.
+        assert!(nodes.rewards_week(week + 1).is_some());
+        let mine = nodes.wallet_rewards(w1);
+        assert_eq!(mine["earned_usd"], 2.0);
+        assert_eq!(mine["paid_usd"], 0.0);
+        // Une deuxième clôture ne change rien.
+        nodes.close_weeks();
+        assert_eq!(
+            nodes.rewards_week(week).unwrap()["shares"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
     }
 }

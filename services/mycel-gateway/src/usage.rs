@@ -495,7 +495,7 @@ mod tests {
         let e = ledger.epoch(billing::current_epoch()).unwrap();
         assert_eq!(
             (e.revenue, e.chutes, e.miners),
-            (1_401_000, 700_500, 280_200)
+            (1_401_000, 700_500, 175_125)
         );
     }
 

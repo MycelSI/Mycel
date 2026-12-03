@@ -13,7 +13,7 @@ ni corps de requête.
 - Comptes prépayés, identifiés par `SHA256(jeton)` (le jeton n'est jamais gardé).
   Chaque requête est débitée au prix Chutes × 2 (petits modèles) ou × 1,5 (gros).
   Sans solde, rien n'est envoyé ; si le solde s'épuise, la réponse est coupée.
-- Chaque débit est partagé tout de suite : coût Chutes, puis la marge, dont 40 %
+- Chaque débit est partagé tout de suite : coût Chutes, puis la marge, dont 25 %
   pour la cagnotte des mineurs. Seuls les cumuls par jour sont gardés.
 - La réponse est lue jusqu'au bout même si le client part : Chutes la facture en entier.
 - À la fin de chaque réponse, le solde restant est annoncé en clair (`mycel_balance`),

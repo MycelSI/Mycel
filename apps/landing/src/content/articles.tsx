@@ -426,9 +426,12 @@ export const articles: Article[] = [
         </p>
         <h2>Rewards</h2>
         <p>
-          Node operators are meant to share in the fees of the Mycel token and in part of Mycel’s revenue,
-          based on what their nodes carry. Nothing is distributed yet, and nothing here is an offer: uptime
-          and traffic are recorded from the day each node is registered.
+          25% of Mycel’s margin on every paid answer goes to a miners pool. Every Monday (00:00 UTC) the
+          week’s pool is shared among wallets by score: the checks their nodes passed, one share per IP
+          address, with a bonus of up to 25% for traffic. The weekly split is published with a Merkle root,
+          so anyone can check it. Earnings are paid to each wallet in the Mycel token, bought with that USDC,
+          and the token’s own fees are shared by the same weekly shares. Until the token launches, earnings
+          are kept and shown in the Mining tab; amounts under $5 roll over to the next payment.
         </p>
         <p>
           More on the <Link href="/nodes">nodes page</Link>. The node’s source code is in the Mycel repository.

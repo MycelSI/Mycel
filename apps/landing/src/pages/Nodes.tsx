@@ -46,7 +46,7 @@ const facts: [title: string, text: string][] = [
   ],
   [
     'Rewards',
-    'Node operators are meant to share in token fees and part of Mycel’s revenue, based on what their nodes carry. Nothing is distributed yet; uptime and traffic are recorded from the day a node is registered.',
+    '25% of Mycel’s margin on every paid answer goes to a miners pool. Every Monday the week’s pool is shared by score: checks passed (one share per IP address) with a capped bonus for traffic. Earnings are paid to the operator’s wallet in the Mycel token, bought with that USDC; the token’s own fees are shared by the same weekly shares. Until the token launches, earnings are kept and shown in the Mining tab.',
   ],
 ]
 

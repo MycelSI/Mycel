@@ -30,8 +30,8 @@ pub type AccountId = [u8; 32];
 
 /// Nano-dollars par dollar.
 pub const NANO: i64 = 1_000_000_000;
-/// Part de la marge versée à la cagnotte des mineurs, en points de base (40 %).
-pub const MINER_SHARE_BPS: i64 = 4_000;
+/// Part de la marge versée à la cagnotte des mineurs, en points de base (25 %).
+pub const MINER_SHARE_BPS: i64 = 2_500;
 /// Multiplicateur sur le prix Chutes : ×2 pour les petits modèles, ×1,5 pour les gros.
 pub const SMALL_MODEL_MULTIPLIER: f64 = 2.0;
 pub const LARGE_MODEL_MULTIPLIER: f64 = 1.5;
@@ -1464,6 +1464,19 @@ impl Ledger {
         .unwrap_or_default()
     }
 
+    /// Cagnotte des mineurs accumulée sur les jours `[from, to)` (périodes d'un jour).
+    pub fn miners_pool(&self, from_day: u64, to_day: u64) -> i64 {
+        let Ok(db) = self.db.lock() else {
+            return 0;
+        };
+        db.query_row(
+            "SELECT COALESCE(SUM(miners), 0) FROM epochs WHERE epoch >= ?1 AND epoch < ?2",
+            params![from_day as i64, to_day as i64],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    }
+
     /// Cumuls d'une période donnée.
     #[cfg(test)]
     pub fn epoch(&self, epoch: u64) -> Option<Epoch> {
@@ -1538,13 +1551,13 @@ mod tests {
     }
 
     #[test]
-    fn split_gives_40_percent_of_margin_to_miners() {
+    fn split_gives_25_percent_of_margin_to_miners() {
         let p = Price::from_chutes(0.39, 1.80).unwrap();
         let s = p.split(1_000_000, 0);
         assert_eq!(s.chutes, 390_000_000);
         assert_eq!(s.revenue, 780_000_000);
-        assert_eq!(s.miners, 156_000_000);
-        assert_eq!(s.mycel, 234_000_000);
+        assert_eq!(s.miners, 97_500_000);
+        assert_eq!(s.mycel, 292_500_000);
         assert_eq!(s.revenue, s.chutes + s.mycel + s.miners);
         // Petits montants : la somme tombe toujours juste.
         let s = p.split(7, 3);
