@@ -53,9 +53,13 @@ function errorMessage(e: unknown): string {
 let webtorReady: Promise<typeof import('../tor/webtor_wasm.js')> | null = null
 function loadWebtor() {
   webtorReady ??= (async () => {
+    const { withRetries } = await import('./core')
     const tor = await import('../tor/webtor_wasm.js')
     const wasm = await import('../tor/webtor_wasm_bg.wasm?url')
-    await tor.default({ module_or_path: wasm.default })
+    await withRetries(
+      () => tor.default({ module_or_path: wasm.default }),
+      (a, n) => setNetState('connecting', '', `The download was interrupted — retrying (${a}/${n})…`),
+    )
     // Gestionnaire de panique, journaux limités aux avertissements, aléa vérifié.
     tor.init()
     tor.setConsensusUrl(`${location.origin}/mycel/tor`)
@@ -109,7 +113,9 @@ export function torTransport() {
       try {
         // Le cœur d'abord : compiler les deux WebAssembly (3,6 et 5,4 Mo) en même temps fait
         // tomber la page sur une machine qui manque de mémoire.
-        await (await import('./core')).core()
+        const { core, onCoreDownloadRetry } = await import('./core')
+        onCoreDownloadRetry((a, n) => setNetState('connecting', '', `The download was interrupted — retrying (${a}/${n})…`))
+        await core()
         const tor = await loadWebtor()
         await waitForDirectory()
         const connect = async (options: unknown, timeout: number) => {

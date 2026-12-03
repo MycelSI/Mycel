@@ -12,10 +12,32 @@ export const ONION_URL: string = 'http://zdjlskqf2jnzysmgl7up5epwsuomd7tfmneabri
 /** Empreinte publiée des clés des crédits anonymes (README du dépôt). */
 export const CREDIT_KEYS_FINGERPRINT = '8f2b1eb3c205c6f566c0ef136fd7e3fcd04bb9c885dd438b34f51e9c62b5632d'
 
+/** Télécharge et compile un WebAssembly ; si la connexion coupe en route (VPN, réseau mobile),
+ *  nouvel essai après une courte pause. `onRetry` reçoit le numéro de l'essai suivant. */
+export async function withRetries<T>(load: () => Promise<T>, onRetry?: (attempt: number, of: number) => void, tries = 4): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await load()
+    } catch (e) {
+      if (attempt >= tries) throw e
+      onRetry?.(attempt + 1, tries)
+      await new Promise((r) => setTimeout(r, 1500 * attempt))
+    }
+  }
+}
+
 let ready: Promise<typeof mycel> | null = null
+let onCoreRetry: ((attempt: number, of: number) => void) | undefined
+
+/** Message à afficher pendant les nouveaux essais (écran de connexion). */
+export function onCoreDownloadRetry(f: (attempt: number, of: number) => void) {
+  onCoreRetry = f
+}
 
 export function core(): Promise<typeof mycel> {
-  ready ??= init({ module_or_path: wasmUrl }).then(() => mycel)
+  ready ??= withRetries(() => init({ module_or_path: wasmUrl }), (a, n) => onCoreRetry?.(a, n)).then(() => mycel)
+  // Un échec n'est pas gardé : le prochain appel (bouton « Retry ») télécharge de nouveau.
+  ready.catch(() => (ready = null))
   return ready
 }
 
