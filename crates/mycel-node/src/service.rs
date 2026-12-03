@@ -160,28 +160,11 @@ pub fn install(cfg: &Config) -> Result<(), String> {
         let _ = run("launchctl", &["unload", &p]);
         run("launchctl", &["load", &p])?;
     }
+    // Windows : le pare-feu n'est pas touché ici (Windows demande lui-même « Autoriser l'accès »
+    // au premier démarrage) ; un programme qui modifie le pare-feu ou les tâches planifiées passe
+    // pour suspect auprès des antivirus.
     #[cfg(windows)]
-    {
-        // Ancienne installation par tâche planifiée : retirée si elle existe.
-        let _ = run("schtasks", &["/Delete", "/F", "/TN", "MycelNode"]);
-        // Pare-feu Windows : la règle demande les droits d'administrateur ; sinon Windows le
-        // demandera lui-même au premier démarrage (« Autoriser l'accès »).
-        let rule = format!("program={bin_s}");
-        let _ = run(
-            "netsh",
-            &[
-                "advfirewall",
-                "firewall",
-                "add",
-                "rule",
-                "name=Mycel node",
-                "dir=in",
-                "action=allow",
-                &rule,
-                "enable=yes",
-            ],
-        );
-    }
+    let _ = &bin_s;
     set_autostart(cfg.autostart)?;
     start_now()
 }
@@ -362,17 +345,6 @@ pub fn uninstall(cfg: &mut Config) -> Result<(), String> {
     #[cfg(windows)]
     {
         let _ = run("reg", &["delete", RUN_KEY, "/v", RUN_VALUE, "/f"]);
-        let _ = run("schtasks", &["/Delete", "/F", "/TN", "MycelNode"]);
-        let _ = run(
-            "netsh",
-            &[
-                "advfirewall",
-                "firewall",
-                "delete",
-                "rule",
-                "name=Mycel node",
-            ],
-        );
     }
     // Réglages, certificat, état. Sous Windows, le programme en cours ne peut pas s'effacer
     // lui-même : il reste dans le dossier jusqu'au prochain nettoyage.
