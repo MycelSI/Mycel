@@ -7,7 +7,7 @@ import { Link, useTitle } from '../router'
 const steps: [title: string, text: string][] = [
   [
     'Download and open',
-    'One program for Windows, macOS or Linux. Opened for the first time, it asks for your wallet address — nothing else, no account, no email.',
+    'One program for Windows, macOS or Linux. Opened, it shows a control panel in your browser: connect your wallet — no account, no email — and start the node.',
   ],
   [
     'It sets itself up',

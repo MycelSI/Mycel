@@ -27,6 +27,9 @@ pub struct Config {
     /// Faux après « mycel-node stop » : le nœud ne repart pas tant qu'on ne le relance pas.
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// Démarrage automatique avec le système.
+    #[serde(default = "yes")]
+    pub autostart: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -133,6 +136,7 @@ impl Config {
                     public_url,
                 }),
                 enabled: true,
+                autostart: true,
             });
         }
         let text = std::fs::read_to_string(dir().join("config.json")).ok()?;

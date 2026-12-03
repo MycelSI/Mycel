@@ -1,11 +1,16 @@
 //! Démarrage avec le système, et arrêt seulement à la demande de l'opérateur.
 //!
 //! - Linux : service systemd (système avec sudo, sinon service de l'utilisateur) ;
-//! - macOS : LaunchAgent (au démarrage de la session) ;
+//! - macOS : LaunchAgent (à l'ouverture de la session) ;
 //! - Windows : tâche planifiée à l'ouverture de session, sans fenêtre.
 //!
-//! Le gestionnaire relance le nœud s'il plante. `stop` le désactive : il ne repart plus, même
-//! après un redémarrage, tant que l'opérateur ne lance pas `start`.
+//! Trois réglages séparés :
+//! - **démarrer / arrêter** maintenant. Arrêté, le nœud referme le port de la box et ne repart
+//!   pas, même après un redémarrage, tant que l'opérateur ne le relance pas (`enabled`) ;
+//! - **démarrage automatique** avec le système (`autostart`) ;
+//! - **désinstaller**.
+//!
+//! Le gestionnaire du système relance le nœud s'il plante.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -20,8 +25,21 @@ const LABEL: &str = "xyz.mycels.node";
 #[cfg(windows)]
 const TASK: &str = "MycelNode";
 
+/// Windows : aucun processus lancé d'ici n'ouvre de fenêtre de console.
+fn command(cmd: &str) -> Command {
+    #[allow(unused_mut)]
+    let mut c = Command::new(cmd);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
+    c
+}
+
 fn run(cmd: &str, args: &[&str]) -> Result<String, String> {
-    let out = Command::new(cmd)
+    let out = command(cmd)
         .args(args)
         .output()
         .map_err(|e| format!("{cmd} : {e}"))?;
@@ -34,6 +52,18 @@ fn run(cmd: &str, args: &[&str]) -> Result<String, String> {
             String::from_utf8_lossy(&out.stderr).trim()
         ))
     }
+}
+
+/// Ouvre une adresse dans le navigateur par défaut.
+pub fn open_browser(url: &str) {
+    #[cfg(windows)]
+    let _ = command("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let _ = command("open").arg(url).spawn();
+    #[cfg(target_os = "linux")]
+    let _ = command("xdg-open").arg(url).spawn();
 }
 
 /// Linux lancé en root (sudo) : service système, réglages dans /var/lib/mycel-node.
@@ -66,7 +96,7 @@ fn place_binary() -> Result<PathBuf, String> {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         // Un binaire en cours d'exécution ne peut pas être remplacé sous Windows : on l'arrête.
-        let _ = stop_service();
+        stop_now();
         std::fs::copy(&current, &target).map_err(|e| format!("copie du programme : {e}"))?;
         #[cfg(unix)]
         {
@@ -77,8 +107,15 @@ fn place_binary() -> Result<PathBuf, String> {
     Ok(target)
 }
 
-/// Installe le service et le démarre.
-pub fn install() -> Result<(), String> {
+#[cfg(target_os = "macos")]
+fn plist_path() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_default();
+    PathBuf::from(home).join(format!("Library/LaunchAgents/{LABEL}.plist"))
+}
+
+/// Enregistre le service auprès du système (démarrage automatique selon `cfg.autostart`),
+/// puis démarre le nœud.
+pub fn install(cfg: &Config) -> Result<(), String> {
     let bin = place_binary()?;
     let bin_s = bin.to_string_lossy().to_string();
     #[cfg(target_os = "linux")]
@@ -95,7 +132,6 @@ pub fn install() -> Result<(), String> {
             std::fs::write("/etc/systemd/system/mycel-node.service", unit)
                 .map_err(|e| format!("service systemd : {e}"))?;
             run("systemctl", &["daemon-reload"])?;
-            run("systemctl", &["enable", "--now", NAME])?;
         } else {
             let home = std::env::var("HOME").unwrap_or_default();
             let unit_dir = PathBuf::from(&home).join(".config/systemd/user");
@@ -106,48 +142,29 @@ pub fn install() -> Result<(), String> {
             );
             std::fs::write(unit_dir.join("mycel-node.service"), unit).map_err(|e| e.to_string())?;
             run("systemctl", &["--user", "daemon-reload"])?;
-            run("systemctl", &["--user", "enable", "--now", NAME])?;
-            // Pour démarrer avec la machine, même sans session ouverte.
+            // Pour démarrer avec la machine, même sans session ouverte (peut demander sudo).
             let user = std::env::var("USER").unwrap_or_default();
-            if run("loginctl", &["enable-linger", &user]).is_err() {
-                eprintln!(
-                    "Note : le nœud démarrera à l'ouverture de votre session. Pour qu'il démarre avec la machine : sudo loginctl enable-linger {user}"
-                );
-            }
+            let _ = run("loginctl", &["enable-linger", &user]);
         }
     }
     #[cfg(target_os = "macos")]
     {
-        let home = std::env::var("HOME").unwrap_or_default();
-        let plist = PathBuf::from(&home).join(format!("Library/LaunchAgents/{LABEL}.plist"));
+        let plist = plist_path();
         let _ = std::fs::create_dir_all(plist.parent().unwrap_or(&plist));
-        let body = format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>Label</key><string>{LABEL}</string>
-<key>ProgramArguments</key><array><string>{bin_s}</string><string>run</string></array>
-<key>RunAtLoad</key><true/>
-<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
-</dict></plist>
-"#
-        );
-        std::fs::write(&plist, body).map_err(|e| e.to_string())?;
+        write_plist(&bin_s, cfg.autostart)?;
         let p = plist.to_string_lossy().to_string();
         let _ = run("launchctl", &["unload", &p]);
-        run("launchctl", &["load", "-w", &p])?;
+        run("launchctl", &["load", &p])?;
     }
     #[cfg(windows)]
     {
-        // conhost --headless : pas de fenêtre de console pour le nœud.
-        let action = format!("conhost.exe --headless \"{bin_s}\" run");
+        let action = format!("\"{bin_s}\" run");
         run(
             "schtasks",
             &[
                 "/Create", "/F", "/SC", "ONLOGON", "/RL", "LIMITED", "/TN", TASK, "/TR", &action,
             ],
         )?;
-        run("schtasks", &["/Run", "/TN", TASK])?;
         // Pare-feu Windows : la règle demande les droits d'administrateur ; sinon Windows le
         // demandera lui-même au premier démarrage (« Autoriser l'accès »).
         let rule = format!("program={bin_s}");
@@ -166,30 +183,81 @@ pub fn install() -> Result<(), String> {
             ],
         );
     }
-    let _ = bin_s;
-    Ok(())
+    set_autostart(cfg.autostart)?;
+    start_now()
 }
 
-/// Arrête le service et le désactive (il ne repart plus au démarrage).
-fn stop_service() -> Result<(), String> {
+#[cfg(target_os = "macos")]
+fn write_plist(bin: &str, at_login: bool) -> Result<(), String> {
+    let run_at_load = if at_login { "<true/>" } else { "<false/>" };
+    let body = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>{LABEL}</string>
+<key>ProgramArguments</key><array><string>{bin}</string><string>run</string></array>
+<key>RunAtLoad</key>{run_at_load}
+<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+</dict></plist>
+"#
+    );
+    std::fs::write(plist_path(), body).map_err(|e| e.to_string())
+}
+
+/// Démarrage automatique avec le système : oui ou non (sans démarrer ni arrêter maintenant).
+pub fn set_autostart(on: bool) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
+        let verb = if on { "enable" } else { "disable" };
         if is_root() {
-            run("systemctl", &["disable", "--now", NAME]).map(|_| ())
+            run("systemctl", &[verb, NAME]).map(|_| ())
         } else {
-            run("systemctl", &["--user", "disable", "--now", NAME]).map(|_| ())
+            run("systemctl", &["--user", verb, NAME]).map(|_| ())
         }
     }
     #[cfg(target_os = "macos")]
     {
-        let home = std::env::var("HOME").unwrap_or_default();
-        let plist = PathBuf::from(&home).join(format!("Library/LaunchAgents/{LABEL}.plist"));
-        run("launchctl", &["unload", "-w", &plist.to_string_lossy()]).map(|_| ())
+        write_plist(&installed_binary().to_string_lossy(), on)
     }
     #[cfg(windows)]
     {
-        let _ = run("schtasks", &["/End", "/TN", TASK]);
-        run("schtasks", &["/Change", "/TN", TASK, "/DISABLE"]).map(|_| ())
+        let flag = if on { "/ENABLE" } else { "/DISABLE" };
+        run("schtasks", &["/Change", "/TN", TASK, flag]).map(|_| ())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = on;
+        Err("système non pris en charge".into())
+    }
+}
+
+/// Lance le nœud maintenant, en arrière-plan.
+fn start_now() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        if is_root() {
+            run("systemctl", &["start", NAME]).map(|_| ())
+        } else {
+            run("systemctl", &["--user", "start", NAME]).map(|_| ())
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        run("launchctl", &["start", LABEL]).map(|_| ())
+    }
+    #[cfg(windows)]
+    {
+        // Lancé directement (une tâche désactivée ne peut pas être lancée à la main).
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new(installed_binary())
+            .arg("run")
+            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("démarrage : {e}"))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
@@ -197,10 +265,15 @@ fn stop_service() -> Result<(), String> {
     }
 }
 
-/// Demande au nœud de s'arrêter proprement (il referme le port de la box), puis arrête le service.
-pub fn stop(cfg: &mut Config) -> Result<(), String> {
-    cfg.enabled = false;
-    cfg.save().map_err(|e| e.to_string())?;
+/// Demande au nœud en marche de s'arrêter proprement (il referme le port de la box), puis
+/// l'arrête de force s'il ne l'a pas fait.
+fn stop_now() {
+    let Some(status) = crate::view::read_status() else {
+        return;
+    };
+    if status.state == "stopped" {
+        return;
+    }
     let _ = std::fs::write(dir().join("stop"), b"");
     // Le nœud regarde toutes les 2 s : on lui laisse le temps de refermer le port.
     for _ in 0..20 {
@@ -210,14 +283,46 @@ pub fn stop(cfg: &mut Config) -> Result<(), String> {
         }
     }
     let _ = std::fs::remove_file(dir().join("stop"));
-    stop_service()
+    #[cfg(target_os = "linux")]
+    {
+        if is_root() {
+            let _ = run("systemctl", &["stop", NAME]);
+        } else {
+            let _ = run("systemctl", &["--user", "stop", NAME]);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = run("launchctl", &["stop", LABEL]);
+    }
+    #[cfg(windows)]
+    {
+        if status.pid != 0 && status.pid != std::process::id() {
+            let pid = status.pid.to_string();
+            let _ = run("taskkill", &["/F", "/PID", &pid]);
+        }
+    }
+}
+
+/// Arrête le nœud ; il ne repart plus, même après un redémarrage, tant qu'on ne le relance pas.
+pub fn stop(cfg: &mut Config) -> Result<(), String> {
+    cfg.enabled = false;
+    cfg.save().map_err(|e| e.to_string())?;
+    stop_now();
+    Ok(())
 }
 
 pub fn start(cfg: &mut Config) -> Result<(), String> {
     cfg.enabled = true;
     cfg.save().map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(dir().join("stop"));
-    install()
+    install(cfg)
+}
+
+pub fn autostart(cfg: &mut Config, on: bool) -> Result<(), String> {
+    set_autostart(on)?;
+    cfg.autostart = on;
+    cfg.save().map_err(|e| e.to_string())
 }
 
 pub fn uninstall(cfg: &mut Config) -> Result<(), String> {
@@ -225,9 +330,11 @@ pub fn uninstall(cfg: &mut Config) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         if is_root() {
+            let _ = run("systemctl", &["disable", NAME]);
             let _ = std::fs::remove_file("/etc/systemd/system/mycel-node.service");
             let _ = run("systemctl", &["daemon-reload"]);
         } else {
+            let _ = run("systemctl", &["--user", "disable", NAME]);
             let home = std::env::var("HOME").unwrap_or_default();
             let _ = std::fs::remove_file(
                 PathBuf::from(home).join(".config/systemd/user/mycel-node.service"),
@@ -237,10 +344,9 @@ pub fn uninstall(cfg: &mut Config) -> Result<(), String> {
     }
     #[cfg(target_os = "macos")]
     {
-        let home = std::env::var("HOME").unwrap_or_default();
-        let _ = std::fs::remove_file(
-            PathBuf::from(home).join(format!("Library/LaunchAgents/{LABEL}.plist")),
-        );
+        let p = plist_path();
+        let _ = run("launchctl", &["unload", &p.to_string_lossy()]);
+        let _ = std::fs::remove_file(p);
     }
     #[cfg(windows)]
     {
@@ -256,6 +362,15 @@ pub fn uninstall(cfg: &mut Config) -> Result<(), String> {
             ],
         );
     }
-    let _ = std::fs::remove_dir_all(dir());
+    // Réglages, certificat, état. Sous Windows, le programme en cours ne peut pas s'effacer
+    // lui-même : il reste dans le dossier jusqu'au prochain nettoyage.
+    for entry in std::fs::read_dir(dir()).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let _ = if path.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+    }
     Ok(())
 }

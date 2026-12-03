@@ -1,0 +1,293 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mycel Node</title>
+<link rel="icon" href="/logo.png">
+<style>
+  :root {
+    --night: #05080c; --deep: #0b1118; --rule: #1b2530; --slate: #2a3644;
+    --ink: #e8eef4; --mute: #9aa8b6; --faint: #5f6d7b; --mint: #5ef2b3; --warn: #f5c26b; --bad: #ff8f8f;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--night); color: var(--ink);
+    font: 15px/1.55 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  .wrap { max-width: 760px; margin: 0 auto; padding: 36px 22px 60px; }
+  header { display: flex; align-items: center; gap: 12px; }
+  header img { width: 34px; height: 34px; }
+  header h1 { font-size: 20px; font-weight: 500; margin: 0; letter-spacing: -0.01em; }
+  .pill { margin-left: auto; font: 12px ui-monospace, Menlo, Consolas, monospace; padding: 5px 11px; border-radius: 999px; border: 1px solid var(--rule); color: var(--mute); }
+  .pill.on { color: var(--mint); border-color: rgba(94,242,179,.35); }
+  .pill.off { color: var(--bad); border-color: rgba(255,143,143,.35); }
+  .card { margin-top: 18px; border: 1px solid var(--rule); border-radius: 14px; background: var(--deep); padding: 20px; }
+  .label { font-size: 11px; letter-spacing: .14em; text-transform: uppercase; color: var(--faint); }
+  h2 { font-size: 17px; font-weight: 500; margin: 6px 0 4px; }
+  p { margin: 6px 0; color: var(--mute); }
+  .mono { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 13px; word-break: break-all; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 14px; }
+  button { font: inherit; font-size: 14px; border-radius: 999px; padding: 9px 18px; cursor: pointer; border: 1px solid var(--slate); background: transparent; color: var(--ink); }
+  button.primary { background: var(--ink); color: var(--night); border-color: var(--ink); font-weight: 500; }
+  button.primary:hover { background: var(--mint); border-color: var(--mint); }
+  button:hover { border-color: var(--mint); }
+  button:disabled { opacity: .5; cursor: default; }
+  button.link { border: 0; padding: 0; color: var(--faint); font-size: 13px; }
+  button.link:hover { color: var(--bad); }
+  input[type=text] { width: 100%; font: 13px ui-monospace, Menlo, Consolas, monospace; color: var(--ink); background: var(--night); border: 1px solid var(--rule); border-radius: 10px; padding: 10px 12px; outline: none; }
+  input[type=text]:focus { border-color: var(--mint); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-top: 12px; }
+  .stat { border: 1px solid var(--rule); border-radius: 10px; padding: 12px; }
+  .stat b { display: block; font: 18px ui-monospace, Menlo, Consolas, monospace; font-weight: 400; margin-top: 4px; }
+  .checks { margin-top: 10px; }
+  .check { display: grid; grid-template-columns: 22px 150px 1fr; gap: 6px; padding: 8px 0; border-top: 1px solid var(--rule); font-size: 14px; }
+  .check:first-child { border-top: 0; }
+  .ok { color: var(--mint); } .warn { color: var(--warn); } .bad { color: var(--bad); }
+  .toggle { display: inline-flex; align-items: center; gap: 10px; cursor: pointer; color: var(--mute); font-size: 14px; user-select: none; }
+  .toggle input { width: 18px; height: 18px; accent-color: var(--mint); }
+  .msg { margin-top: 12px; font-size: 14px; }
+  a { color: var(--ink); }
+  footer { margin-top: 26px; color: var(--faint); font-size: 13px; text-align: center; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <img src="/logo.png" alt="">
+    <h1>Mycel Node</h1>
+    <span id="pill" class="pill">…</span>
+  </header>
+  <div id="main"><div class="card"><p>Loading…</p></div></div>
+  <footer>Closing this page does not stop your node.</footer>
+</div>
+<script>
+'use strict'
+const key = location.hash.slice(1)
+let state = null
+let busy = ''
+let message = { text: '', kind: '' }
+let setupDrawn = false
+
+const $ = (id) => document.getElementById(id)
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
+const pct = (v) => (v === null || v === undefined ? '—' : (v * 100).toFixed(1) + '%')
+const money = (v) => (v === null || v === undefined ? '—' : v === 0 ? '$0' : v >= 1 ? '$' + v.toFixed(2) : '$' + v.toFixed(4))
+const bytes = (n) => (n >= 1e9 ? (n / 1e9).toFixed(2) + ' GB' : n >= 1e6 ? (n / 1e6).toFixed(1) + ' MB' : Math.round(n / 1e3) + ' KB')
+const since = (t) => {
+  const s = Math.max(0, Math.floor(Date.now() / 1000 - t)), d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60)
+  return d ? `${d} d ${h} h` : h ? `${h} h ${m} min` : `${m} min`
+}
+
+async function api(path, body) {
+  const r = await fetch('/api/' + path, {
+    method: body === undefined ? 'GET' : 'POST',
+    headers: { 'x-mycel-key': key, 'content-type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  })
+  const j = await r.json().catch(() => ({}))
+  if (!r.ok) throw new Error(j.error || 'error ' + r.status)
+  return j
+}
+
+// Wallets of this browser (EIP-6963, else the injected one).
+async function findWallet() {
+  const found = []
+  const on = (e) => found.push(e.detail)
+  window.addEventListener('eip6963:announceProvider', on)
+  window.dispatchEvent(new Event('eip6963:requestProvider'))
+  await new Promise((r) => setTimeout(r, 400))
+  window.removeEventListener('eip6963:announceProvider', on)
+  const p = found[0]?.provider || window.ethereum
+  if (!p) throw new Error('No wallet found in this browser. Open this page in the browser where your wallet extension (MetaMask, Rabby…) is installed, or paste your address.')
+  return p
+}
+function walletError(e) {
+  const m = e?.message || String(e)
+  return /reject|denied|cancel/i.test(m) ? 'Cancelled in your wallet.' : m
+}
+const toHex = (s) => '0x' + Array.from(new TextEncoder().encode(s), (b) => b.toString(16).padStart(2, '0')).join('')
+
+function say(text, kind = '') { message = { text, kind }; render() }
+
+async function act(name, fn) {
+  if (busy) return
+  busy = name; message = { text: '', kind: '' }; render()
+  try { await fn() } catch (e) { message = { text: walletError(e), kind: 'bad' } }
+  busy = ''
+  await refresh()
+}
+
+function setupView() {
+  return `<div class="card">
+    <span class="label">Set up</span>
+    <h2>Turn this computer into a door into Tor for Mycel users</h2>
+    <p>Your node relays encrypted bytes only: it never sees a message and never runs the AI. It opens port 443 on your router by itself and gets its own HTTPS certificate.</p>
+    <p style="margin-top:14px">Wallet that receives your node's earnings</p>
+    <div class="row" style="margin-top:6px">
+      <input id="wallet" type="text" placeholder="0x… wallet address" spellcheck="false" style="flex:1;min-width:240px">
+      <button id="connect">Connect my wallet</button>
+    </div>
+    <div class="row">
+      <label class="toggle"><input id="auto" type="checkbox" checked> Start with my computer</label>
+    </div>
+    <div class="row">
+      <button class="primary" id="go">Start my node</button>
+    </div>
+    <div id="setupmsg" class="msg"></div>
+  </div>`
+}
+
+function bindSetup() {
+  $('connect').onclick = async () => {
+    try {
+      const p = await findWallet()
+      const accounts = await p.request({ method: 'eth_requestAccounts' })
+      if (accounts?.[0]) $('wallet').value = accounts[0]
+    } catch (e) { $('setupmsg').innerHTML = `<span class="bad">${esc(walletError(e))}</span>` }
+  }
+  $('go').onclick = async () => {
+    const wallet = $('wallet').value.trim()
+    if (!/^0x[0-9a-fA-F]{40}$/.test(wallet)) { $('setupmsg').innerHTML = '<span class="bad">Enter a wallet address: 0x followed by 40 characters.</span>'; return }
+    $('go').disabled = true
+    $('setupmsg').innerHTML = '<span class="warn">Installing and starting your node…</span>'
+    try {
+      await api('setup', { wallet, autostart: $('auto').checked })
+      setupDrawn = false
+      await refresh()
+    } catch (e) {
+      $('setupmsg').innerHTML = `<span class="bad">${esc(walletError(e))}</span>`
+      $('go').disabled = false
+    }
+  }
+}
+
+function checkRow(icon, cls, title, text) {
+  return `<div class="check"><span class="${cls}">${icon}</span><span>${esc(title)}</span><span class="${cls === 'ok' ? '' : cls}" style="color:${cls === 'ok' ? 'var(--mute)' : ''}">${esc(text)}</span></div>`
+}
+
+function nodeView(s) {
+  const st = s.status || {}
+  const running = s.running
+  const err = (st.state || '').startsWith('error') ? st.state.slice(7) : ''
+  const rw = s.rewards || null
+  const seen = s.seen || null
+  const portText = {
+    proxy: 'behind the HTTPS proxy',
+    upnp: 'port 443 opened on your router automatically (UPnP), renewed every 20 minutes',
+    cgnat: 'your connection has no public address of its own (CGNAT): nobody can reach the node',
+    manual: 'your router did not open port 443 automatically. Open it to this computer in your router settings (or turn UPnP on).',
+    closed: 'closed',
+  }[st.port_code] || '—'
+  const certText = {
+    proxy: 'handled by the proxy',
+    pending: 'requesting it from Let\'s Encrypt…',
+    ready: 'ready',
+    error: 'failed — is port 443 reachable from the Internet?',
+  }[st.cert_code] || '—'
+  const certOk = st.cert_code === 'ready' || st.cert_code === 'proxy'
+  const checks = [
+    checkRow(running ? '●' : '○', running ? 'ok' : 'bad', 'Node', running ? 'running' : err ? 'stopped: ' + err : s.enabled ? 'starting…' : 'stopped'),
+    checkRow(st.port_ok ? '✓' : '!', st.port_ok ? 'ok' : 'warn', 'Router / port', portText + (st.port_code === 'manual' && st.port_detail ? ' — ' + st.port_detail : '')),
+    checkRow(certOk ? '✓' : st.cert_code === 'error' ? '!' : '…', certOk ? 'ok' : st.cert_code === 'error' ? 'bad' : 'warn', 'HTTPS certificate', certText),
+    checkRow(st.guards > 0 ? '✓' : '…', st.guards > 0 ? 'ok' : 'warn', 'Tor network', st.guards > 0 ? `${st.guards} guard relays known` : 'loading the network map…'),
+    checkRow(seen?.online ? '✓' : s.registered ? '!' : '…', seen?.online ? 'ok' : 'warn', 'Seen by Mycel', !s.reached_mycel ? 'Mycel could not be reached' : !s.registered ? 'not linked to your wallet yet' : seen.online ? 'online' : 'offline — Mycel cannot reach your node'),
+  ].join('')
+
+  const register = !s.registered ? `<div class="card">
+      <span class="label">Link to your wallet</span>
+      <h2>Register this node</h2>
+      <p>Your wallet signs a short message — no transaction, no fee. Mycel then connects to your node to check that it works, and starts counting its uptime.</p>
+      <p class="mono" style="color:var(--faint)">${esc(s.wallet)}</p>
+      <div class="row"><button class="primary" id="register" ${busy || !s.url ? 'disabled' : ''}>${busy === 'register' ? 'Checking your node…' : 'Sign with my wallet'}</button></div>
+    </div>` : ''
+
+  const revenue = s.registered && rw ? `<div class="card">
+      <span class="label">Revenue</span>
+      <div class="grid">
+        <div class="stat"><span class="label">This week (estimate)</span><b>${money(rw.current?.estimate_usd)}</b></div>
+        <div class="stat"><span class="label">Your share</span><b>${pct(rw.current?.share)}</b></div>
+        <div class="stat"><span class="label">Earned</span><b>${money(rw.earned_usd)}</b></div>
+        <div class="stat"><span class="label">Paid in token</span><b>${money(rw.paid_usd)}</b></div>
+      </div>
+      <div class="grid">
+        <div class="stat"><span class="label">Uptime 24 h</span><b>${pct(seen?.uptime_24h)}</b></div>
+        <div class="stat"><span class="label">Uptime 7 days</span><b>${pct(seen?.uptime_7d)}</b></div>
+        <div class="stat"><span class="label">Connections 24 h</span><b>${seen?.connections_24h ?? '—'}</b></div>
+      </div>
+      <p style="margin-top:12px">Earnings are paid to your wallet in the Mycel token every week, once the token is live.</p>
+      <div class="row"><a href="${esc(s.mining)}" target="_blank" rel="noopener"><button>Open the Mining dashboard</button></a></div>
+    </div>` : ''
+
+  return `<div class="card">
+      <span class="label">Your node</span>
+      <p class="mono" style="color:var(--ink);margin-top:8px">${esc(s.url || '—')}</p>
+      <p class="mono">wallet ${esc(s.wallet)}</p>
+      <div class="row">
+        ${running || s.enabled
+          ? `<button id="stop" ${busy ? 'disabled' : ''}>${busy === 'stop' ? 'Stopping…' : 'Stop the node'}</button>`
+          : `<button class="primary" id="start" ${busy ? 'disabled' : ''}>${busy === 'start' ? 'Starting…' : 'Start the node'}</button>`}
+        <label class="toggle"><input id="autostart" type="checkbox" ${s.autostart ? 'checked' : ''} ${busy ? 'disabled' : ''}> Start with my computer</label>
+      </div>
+      <div class="checks" style="margin-top:16px">${checks}</div>
+      ${running ? `<div class="grid">
+        <div class="stat"><span class="label">Connections now</span><b>${st.active ?? 0}</b></div>
+        <div class="stat"><span class="label">Since start</span><b>${st.total ?? 0}</b></div>
+        <div class="stat"><span class="label">Relayed</span><b>${bytes(st.bytes || 0)}</b></div>
+        <div class="stat"><span class="label">Running for</span><b>${since(st.started_at || Date.now() / 1000)}</b></div>
+      </div>` : ''}
+      ${st.cgnat ? '<p class="msg warn">Your internet connection shares its public address with other customers (CGNAT): nobody can reach your node from the Internet. Ask your provider for a public IP address, or run the node on another connection.</p>' : ''}
+      ${message.text ? `<p class="msg ${message.kind}">${esc(message.text)}</p>` : ''}
+    </div>
+    ${register}
+    ${revenue}
+    <div class="row" style="justify-content:flex-end"><button class="link" id="uninstall">Uninstall the node</button></div>`
+}
+
+function bindNode(s) {
+  if ($('stop')) $('stop').onclick = () => act('stop', () => api('stop', {}))
+  if ($('start')) $('start').onclick = () => act('start', () => api('start', {}))
+  if ($('autostart')) $('autostart').onchange = (e) => act('autostart', () => api('autostart', { on: e.target.checked }))
+  if ($('uninstall')) $('uninstall').onclick = () => {
+    if (!confirm('Remove the node from this computer? It stops, closes the router port and forgets its settings.')) return
+    act('uninstall', async () => { await api('uninstall', {}); setupDrawn = false })
+  }
+  if ($('register')) $('register').onclick = () => act('register', async () => {
+    const p = await findWallet()
+    const accounts = await p.request({ method: 'eth_requestAccounts' })
+    const account = (accounts || []).find((a) => a.toLowerCase() === s.wallet)
+    if (!account) throw new Error(`Switch your wallet to ${s.wallet}: this node was set up for that address.`)
+    const issued = Math.floor(Date.now() / 1000)
+    const text = `Mycel node registration\nurl: ${s.url}\nnode: ${s.node}\nwallet: ${s.wallet}\nissued: ${issued}`
+    const signature = await p.request({ method: 'personal_sign', params: [toHex(text), account] })
+    await api('register', { issued, signature })
+    message = { text: '✓ Registered. Mycel reached your node: it is now offered to people entering Tor.', kind: 'ok' }
+  })
+}
+
+function render() {
+  const s = state
+  const pill = $('pill')
+  if (!s) return
+  if (!s.installed) {
+    pill.textContent = 'not installed'; pill.className = 'pill'
+    if (!setupDrawn) { $('main').innerHTML = setupView(); bindSetup(); setupDrawn = true }
+    return
+  }
+  pill.textContent = s.running ? '● running' : '○ stopped'
+  pill.className = 'pill ' + (s.running ? 'on' : 'off')
+  $('main').innerHTML = nodeView(s)
+  bindNode(s)
+}
+
+async function refresh() {
+  try { state = await api('state'); render() }
+  catch (e) { $('main').innerHTML = `<div class="card"><p class="bad">${esc(e.message)}</p><p>Open the node program again to get a new page.</p></div>` }
+}
+
+refresh()
+setInterval(() => { if (!busy && !(state && !state.installed)) refresh() }, 4000)
+setInterval(() => api('ping', {}).catch(() => {}), 15000)
+</script>
+</body>
+</html>

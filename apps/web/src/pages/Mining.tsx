@@ -398,9 +398,10 @@ export default function Mining() {
         <h2 className="mt-12 text-lg font-medium">Run a node</h2>
         <div className="card mt-4 p-5 text-[14px] leading-relaxed text-mute">
           <p>
-            Download the program for your computer and open it: it asks for your wallet address, starts the node, and starts
-            it again every time the computer restarts. It opens port 443 on your router by itself (UPnP) and gets its own
-            HTTPS certificate.
+            Download the program for your computer and open it: a control panel opens in your browser. Connect your wallet,
+            start the node, link it to your wallet with a signature, and choose whether it starts with your computer. The
+            node opens port 443 on your router by itself (UPnP) and gets its own HTTPS certificate. Open the program again
+            any time to see its status, stop it or start it.
           </p>
           <div className="mt-4 grid gap-2 sm:grid-cols-2">
             {downloads.map(([os, file, ready]) =>
@@ -421,10 +422,13 @@ export default function Mining() {
           <code className="mt-2 block overflow-x-auto whitespace-nowrap rounded-lg bg-deep px-4 py-3 font-mono text-[12px] text-ink">
             curl -fsSL {SITE}/node/install.sh | sudo sh -s -- 0xYOUR_WALLET
           </code>
-          <p className="mt-4">In a terminal, afterwards:</p>
+          <p className="mt-4">On a server without a screen, the same from a terminal:</p>
           <ul className="mt-2 space-y-1 font-mono text-[12px] text-ink">
             <li>
-              mycel-node <span className="text-faint">— show the node's status (closing it does not stop the node)</span>
+              mycel-node view <span className="text-faint">— show the node's status (closing it does not stop the node)</span>
+            </li>
+            <li>
+              mycel-node autostart on|off <span className="text-faint">— start with the machine, or not</span>
             </li>
             <li>
               mycel-node stop <span className="text-faint">— stop it and close the router port; it stays off until you start it</span>

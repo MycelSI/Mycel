@@ -5,10 +5,16 @@
 //! - il ouvre lui-même le port 443 sur la box (UPnP) et obtient son certificat HTTPS
 //!   (Let's Encrypt, nom `<ip>.sslip.io` par défaut) ;
 //! - il démarre avec le système et ne s'arrête que sur `mycel-node stop` ([`service`]) ;
-//! - lancé sans commande, il affiche son état ([`view`]) : fermer l'affichage n'arrête pas le nœud.
+//! - lancé sans commande (double-clic), il ouvre son panneau de contrôle dans le navigateur
+//!   ([`panel`]) ; dans un terminal, `mycel-node view` affiche son état ([`view`]). Fermer
+//!   l'un ou l'autre n'arrête pas le nœud.
+
+// Windows : pas de fenêtre de console (le panneau s'ouvre dans le navigateur).
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod config;
 mod net;
+mod panel;
 mod relay;
 mod service;
 mod view;
@@ -45,8 +51,15 @@ enum Cmd {
         #[arg(long)]
         domain: Option<String>,
     },
-    /// Affiche l'état du nœud (par défaut).
+    /// Panneau de contrôle dans le navigateur (par défaut, au double-clic).
+    Panel,
+    /// Affiche l'état du nœud dans le terminal.
     View,
+    /// Démarrage automatique avec le système : on ou off.
+    Autostart {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
     /// Relance le nœud (et son démarrage avec le système).
     Start,
     /// Arrête le nœud et referme le port de la box. Il ne repart plus tant qu'on ne le relance pas.
@@ -74,9 +87,14 @@ fn main() {
             Some(Cmd::Setup { wallet, domain }) => setup(&wallet, domain).await,
             Some(Cmd::Run) => run().await,
             Some(Cmd::View) => view::show().await,
+            Some(Cmd::Panel) => panel::serve().await,
+            // Double-clic (Windows, macOS) : le panneau. Dans un terminal sans écran : l'état,
+            // ou l'installation si le nœud n'est pas encore installé.
+            None if cfg!(any(windows, target_os = "macos")) || has_display() => {
+                panel::serve().await
+            }
             None => match Config::load() {
                 Some(_) => view::show().await,
-                // Lancé par un double-clic, sans réglages : on demande le portefeuille.
                 None => ask_and_setup().await,
             },
             Some(cmd) => command(cmd),
@@ -92,6 +110,13 @@ fn command(cmd: Cmd) -> i32 {
     };
     let r = match cmd {
         Cmd::Start => service::start(&mut cfg).map(|_| "Nœud relancé.".to_string()),
+        Cmd::Autostart { state } => service::autostart(&mut cfg, state == "on").map(|_| {
+            if state == "on" {
+                "Le nœud démarrera avec le système.".to_string()
+            } else {
+                "Le nœud ne démarrera plus avec le système.".to_string()
+            }
+        }),
         Cmd::Stop => service::stop(&mut cfg).map(|_| {
             "Nœud arrêté, port de la box refermé. Il ne repartira pas tant que vous ne lancez pas « mycel-node start ».".to_string()
         }),
@@ -121,6 +146,12 @@ fn command(cmd: Cmd) -> i32 {
     }
 }
 
+/// Linux : session graphique ouverte (sinon, serveur sans écran : le terminal).
+fn has_display() -> bool {
+    cfg!(target_os = "linux")
+        && (std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some())
+}
+
 async fn ask_and_setup() -> i32 {
     println!("Nœud Mycel — installation");
     println!("Adresse de votre portefeuille (0x…), liée au nœud :");
@@ -145,6 +176,18 @@ async fn setup(wallet: &str, domain: Option<String>) -> i32 {
             return 2;
         }
     };
+    if let Err(e) = install_for(&wallet, domain) {
+        eprintln!("Erreur : {e}");
+        return 1;
+    }
+    println!("Nœud démarré. Affichage de son état (Ctrl+C ferme l'affichage, le nœud continue).");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    view::show().await
+}
+
+/// Enregistre les réglages pour ce portefeuille, installe le service et démarre le nœud.
+pub fn install_for(wallet: &str, domain: Option<String>) -> Result<(), String> {
+    let wallet = config::parse_wallet(wallet)?;
     let previous = Config::load();
     let cfg = Config {
         wallet,
@@ -152,23 +195,15 @@ async fn setup(wallet: &str, domain: Option<String>) -> i32 {
             .as_ref()
             .map(|c| c.node.clone())
             .unwrap_or_else(config::new_node_id),
-        domain: domain.or_else(|| previous.and_then(|c| c.domain)),
+        domain: domain.or_else(|| previous.as_ref().and_then(|c| c.domain.clone())),
         behind_proxy: None,
         enabled: true,
+        autostart: previous.map(|c| c.autostart).unwrap_or(true),
     };
-    if let Err(e) = cfg.save() {
-        eprintln!("Erreur : réglages ({}) : {e}", dir().display());
-        return 1;
-    }
+    cfg.save()
+        .map_err(|e| format!("réglages ({}) : {e}", dir().display()))?;
     let _ = std::fs::remove_file(dir().join("stop"));
-    println!("Installation du service (démarrage avec le système)…");
-    if let Err(e) = service::install() {
-        eprintln!("Erreur : {e}");
-        return 1;
-    }
-    println!("Nœud démarré. Affichage de son état (Ctrl+C ferme l'affichage, le nœud continue).");
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    view::show().await
+    service::install(&cfg)
 }
 
 /// État écrit par le nœud pour l'affichage.
@@ -181,6 +216,15 @@ pub struct Status {
     pub public_ip: Option<String>,
     pub port: String,
     pub port_ok: bool,
+    /// Pour le panneau (en anglais) : proxy, upnp, cgnat, manual, closed.
+    #[serde(default)]
+    pub port_code: String,
+    /// Détail technique de la box (message d'erreur UPnP).
+    #[serde(default)]
+    pub port_detail: String,
+    /// Pour le panneau : proxy, pending, ready, error.
+    #[serde(default)]
+    pub cert_code: String,
     pub cert: String,
     pub cgnat: bool,
     pub guards: usize,
@@ -190,6 +234,9 @@ pub struct Status {
     pub started_at: u64,
     pub updated_at: u64,
     pub version: String,
+    /// Processus du nœud (pour l'arrêter de force s'il ne répond plus).
+    #[serde(default)]
+    pub pid: u32,
 }
 
 fn write_status(s: &Status) {
@@ -228,6 +275,7 @@ async fn run() -> i32 {
         node: cfg.node.clone(),
         started_at: now(),
         version: relay::VERSION.into(),
+        pid: std::process::id(),
         cert: "—".into(),
         ..Default::default()
     }));
@@ -270,17 +318,25 @@ async fn run() -> i32 {
             let mut s = status.lock().await;
             s.url = proxy.public_url.clone();
             s.port = format!("derrière le proxy HTTPS ({})", proxy.listen);
+            s.port_code = "proxy".into();
             s.port_ok = true;
             s.cert = "géré par le proxy".into();
+            s.cert_code = "proxy".into();
             s.state = "running".into();
         }
         let addr: std::net::SocketAddr = match proxy.listen.parse() {
             Ok(a) => a,
             Err(e) => return fail(&status, format!("MYCEL_NODE_LISTEN : {e}")).await,
         };
-        let h = handle.clone();
+        let (h, status) = (handle.clone(), status.clone());
         tokio::spawn(async move {
             stop.notified().await;
+            {
+                let mut s = status.lock().await;
+                s.state = "stopped".into();
+                write_status(&s);
+            }
+            let _ = std::fs::remove_file(dir().join("stop"));
             h.graceful_shutdown(Some(Duration::from_secs(5)));
         });
         let _ = axum_server::bind(addr)
@@ -326,6 +382,7 @@ async fn run() -> i32 {
                 m.describe()
             };
             s.port_ok = !shared;
+            s.port_code = if shared { "cgnat" } else { "upnp" }.into();
             s.cgnat = shared;
             Some(Arc::new(m))
         }
@@ -340,6 +397,8 @@ async fn run() -> i32 {
             };
             // Serveur avec une IP publique : le port 443 local suffit peut-être.
             s.port_ok = local_port == 443;
+            s.port_code = "manual".into();
+            s.port_detail = format!("{e} (local port {local_port})");
             None
         }
     };
@@ -348,6 +407,7 @@ async fn run() -> i32 {
         s.url = url.clone();
         s.public_ip = ip.map(|i| i.to_string());
         s.cert = "en cours (Let's Encrypt)".into();
+        s.cert_code = "pending".into();
         s.state = "running".into();
         write_status(&s);
     }
@@ -357,7 +417,10 @@ async fn run() -> i32 {
             loop {
                 tokio::time::sleep(net::RENEW_EVERY).await;
                 if let Err(e) = m.renew().await {
-                    status.lock().await.port = e;
+                    let mut s = status.lock().await;
+                    s.port_code = "manual".into();
+                    s.port_detail = e.clone();
+                    s.port = e;
                 }
             }
         });
@@ -373,10 +436,20 @@ async fn run() -> i32 {
         let status = status.clone();
         tokio::spawn(async move {
             while let Some(event) = acme.next().await {
-                status.lock().await.cert = match event {
-                    Ok(_) => "prêt".into(),
-                    Err(e) => format!("échec ({e}) — le port 443 est-il joignable ?"),
-                };
+                let mut s = status.lock().await;
+                match event {
+                    // Certificat en place (neuf ou repris du cache) ; les autres événements
+                    // (compte, mise en cache) ne disent pas encore que le HTTPS marche.
+                    Ok(ok) if format!("{ok:?}").starts_with("Deployed") => {
+                        s.cert = "prêt".into();
+                        s.cert_code = "ready".into();
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        s.cert = format!("échec ({e}) — le port 443 est-il joignable ?");
+                        s.cert_code = "error".into();
+                    }
+                }
             }
         });
     }
@@ -392,6 +465,7 @@ async fn run() -> i32 {
                 let mut s = status.lock().await;
                 s.state = "stopped".into();
                 s.port = "refermé".into();
+                s.port_code = "closed".into();
                 write_status(&s);
             }
             let _ = std::fs::remove_file(dir().join("stop"));
