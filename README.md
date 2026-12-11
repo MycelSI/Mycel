@@ -67,7 +67,8 @@ flowchart LR
 | That someone loaded the website | Yes, like any website |
 | How many tokens an account used | Yes, to bill it — counted from encrypted sizes, no content |
 
-The honest version, limits included, is on [mycels.xyz/learn](https://mycels.xyz/learn).
+The honest version, limits included, is in [docs/privacy.md](docs/privacy.md) and on
+[mycels.xyz/learn](https://mycels.xyz/learn).
 
 ## Mycel nodes
 
@@ -83,7 +84,8 @@ introduces each user to the node, then they connect directly).
   and published with a Merkle root. Rewards are paid in the Mycel token once it launches.
 
 Download and follow your nodes in the **Mining** tab of the [app](https://app.mycels.xyz/mining). Details:
-[run a Mycel node](https://mycels.xyz/learn/run-a-mycel-node).
+[docs/mining.md](docs/mining.md) (install, checks, scoring) and [docs/economics.md](docs/economics.md)
+(where the money goes, buybacks, token fees).
 
 ## Repository
 
@@ -100,6 +102,7 @@ services/
 apps/
   web/             the app (React 19, Vite, Tailwind 4), runs the core and Tor in WebAssembly
   landing/         the website
+docs/              documentation: privacy, mining, economics and the token
 contracts/         Solidity (Foundry): unique deposit addresses, optional auto-refill
 deploy/            Docker Compose, Caddy, Tor onion service, node installer
 third_party/       webtor-rs (Tor in the browser), vendored and modified — see MYCEL-CHANGES.md
