@@ -428,6 +428,13 @@ fn is_token(s: &str, max: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// Les nonces d'invocation fournis par Chutes peuvent contenir des segments
+/// séparés par un point. La limite porte sur le nonce entier, séparateurs compris.
+fn is_invoke_nonce(s: &str) -> bool {
+    const MAX_LEN: usize = 128;
+    s.len() <= MAX_LEN && s.split('.').all(|part| is_token(part, MAX_LEN))
+}
+
 fn bearer(headers: &HeaderMap) -> &str {
     headers
         .get(header::AUTHORIZATION)
@@ -2470,7 +2477,7 @@ async fn invoke(
     let path = required_header(&headers, "x-e2e-path")?;
     if !is_uuid(chute_id)
         || !is_token(instance_id, 64)
-        || !is_token(nonce, 128)
+        || !is_invoke_nonce(nonce)
         || !matches!(stream, "true" | "false")
         || !ALLOWED_E2E_PATHS.contains(&path)
     {
@@ -3033,6 +3040,25 @@ mod tests {
         assert!(!is_token("a/b", 64));
         assert!(!is_token("", 64));
         assert!(!is_token(&"a".repeat(65), 64));
+    }
+
+    #[test]
+    fn dotted_nonces_are_valid_but_dotted_instance_ids_are_not() {
+        let nonce = "0123456789abcdef.ABCDEF0123456789ab-_cdef";
+        assert!(is_invoke_nonce(nonce));
+        assert!(!is_token(nonce, 64));
+        assert!(is_invoke_nonce("abc-DEF_123"));
+        assert!(is_invoke_nonce(&format!("a.{}", "b".repeat(126))));
+        assert!(!is_invoke_nonce(&format!("a.{}", "b".repeat(127))));
+    }
+
+    #[test]
+    fn invoke_nonce_rejects_empty_parts_and_invalid_characters() {
+        for nonce in [
+            "", ".", ".ab", "ab.", "a..b", "a.b/c", "a.b c", "a.b\r\n", "a.é",
+        ] {
+            assert!(!is_invoke_nonce(nonce), "{nonce:?}");
+        }
     }
 
     #[test]
