@@ -4,8 +4,9 @@ Mycel earns money the boring way: **people pay for AI answers**. This page follo
 a user's deposit to the miners' wallets, and explains the role of the Mycel token.
 
 > **Status (December 2026).** The miners pool is live: it accrues on every paid answer and is split
-> every week. **The Mycel token is not launched yet.** Until it is, miners' earnings are recorded in
-> USD value and kept for them. The numbers on this page describe how the system works. They are not a
+> every week. **The Mycel token is live:** MYCEL, an ERC-20 token on Robinhood Chain, contract
+> `0x849f7c6c02418c92e28f02b068ddd4989c4e53b9` (18 decimals, total supply 1,000,000,000). Earnings recorded before the launch, in USD value,
+> are kept for miners and paid in MYCEL. The numbers on this page describe how the system works. They are not a
 > promise of any amount: what miners earn depends on how much Mycel is used.
 
 ## 1. What a user pays
@@ -81,7 +82,7 @@ Why it is designed this way:
 Practical rules:
 
 - Amounts **under $5** roll over to the next payment, so gas fees never eat a small reward.
-- Earnings made **before the token launches** are kept and paid out once it exists.
+- Earnings made **before the token launched** are kept and paid out in MYCEL.
 - Purchases are planned to be spread over time, with slippage limits, so that buying does not move the
   price abruptly.
 - Payouts go out in batches, to the wallet that registered the node. These payouts are public on the

@@ -46,7 +46,7 @@ const facts: [title: string, text: string][] = [
   ],
   [
     'Rewards',
-    '25% of Mycel’s margin on every paid answer goes to a miners pool. Every Monday the week’s pool is shared by score: checks passed (one share per IP address) with a capped bonus for traffic. Earnings are paid to the operator’s wallet in the Mycel token, bought with that USDC; the token’s own fees are shared by the same weekly shares. Until the token launches, earnings are kept and shown in the Mining tab.',
+    '25% of Mycel’s margin on every paid answer goes to a miners pool. Every Monday the week’s pool is shared by score: checks passed (one share per IP address) with a capped bonus for traffic. Earnings are paid to the operator’s wallet in the Mycel token, bought with that USDC; the token’s own fees are shared by the same weekly shares. The token is MYCEL on Robinhood Chain, contract 0x849f7c6c02418c92e28f02b068ddd4989c4e53b9. Earnings are shown in the Mining tab.',
   ],
 ]
 

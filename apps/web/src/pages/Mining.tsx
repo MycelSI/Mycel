@@ -256,8 +256,8 @@ function WalletCard({ wallet, onRemove }: { wallet: string; onRemove: () => void
             <Stat label="Paid in token" value={money(rewards.paid_usd)} hint="Sent to this wallet" />
           </div>
           <p className="mt-2 text-[12px] text-faint">
-            Earnings are paid to this wallet in the Mycel token, bought with the USDC earned. Until the token launches they
-            are kept for you; amounts under {money(rewards.min_payout_usd)} roll over to the next payment. Token fees are
+            Earnings are paid to this wallet in the Mycel token (MYCEL on Robinhood Chain, 
+            <span className="break-all font-mono">0x849f7c6c02418c92e28f02b068ddd4989c4e53b9</span>), bought with the USDC earned. Amounts under {money(rewards.min_payout_usd)} roll over to the next payment. Token fees are
             also shared among miners, by the same weekly shares.
           </p>
           {rewards.history.length > 0 && (

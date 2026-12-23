@@ -81,7 +81,7 @@ introduces each user to the node, then they connect directly).
   automatic router setup (UPnP) and HTTPS certificate.
 - Registration with a wallet signature — no transaction, no fee.
 - 25% of Mycel's margin goes to a miners pool, shared every Monday by uptime (one share per IP address)
-  and published with a Merkle root. Rewards are paid in the Mycel token once it launches.
+  and published with a Merkle root. Rewards are paid in the Mycel token (MYCEL on Robinhood Chain, `0x849f7c6c02418c92e28f02b068ddd4989c4e53b9`).
 
 Download and follow your nodes in the **Mining** tab of the [app](https://app.mycels.xyz/mining). Details:
 [docs/mining.md](docs/mining.md) (install, checks, scoring) and [docs/economics.md](docs/economics.md)
