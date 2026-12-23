@@ -15,9 +15,39 @@
     <meta property="og:image" content="https://mycels.xyz/og.png" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="referrer" content="no-referrer" />
+    <link rel="canonical" href="https://mycels.xyz/" />
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <!-- Contenu de secours, lisible sans JavaScript (robots, lecteurs de texte) ; React le remplace au chargement. -->
+      <main style="max-width:720px;margin:0 auto;padding:48px 24px;font:16px/1.6 system-ui,sans-serif;color:#c9d3dc;background:#05080c">
+        <h1>Mycel — the AI no one can read</h1>
+        <p>An AI chat and API, end-to-end encrypted on your device to a single GPU enclave (Intel TDX + NVIDIA confidential computing) that is verified before anything is sent. Tor is built into the page. No email, no password.</p>
+        <h2>Use it</h2>
+        <ul>
+          <li><a href="https://app.mycels.xyz">Open the app: https://app.mycels.xyz</a></li>
+          <li><a href="/api">API documentation</a> · <a href="/models">Models and prices</a> · <a href="/pricing">Pricing</a></li>
+          <li><a href="/nodes">Run a Mycel node</a></li>
+        </ul>
+        <h2>Source code</h2>
+        <ul>
+          <li><a href="https://github.com/MycelSI/Mycel">GitHub repository: https://github.com/MycelSI/Mycel</a> (AGPL-3.0)</li>
+        </ul>
+        <h2>Check it yourself</h2>
+        <p>Public endpoints of the live gateway, readable without an account:</p>
+        <ul>
+          <li><a href="https://api.mycels.xyz/health">https://api.mycels.xyz/health</a> — gateway health</li>
+          <li><a href="https://api.mycels.xyz/mycel/models">https://api.mycels.xyz/mycel/models</a> — models running in enclaves, with prices</li>
+          <li><a href="https://api.mycels.xyz/mycel/deposit/info">https://api.mycels.xyz/mycel/deposit/info</a> — accepted top-up methods</li>
+          <li><a href="https://api.mycels.xyz/mycel/credits/keys">https://api.mycels.xyz/mycel/credits/keys</a> — anonymous-credit signing keys</li>
+          <li><a href="/status">Live status page</a></li>
+        </ul>
+        <h2>Learn</h2>
+        <ul>
+          <li><a href="/learn">How Mycel works</a> · <a href="/security">Security</a> · <a href="/about">About</a></li>
+        </ul>
+      </main>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

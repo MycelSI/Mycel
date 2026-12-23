@@ -9,9 +9,22 @@
     <link rel="icon" type="image/png" href="/favicon.png" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <meta name="referrer" content="no-referrer" />
+    <link rel="canonical" href="https://app.mycels.xyz/" />
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <!-- Contenu de secours, lisible sans JavaScript ; React le remplace au chargement. -->
+      <main style="max-width:720px;margin:0 auto;padding:48px 24px;font:16px/1.6 system-ui,sans-serif;color:#c9d3dc;background:#05080c">
+        <h1>Mycel app</h1>
+        <p>This is the Mycel web app: AI chat encrypted on your device for a verified GPU enclave, with Tor built in. It needs JavaScript and WebAssembly.</p>
+        <ul>
+          <li><a href="https://mycels.xyz">Website: https://mycels.xyz</a></li>
+          <li><a href="https://github.com/MycelSI/Mycel">Source code: https://github.com/MycelSI/Mycel</a> (this app is apps/web)</li>
+          <li><a href="https://api.mycels.xyz/health">Gateway health: https://api.mycels.xyz/health</a></li>
+          <li><a href="https://api.mycels.xyz/mycel/models">Models in enclaves: https://api.mycels.xyz/mycel/models</a></li>
+        </ul>
+      </main>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

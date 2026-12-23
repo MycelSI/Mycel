@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://mycels.xyz/</loc></url>
+  <url><loc>https://mycels.xyz/api</loc></url>
+  <url><loc>https://mycels.xyz/models</loc></url>
+  <url><loc>https://mycels.xyz/pricing</loc></url>
+  <url><loc>https://mycels.xyz/nodes</loc></url>
+  <url><loc>https://mycels.xyz/learn</loc></url>
+  <url><loc>https://mycels.xyz/about</loc></url>
+  <url><loc>https://mycels.xyz/security</loc></url>
+  <url><loc>https://mycels.xyz/status</loc></url>
+  <url><loc>https://mycels.xyz/soon</loc></url>
+  <url><loc>https://mycels.xyz/learn/why-mycel-cannot-read-you</loc></url>
+  <url><loc>https://mycels.xyz/learn/how-a-message-travels</loc></url>
+  <url><loc>https://mycels.xyz/learn/verifying-the-machine</loc></url>
+  <url><loc>https://mycels.xyz/learn/anonymous-credits</loc></url>
+  <url><loc>https://mycels.xyz/learn/how-anonymous-is-mycel</loc></url>
+  <url><loc>https://mycels.xyz/learn/run-a-mycel-node</loc></url>
+  <url><loc>https://app.mycels.xyz/</loc></url>
+</urlset>
