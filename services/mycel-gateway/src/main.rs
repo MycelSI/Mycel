@@ -428,6 +428,16 @@ fn is_token(s: &str, max: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// Nonce E2EE émis par Chutes : comme [`is_token`], plus `.` (les nonces émis en contiennent)
+/// et `=` (padding). Aucun caractère de contrôle ni séparateur d'en-tête n'est admis.
+fn is_e2e_nonce(s: &str, max: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'=')
+        })
+}
+
 fn bearer(headers: &HeaderMap) -> &str {
     headers
         .get(header::AUTHORIZATION)
@@ -2470,7 +2480,7 @@ async fn invoke(
     let path = required_header(&headers, "x-e2e-path")?;
     if !is_uuid(chute_id)
         || !is_token(instance_id, 64)
-        || !is_token(nonce, 128)
+        || !is_e2e_nonce(nonce, 128)
         || !matches!(stream, "true" | "false")
         || !ALLOWED_E2E_PATHS.contains(&path)
     {
@@ -3033,6 +3043,20 @@ mod tests {
         assert!(!is_token("a/b", 64));
         assert!(!is_token("", 64));
         assert!(!is_token(&"a".repeat(65), 64));
+    }
+
+    #[test]
+    fn e2e_nonce_accepts_chutes_format() {
+        // Forme observée : 41 caractères avec des points.
+        assert!(is_e2e_nonce("k3J9xQ.vB2mN8pL4.tR7wZ1yH5cF0dG6sA9eU2iO", 128));
+        assert!(is_e2e_nonce("abc_DEF-123=", 128));
+        assert!(!is_e2e_nonce("abc\r\nX-Evil: 1", 128));
+        assert!(!is_e2e_nonce("a/b", 128));
+        assert!(!is_e2e_nonce("a b", 128));
+        assert!(!is_e2e_nonce("", 128));
+        assert!(!is_e2e_nonce(&"a".repeat(129), 128));
+        // Les identifiants d'instance gardent la règle stricte.
+        assert!(!is_token("a.b", 64));
     }
 
     #[test]
