@@ -123,7 +123,7 @@ export default function Keys() {
           {`export MYCEL_GATEWAY_URL=${API_URL}
 export MYCEL_TOKEN=mk_…            # your key
 mycel models
-mycel chat moonshotai/Kimi-K2.6-TEE "Hello"
+mycel chat moonshotai/Kimi-K3-TEE "Hello"
 curl -H "Authorization: Bearer $MYCEL_TOKEN" ${API_URL}/mycel/usage`}
         </pre>
       </div>

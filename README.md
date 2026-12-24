@@ -123,8 +123,8 @@ cargo clippy --workspace --all-targets   # lints
 
 ```sh
 cargo run -p mycel-cli -- models
-cargo run -p mycel-cli -- attest moonshotai/Kimi-K2.6-TEE     # verify an enclave, print the report
-MYCEL_TOKEN=myc_… cargo run -p mycel-cli -- chat moonshotai/Kimi-K2.6-TEE "Hello"
+cargo run -p mycel-cli -- attest moonshotai/Kimi-K3-TEE     # verify an enclave, print the report
+MYCEL_TOKEN=myc_… cargo run -p mycel-cli -- chat moonshotai/Kimi-K3-TEE "Hello"
 ```
 
 Through Tor, with the onion address (Tor running on port 9050):
@@ -132,7 +132,7 @@ Through Tor, with the onion address (Tor running on port 9050):
 ```sh
 ALL_PROXY=socks5h://127.0.0.1:9050 \
 MYCEL_GATEWAY_URL=http://zdjlskqf2jnzysmgl7up5epwsuomd7tfmneabri73zfx6mrlbudy2bad.onion \
-  mycel chat moonshotai/Kimi-K2.6-TEE "Hello"
+  mycel chat moonshotai/Kimi-K3-TEE "Hello"
 ```
 
 **Web app** — `cd apps/web && npm install && npm run wasm && npm run dev`.

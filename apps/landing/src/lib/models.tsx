@@ -54,6 +54,18 @@ const families: Family[] = [
     mono: 'In',
     about: 'A compact community model tuned for open conversation.',
   },
+  {
+    key: 'ergo',
+    label: 'Ergo',
+    mono: 'Er',
+    about: 'Amazon’s Ergo: a text model for writing, reasoning and long answers.',
+  },
+  {
+    key: 'sn120',
+    label: 'SN120',
+    mono: '120',
+    about: 'A small, very inexpensive model with image understanding, for quick everyday questions.',
+  },
 ]
 
 export function familyOf(id: string): Family {
@@ -105,10 +117,10 @@ export const tasks: { key: Task; label: string; example: string; input: number; 
 
 /** Modèle préféré par tâche, du plus souhaité au moins souhaité (selon ce qui est en ligne). */
 const preferred: Record<Task, RegExp[]> = {
-  quick: [/gemma-4-31B-turbo/i, /Qwen3\.8-27B-TEE/i],
-  writing: [/DeepSeek-V3\.2/i, /DeepSeek-V4-Flash/i],
-  coding: [/Qwen3\.8-27B-TEE/i, /Qwen3\.6-27B/i, /GLM-5\.1/i],
-  analysis: [/Kimi-K2\.6/i, /DeepSeek-V4-Flash/i, /GLM-5\.1/i],
+  quick: [/gemma-4-31B-turbo/i, /Qwen4-35B-A3B/i, /Qwen3\.8-27B-TEE/i],
+  writing: [/DeepSeek-V4\.1-Flash/i, /DeepSeek-V4-Flash/i],
+  coding: [/Qwen3\.8-27B-TEE/i, /Qwen3\.6-27B/i, /GLM-5\.2/i, /GLM-5\.1/i],
+  analysis: [/DeepSeek-V4\.1-Flash/i, /GLM-5\.2/i, /Kimi-K3/i, /GLM-5\.1/i],
 }
 
 export function cost(m: Model, input: number, output: number) {

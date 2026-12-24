@@ -55,6 +55,8 @@ const logos: [string, string | null, string][] = [
   ['gemma', '/logos/gemma.webp', 'G'],
   ['kimi', null, 'K'],
   ['inkling', null, 'In'],
+  ['ergo', null, 'Er'],
+  ['sn120', null, '120'],
 ]
 
 export function ModelLogo({ id, size = 22 }: { id: string; size?: number }) {
@@ -88,10 +90,10 @@ export const tasks: { key: Task; label: string; example: string; input: number; 
 ]
 
 const preferred: Record<Task, RegExp[]> = {
-  quick: [/gemma-4-31B-turbo/i, /Qwen3\.8-27B-TEE/i],
-  writing: [/DeepSeek-V3\.2/i, /DeepSeek-V4-Flash/i],
-  coding: [/Qwen3\.8-27B-TEE/i, /Qwen3\.6-27B/i, /GLM-5\.1/i],
-  analysis: [/Kimi-K2\.6/i, /DeepSeek-V4-Flash/i, /GLM-5\.1/i],
+  quick: [/gemma-4-31B-turbo/i, /Qwen4-35B-A3B/i, /Qwen3\.8-27B-TEE/i],
+  writing: [/DeepSeek-V4\.1-Flash/i, /DeepSeek-V4-Flash/i],
+  coding: [/Qwen3\.8-27B-TEE/i, /Qwen3\.6-27B/i, /GLM-5\.2/i, /GLM-5\.1/i],
+  analysis: [/DeepSeek-V4\.1-Flash/i, /GLM-5\.2/i, /Kimi-K3/i, /GLM-5\.1/i],
 }
 
 /** Modèle par défaut d'une tâche, parmi ceux en ligne. */

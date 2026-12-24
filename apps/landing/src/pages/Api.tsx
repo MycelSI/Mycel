@@ -66,8 +66,8 @@ curl -H "Authorization: Bearer $TOKEN" ${API_URL}/mycel/usage`}</Code>
 export MYCEL_TOKEN=<your secret>
 
 mycel models                                        # models running in enclaves
-mycel attest moonshotai/Kimi-K2.6-TEE               # verify every machine serving it
-mycel chat moonshotai/Kimi-K2.6-TEE "Hello"         # encrypted, streamed back
+mycel attest moonshotai/Kimi-K3-TEE                 # verify every machine serving it
+mycel chat moonshotai/Kimi-K3-TEE "Hello"           # encrypted, streamed back
 mycel topup monero:xmr 20                           # pay; credited after confirmation
 mycel credits withdraw 20 && mycel credits redeem   # move funds to an unlinked account`}</Code>
 
